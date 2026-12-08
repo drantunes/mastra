@@ -1,0 +1,19 @@
+{
+  "name": "template-production-issue-resolution",
+  "version": "1.0.0",
+  "description": "Investigate production issues with observability providers and Mastra Factory.",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": "^22.22.0 || ^24.11.0"
+  },
+  "scripts": {
+    "setup": "npm ci && node scripts/setup.mjs",
+    "format": "oxfmt .",
+    "format:check": "oxfmt --check ."
+  },
+  "devDependencies": {
+    "oxfmt": "latest"
+  }
+}

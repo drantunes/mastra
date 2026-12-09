@@ -1,0 +1,591 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { setTimeout } from 'node:timers/promises';
+import { UniqueViolationError } from '@mastra/core/storage';
+import type { CollectionSchema, FactoryStorage, FactoryStorageOps } from '@mastra/core/storage';
+import type { Application, Connection } from '../../configs/observability.ts';
+import { safeSignal, type Decision, type Signal } from './contracts.ts';
+
+export const tables = {
+  guards: 'observability_connections',
+  receipts: 'observability_receipts',
+  occurrences: 'observability_occurrences',
+  incidents: 'observability_incidents',
+  tasks: 'observability_pretriage',
+  handoffs: 'observability_handoffs',
+};
+const schemas: CollectionSchema[] = Object.values(tables).map(name => ({
+  name,
+  columns: {
+    id: { type: 'text', primaryKey: true },
+    connection: { type: 'text' },
+    ...([tables.occurrences, tables.tasks].includes(name)
+      ? { incident: { type: 'text' as const, nullable: true } }
+      : {}),
+    data: { type: 'json' },
+  },
+  indexes: [
+    { name: `${name}_connection`, columns: ['connection'] },
+    ...([tables.occurrences, tables.tasks].includes(name) ? [{ name: `${name}_incident`, columns: ['incident'] }] : []),
+  ],
+}));
+export function identity(...parts: string[]): string {
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+}
+export type Incident = {
+  id: string;
+  connection: string;
+  provider: string;
+  signal: Signal;
+  version: number;
+  fingerprint: string;
+  distinctEvents: number;
+  snapshotCount: number;
+  count: number;
+  firstSeen: string;
+  lastSeen: string;
+  eligibility: string;
+  reconcile: boolean;
+  application?: Application;
+  scope?: { orgId: string; installation: string };
+  destination?: string;
+  evaluation?: string;
+  snapshotThrough?: string;
+  snapshotFrom?: string;
+  decision?: { version: number; brief: Decision };
+  history: { version: number; disposition: string; reason: string }[];
+  lastScheduledAt?: number;
+};
+export type Task = {
+  id: string;
+  incidentId: string;
+  version: number;
+  status: 'pending' | 'running' | 'complete' | 'obsolete' | 'exhausted';
+  attempts: number;
+  due: number;
+  leaseUntil: number;
+  token?: string;
+  reason?: string;
+};
+type Row<T> = Record<string, unknown> & { id: string; connection: string; data: T };
+type Guard = {
+  orgId: string;
+  installation: string;
+  provider: string;
+  configuration: string;
+  paused: boolean;
+  budgetStart: number;
+  used: number;
+  revision: number;
+};
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (value && typeof value === 'object')
+    return `{${Object.entries(value)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, value]) => `${JSON.stringify(key)}:${canonical(value)}`)
+      .join(',')}}`;
+  return JSON.stringify(value) ?? 'null';
+}
+function configurationIdentity(connection: Connection): string {
+  return identity(canonical(connection));
+}
+function destinationIdentity(application: Application): string {
+  return identity(canonical(application));
+}
+function transactionContended(error: unknown): boolean {
+  // Retry only explicit transaction-abort/lock codes. A failed rollback or an
+  // uncertain connection/commit result must propagate to the provider as 503.
+  for (let depth = 0; depth < 5 && typeof error === 'object' && error !== null; depth++) {
+    if (error instanceof AggregateError) return false;
+    const { code, cause } = error as { code?: unknown; cause?: unknown };
+    if (
+      code === '40001' ||
+      code === '40P01' ||
+      (typeof code === 'string' && /^(SQLITE_BUSY|SQLITE_LOCKED)(_|$)/.test(code))
+    )
+      return true;
+    error = cause;
+  }
+  return false;
+}
+function facts(signal: Signal): string {
+  // Occurrence counters/timestamps change without requiring the same symptom to be classified again.
+  return identity(
+    JSON.stringify({
+      kind: signal.kind,
+      status: signal.status,
+      severity: signal.severity,
+      summary: signal.summary,
+      service: signal.service,
+      environment: signal.environment,
+      origin: signal.origin,
+      release: signal.release,
+      metric: signal.metric,
+      references: signal.references.filter(reference => reference.kind !== 'event'),
+    }),
+  );
+}
+function eligibility(connection: Connection, incident: Incident): string {
+  const { signal, application, count } = incident;
+  const policy = connection.policy;
+  if (!connection.enabled) return 'disabled';
+  if (!application) return 'unmapped';
+  if (incident.reconcile) return 'reconciliation_required';
+  if (signal.status !== 'open') return 'inactive';
+  if (!connection.signals.includes(signal.kind)) return 'signal_filtered';
+  if (signal.origin === 'observability-extension' && !policy.allowSelfObservation) return 'self_observation';
+  if (!policy.environments.includes(signal.environment)) return 'environment_filtered';
+  if (policy.services.length && !policy.services.includes(signal.service)) return 'service_filtered';
+  if (!policy.severities.includes(signal.severity)) return 'severity_filtered';
+  if (policy.ignore.some(text => signal.summary.includes(text))) return 'ignored';
+  if (count < policy.minimumCount) return 'minimum_count';
+  if (policy.minimumSamples && (!signal.metric || (signal.metric.sampleCount ?? 0) < policy.minimumSamples))
+    return 'minimum_samples';
+  if (
+    policy.minimumRegressionRatio &&
+    (!signal.metric?.baseline ||
+      signal.metric.current === undefined ||
+      signal.metric.current / signal.metric.baseline < policy.minimumRegressionRatio)
+  )
+    return 'regression_threshold';
+  return 'eligible';
+}
+
+export class IntakeStorage {
+  constructor(readonly storage: FactoryStorage) {}
+  async init(connections: Connection[]): Promise<void> {
+    await this.storage.ensureCollections(schemas);
+    for (const connection of connections) {
+      // Initialize once; an operator pause and budget survive configuration reload/restart.
+      if (!(await this.storage.ops.findOne(tables.guards, { id: connection.id }))) {
+        try {
+          await this.storage.ops.insertOne(tables.guards, {
+            id: connection.id,
+            connection: connection.id,
+            data: {
+              orgId: connection.orgId,
+              installation: connection.installation,
+              provider: connection.provider,
+              configuration: configurationIdentity(connection),
+              paused: false,
+              budgetStart: 0,
+              used: 0,
+              revision: 0,
+            },
+          });
+        } catch (error) {
+          if (!(error instanceof UniqueViolationError)) throw error;
+        }
+      }
+      const guard = await this.storage.ops.findOne<Row<Guard>>(tables.guards, { id: connection.id });
+      if (guard?.data.orgId !== connection.orgId)
+        throw new Error('Connection organization cannot change while durable records exist. Use a new connection ID.');
+      await this.transaction(connection.id, async (ops, guard) => {
+        // The active configuration fences workers from an older replica. A
+        // connection's provider/installation identity stays pinned across reloads.
+        guard.configuration = configurationIdentity(connection);
+        await ops.updateMany(tables.guards, { id: connection.id }, { data: guard });
+        for (const row of await ops.findMany<Row<Incident>>(tables.incidents, { connection: connection.id })) {
+          await this.refresh(ops, connection, guard, row.data);
+          await ops.updateMany(tables.incidents, { id: row.id }, { data: row.data });
+        }
+      });
+    }
+  }
+  private async refresh(
+    ops: FactoryStorageOps,
+    connection: Connection,
+    guard: Guard,
+    incident: Incident,
+    evidenceChanged = false,
+  ): Promise<void> {
+    const candidate = connection.applications.find(
+      app => app.project === incident.signal.project && app.service === incident.signal.service,
+    );
+    // Preserve the first trusted destination; a later configuration or provider
+    // update cannot silently move an existing incident to another repository.
+    if (!incident.destination && incident.application) incident.destination = destinationIdentity(incident.application);
+    const scopeMatches =
+      guard.orgId === connection.orgId &&
+      guard.installation === connection.installation &&
+      guard.provider === connection.provider &&
+      incident.scope?.orgId === connection.orgId &&
+      incident.scope?.installation === connection.installation &&
+      incident.provider === connection.provider &&
+      connection.projects.includes(incident.signal.project);
+    const active = guard.configuration === configurationIdentity(connection);
+    if (!incident.destination && candidate && scopeMatches && active)
+      incident.destination = destinationIdentity(candidate);
+    incident.application =
+      candidate && scopeMatches && active && destinationIdentity(candidate) === incident.destination
+        ? candidate
+        : undefined;
+    const evaluation = !active
+      ? 'configuration_changed'
+      : !scopeMatches
+        ? 'scope_changed'
+        : candidate && destinationIdentity(candidate) !== incident.destination
+          ? 'routing_changed'
+          : guard.paused
+            ? 'paused'
+            : eligibility(connection, incident);
+    const changed = evidenceChanged || (incident.evaluation ?? incident.eligibility) !== evaluation;
+    incident.evaluation = evaluation;
+    incident.eligibility = evaluation;
+    if (changed) {
+      incident.version++;
+      delete incident.decision;
+    }
+    if (changed || evaluation !== 'eligible') {
+      await ops.deleteMany(tables.handoffs, { id: incident.id });
+      for (const row of await ops.findMany<Row<Task>>(tables.tasks, { incident: incident.id })) {
+        if (row.data.incidentId !== incident.id || !['pending', 'running'].includes(row.data.status)) continue;
+        await ops.updateMany(
+          tables.tasks,
+          { id: row.id },
+          { data: { ...row.data, status: 'obsolete', token: undefined, leaseUntil: 0 } },
+        );
+      }
+    }
+  }
+  async transaction<T>(connection: string, fn: (ops: FactoryStorageOps, guard: Guard) => Promise<T>): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.storage.withTransaction(
+          async ops => {
+            const row = await ops.updateAtomic<Row<Guard>>(tables.guards, { id: connection }, row => ({
+              data: { ...row.data, revision: row.data.revision + 1 },
+            }));
+            if (!row) throw new Error('Connection guard unavailable');
+            return fn(ops, row.data);
+          },
+          { isolationLevel: 'serializable' },
+        );
+      } catch (error) {
+        if (attempt >= 7 || !transactionContended(error)) throw error;
+        // The PostgreSQL adapter's three immediate attempts can all see stale
+        // snapshots in one burst. Start a fresh transaction after bounded jitter
+        // so independent replicas make progress without process-local locking.
+        const backoff = Math.min(10 * 2 ** attempt, 250);
+        await setTimeout(backoff / 2 + (Math.random() * backoff) / 2);
+      }
+    }
+  }
+  async receive(
+    connection: Connection,
+    provider: string,
+    delivery: string,
+    signal: Signal,
+  ): Promise<{ duplicate: boolean; incidentId: string }> {
+    signal = safeSignal(signal);
+    const incidentId = identity(
+      connection.orgId,
+      connection.installation,
+      connection.id,
+      provider,
+      signal.project,
+      signal.kind,
+      signal.incidentId,
+    );
+    const receiptId = identity(connection.orgId, connection.installation, connection.id, provider, delivery);
+    const occurrenceId = identity(incidentId, signal.countMode, signal.occurrenceId);
+    // A committed receipt is sufficient to acknowledge a replay, including on a
+    // different replica or after restart. New deliveries still deduplicate inside
+    // the transaction which commits their incident, budget and task together.
+    const receipt = await this.storage.ops.findOne<Row<{ incidentId: string }>>(tables.receipts, { id: receiptId });
+    if (receipt) return { duplicate: true, incidentId: receipt.data.incidentId };
+    return this.transaction(connection.id, async (ops, guard) => {
+      if (guard.configuration !== configurationIdentity(connection))
+        throw new Error('Connection configuration changed');
+      const existingReceipt = await ops.findOne<Row<{ incidentId: string }>>(tables.receipts, { id: receiptId });
+      if (existingReceipt) return { duplicate: true, incidentId: existingReceipt.data.incidentId };
+      await ops.insertOne(tables.receipts, {
+        id: receiptId,
+        connection: connection.id,
+        data: { incidentId, receivedAt: new Date().toISOString(), occurrenceId },
+      });
+      if (await ops.findOne(tables.occurrences, { id: occurrenceId })) return { duplicate: true, incidentId };
+      await ops.insertOne(tables.occurrences, {
+        id: occurrenceId,
+        connection: connection.id,
+        incident: incidentId,
+        data: { incidentId, mode: signal.countMode, observedAt: signal.observedAt },
+      });
+      const previous = (await ops.findOne<Row<Incident>>(tables.incidents, { id: incidentId }))?.data;
+      const stale = previous && Date.parse(signal.observedAt) < Date.parse(previous.signal.observedAt);
+      const fingerprint = facts(signal);
+      const ambiguous = Boolean(
+        previous &&
+        Date.parse(signal.observedAt) === Date.parse(previous.signal.observedAt) &&
+        fingerprint !== previous.fingerprint,
+      );
+      const meaningful = !previous || (!stale && !ambiguous && fingerprint !== previous.fingerprint);
+      const incident: Incident = previous
+        ? { ...previous }
+        : {
+            id: incidentId,
+            connection: connection.id,
+            provider,
+            scope: { orgId: connection.orgId, installation: connection.installation },
+            signal,
+            version: 0,
+            fingerprint,
+            distinctEvents: 0,
+            snapshotCount: 0,
+            count: 0,
+            firstSeen: signal.firstSeen || signal.observedAt,
+            lastSeen: signal.lastSeen || signal.observedAt,
+            eligibility: 'pending',
+            reconcile: false,
+            history: [],
+          };
+      incident.distinctEvents += signal.countMode === 'event' ? 1 : 0;
+      let snapshotChanged = false;
+      if (signal.countMode === 'snapshot' && signal.count >= incident.snapshotCount) {
+        const through = signal.lastSeen || signal.observedAt;
+        if (
+          signal.count > incident.snapshotCount ||
+          !incident.snapshotThrough ||
+          Date.parse(through) > Date.parse(incident.snapshotThrough)
+        ) {
+          incident.snapshotCount = signal.count;
+          incident.snapshotThrough = through;
+          incident.snapshotFrom = signal.firstSeen;
+          snapshotChanged = true;
+        }
+      }
+      // A cumulative snapshot already covers events in its interval. Distinct
+      // later events add to that baseline until a newer snapshot covers them.
+      const outsideSnapshot = (observedAt: string) =>
+        !incident.snapshotThrough ||
+        Date.parse(observedAt) > Date.parse(incident.snapshotThrough) ||
+        Boolean(incident.snapshotFrom && Date.parse(observedAt) < Date.parse(incident.snapshotFrom));
+      if (signal.countMode === 'event' && outsideSnapshot(signal.observedAt)) incident.count++;
+      if (snapshotChanged) {
+        // Only a new snapshot needs historical overlap reconciliation. Ordinary
+        // event receipts increment stored counters without reading history.
+        const events = await ops.findMany<Row<{ mode: string; observedAt: string }>>(tables.occurrences, {
+          incident: incidentId,
+        });
+        const uncovered = events.filter(
+          row => row.data.mode === 'event' && outsideSnapshot(row.data.observedAt),
+        ).length;
+        incident.count = Math.max(incident.count, incident.snapshotCount + uncovered);
+      }
+      if (Date.parse(signal.firstSeen || signal.observedAt) < Date.parse(incident.firstSeen))
+        incident.firstSeen = signal.firstSeen || signal.observedAt;
+      if (Date.parse(signal.lastSeen || signal.observedAt) > Date.parse(incident.lastSeen))
+        incident.lastSeen = signal.lastSeen || signal.observedAt;
+      if (!stale && !ambiguous) {
+        incident.signal = signal;
+        incident.fingerprint = fingerprint;
+      }
+      if (ambiguous) incident.reconcile = true;
+      else if (!stale && previous && Date.parse(signal.observedAt) > Date.parse(previous.signal.observedAt))
+        incident.reconcile = false;
+      // The incident identity proves scope on a fresh authenticated admission;
+      // old rows without this proof remain held during replay and recovery.
+      incident.scope ||= { orgId: connection.orgId, installation: connection.installation };
+      await this.refresh(ops, connection, guard, incident, meaningful || ambiguous);
+      if (incident.eligibility === 'eligible' && incident.decision?.version !== incident.version) {
+        const taskId = identity(incidentId, String(incident.version));
+        if (!(await ops.findOne(tables.tasks, { id: taskId }))) {
+          const now = Date.now();
+          if (now - guard.budgetStart >= connection.policy.budgetWindowMs) {
+            guard.budgetStart = now;
+            guard.used = 0;
+          }
+          if (guard.used >= connection.policy.budget) incident.eligibility = 'budget_exhausted';
+          else if (incident.lastScheduledAt && now - incident.lastScheduledAt < connection.policy.cooldownMs)
+            incident.eligibility = 'cooldown';
+          else {
+            guard.used++;
+            incident.lastScheduledAt = now;
+            const task: Task = {
+              id: taskId,
+              incidentId,
+              version: incident.version,
+              status: 'pending',
+              attempts: 0,
+              due: now,
+              leaseUntil: 0,
+            };
+            await ops.insertOne(tables.tasks, {
+              id: taskId,
+              connection: connection.id,
+              incident: incidentId,
+              data: task,
+            });
+            await ops.updateMany(tables.guards, { id: connection.id }, { data: guard });
+          }
+        }
+      }
+      const pendingHandoff = await ops.findOne<Row<Record<string, unknown>>>(tables.handoffs, { id: incidentId });
+      if (pendingHandoff && pendingHandoff.data.version === incident.version) {
+        await ops.updateMany(
+          tables.handoffs,
+          { id: incidentId },
+          { data: { ...pendingHandoff.data, count: incident.count, references: incident.signal.references } },
+        );
+      }
+      await ops.upsertOne(tables.incidents, ['id'], { id: incidentId, connection: connection.id, data: incident });
+      return { duplicate: false, incidentId };
+    });
+  }
+  async claim(
+    connection: Connection,
+    leaseMs: number,
+    maxAttempts: number,
+  ): Promise<{ task: Task; incident: Incident } | undefined> {
+    return this.transaction(connection.id, async (ops, guard) => {
+      if (guard.paused || !connection.enabled || guard.configuration !== configurationIdentity(connection)) return;
+      const rows = await ops.findMany<Row<Task>>(tables.tasks, { connection: connection.id });
+      for (const row of rows) {
+        const task = row.data;
+        if (!['pending', 'running'].includes(task.status) || task.due > Date.now() || task.leaseUntil > Date.now())
+          continue;
+        const incident = (await ops.findOne<Row<Incident>>(tables.incidents, { id: task.incidentId }))?.data;
+        if (incident) {
+          await this.refresh(ops, connection, guard, incident);
+          await ops.updateMany(tables.incidents, { id: incident.id }, { data: incident });
+        }
+        if (!incident || incident.version !== task.version || incident.eligibility !== 'eligible') {
+          task.status = 'obsolete';
+        } else if (task.attempts >= maxAttempts) {
+          task.status = 'exhausted';
+          task.reason = 'Pre-triage retries exhausted; correct configuration and replay.';
+        } else {
+          task.status = 'running';
+          task.attempts++;
+          task.token = randomUUID();
+          task.leaseUntil = Date.now() + leaseMs;
+          await ops.updateMany(tables.tasks, { id: row.id }, { data: task });
+          return { task, incident };
+        }
+        await ops.updateMany(tables.tasks, { id: row.id }, { data: task });
+      }
+    });
+  }
+  async finish(connection: Connection, task: Task, brief?: Decision, retryMs = 5000, maxAttempts = 3): Promise<void> {
+    await this.transaction(connection.id, async (ops, guard) => {
+      if (guard.configuration !== configurationIdentity(connection)) return;
+      const current = (await ops.findOne<Row<Task>>(tables.tasks, { id: task.id }))?.data;
+      if (!current || current.token !== task.token || current.status !== 'running' || current.leaseUntil <= Date.now())
+        return;
+      const incident = (await ops.findOne<Row<Incident>>(tables.incidents, { id: task.incidentId }))?.data;
+      if (incident) {
+        await this.refresh(ops, connection, guard, incident);
+        await ops.updateMany(tables.incidents, { id: incident.id }, { data: incident });
+      }
+      if (!incident || incident.version !== task.version || guard.paused || incident.eligibility !== 'eligible')
+        current.status = 'obsolete';
+      else if (!brief) {
+        current.status = current.attempts >= maxAttempts ? 'exhausted' : 'pending';
+        current.reason = 'Pre-triage failed, timed out or returned an invalid brief.';
+        current.due = Date.now() + Math.min(retryMs * 2 ** (current.attempts - 1), 3600000);
+      } else {
+        current.status = 'complete';
+        current.reason = undefined;
+        incident.decision = { version: task.version, brief };
+        incident.history = [
+          ...incident.history,
+          { version: task.version, disposition: brief.disposition, reason: brief.reason },
+        ].slice(-50);
+        if (brief.disposition === 'forward')
+          await ops.upsertOne(tables.handoffs, ['id'], {
+            id: incident.id,
+            connection: connection.id,
+            data: {
+              incidentId: incident.id,
+              version: task.version,
+              status: 'pending',
+              application: incident.application,
+              brief,
+              source: {
+                provider: incident.provider,
+                connection: incident.connection,
+                project: incident.signal.project,
+                incidentId: incident.signal.incidentId,
+              },
+              count: incident.count,
+              references: incident.signal.references,
+            },
+          });
+        await ops.updateMany(tables.incidents, { id: incident.id }, { data: incident });
+      }
+      current.leaseUntil = 0;
+      await ops.updateMany(tables.tasks, { id: task.id }, { data: current });
+    });
+  }
+  async snapshot(connection: string) {
+    const result: Record<string, unknown[]> = {};
+    for (const [name, table] of Object.entries(tables))
+      result[name] = (await this.storage.ops.findMany<Row<unknown>>(table, { connection })).map(row => ({
+        id: row.id,
+        data: row.data,
+      }));
+    return result;
+  }
+  async pause(connection: Connection, paused: boolean) {
+    await this.transaction(connection.id, async (ops, guard) => {
+      if (guard.configuration !== configurationIdentity(connection))
+        throw new Error('Connection configuration changed');
+      guard.paused = paused;
+      await ops.updateMany(tables.guards, { id: connection.id }, { data: guard });
+      for (const row of await ops.findMany<Row<Incident>>(tables.incidents, { connection: connection.id })) {
+        await this.refresh(ops, connection, guard, row.data);
+        await ops.updateMany(tables.incidents, { id: row.id }, { data: row.data });
+      }
+    });
+  }
+  async replay(connection: Connection) {
+    await this.transaction(connection.id, async (ops, guard) => {
+      if (guard.paused || guard.configuration !== configurationIdentity(connection))
+        throw new Error('Connection is paused or configuration changed');
+      const now = Date.now();
+      if (now - guard.budgetStart >= connection.policy.budgetWindowMs) {
+        guard.budgetStart = now;
+        guard.used = 0;
+      }
+      for (const row of await ops.findMany<Row<Incident>>(tables.incidents, { connection: connection.id })) {
+        const incident = row.data;
+        await this.refresh(ops, connection, guard, incident);
+        if (incident.eligibility === 'eligible' && incident.decision?.version !== incident.version) {
+          const id = identity(incident.id, String(incident.version));
+          const task = (await ops.findOne<Row<Task>>(tables.tasks, { id }))?.data;
+          if (task?.status === 'exhausted' || task?.status === 'obsolete') {
+            await ops.updateMany(
+              tables.tasks,
+              { id },
+              { data: { ...task, status: 'pending', attempts: 0, due: now, leaseUntil: 0, token: undefined } },
+            );
+          } else if (!task) {
+            if (guard.used >= connection.policy.budget) incident.eligibility = 'budget_exhausted';
+            else if (incident.lastScheduledAt && now - incident.lastScheduledAt < connection.policy.cooldownMs)
+              incident.eligibility = 'cooldown';
+            else {
+              guard.used++;
+              incident.lastScheduledAt = now;
+              await ops.insertOne(tables.tasks, {
+                id,
+                connection: connection.id,
+                incident: incident.id,
+                data: {
+                  id,
+                  incidentId: incident.id,
+                  version: incident.version,
+                  status: 'pending',
+                  attempts: 0,
+                  due: now,
+                  leaseUntil: 0,
+                },
+              });
+            }
+          }
+        }
+        await ops.updateMany(tables.incidents, { id: incident.id }, { data: incident });
+      }
+      await ops.updateMany(tables.guards, { id: connection.id }, { data: guard });
+    });
+  }
+}

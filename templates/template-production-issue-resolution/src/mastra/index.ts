@@ -1,4 +1,6 @@
 import { Mastra } from '@mastra/core';
+import { receiverPath, ObservabilityIntegration } from '../extensions/observability/integration.ts';
+import { loadObservabilityConfiguration } from '../configs/observability.ts';
 import { MastraFactory } from '@mastra/factory';
 import { factoryConfiguration, isHostedExecution, projectScope, serverAddress } from '../configs/factory.ts';
 import { registerObservabilityBoard } from '../configs/observability-board.ts';
@@ -11,7 +13,16 @@ const scope = projectScope(process.env);
 const address = serverAddress(process.env);
 const selection = selectStorageConfiguration();
 const storage = createFactoryStorage(selection);
-export const factory = new MastraFactory(factoryConfiguration(storage, process.env));
+const observability = new ObservabilityIntegration(
+  await loadObservabilityConfiguration(process.env),
+  storage,
+  process.env,
+);
+await observability.prepare();
+export const factory = new MastraFactory({
+  ...factoryConfiguration(storage, process.env),
+  integrations: [observability],
+});
 const prepared = await factory.prepare();
 await registerObservabilityBoard(factory, scope);
 
@@ -28,7 +39,9 @@ export const mastra = new Mastra({
     // first, including routes which Factory normally marks framework-public.
     ...(!isHostedExecution(process.env)
       ? {
-          apiRoutes: prepared.server?.apiRoutes?.map(route => ({ ...route, requiresAuth: true })),
+          apiRoutes: prepared.server?.apiRoutes
+            ?.flat()
+            .map(route => ({ ...route, requiresAuth: !(route.path === receiverPath && route.method === 'POST') })),
         }
       : {}),
   },

@@ -20,7 +20,9 @@
     "test:integration:postgres": "node --test --test-skip-pattern=\"turso|neon\" tests/factory-lifecycle.test.ts",
     "typecheck": "tsc --noEmit",
     "pretest:integration": "npm run build",
-    "pretest:integration:postgres": "npm run build"
+    "pretest:integration:postgres": "npm run build",
+    "test:intake": "node --test tests/observability-intake.test.ts",
+    "pretest:intake": "npm run build"
   },
   "devDependencies": {
     "@types/node": "^22.20.7",
@@ -34,6 +36,7 @@
     "@mastra/factory": "latest",
     "@mastra/libsql": "latest",
     "@mastra/pg": "latest",
-    "pg-connection-string": "^2.14.1"
+    "pg-connection-string": "^2.14.1",
+    "zod": "4.6.7"
   }
 }

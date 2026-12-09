@@ -1,0 +1,402 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createHmac, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtemp, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import type { ServerResponse } from 'node:http';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import type { Signal } from '../../src/extensions/observability/contracts.ts';
+import type { Incident, Task } from '../../src/extensions/observability/storage.ts';
+
+const require = createRequire(import.meta.url);
+const entry = fileURLToPath(new URL('../../.mastra/output/index.mjs', import.meta.url));
+export type Snapshot = {
+  incidents: { id: string; data: Incident }[];
+  tasks: { id: string; data: Task }[];
+  receipts: unknown[];
+  occurrences: unknown[];
+  handoffs: { id: string; data: Record<string, any> }[];
+};
+export async function until<T>(
+  read: () => Promise<T>,
+  check: (value: T) => boolean,
+  message: string,
+  timeout = 20000,
+): Promise<T> {
+  const end = Date.now() + timeout;
+  let value: T;
+  do {
+    value = await read();
+    if (check(value)) return value;
+    await setTimeout(50);
+  } while (Date.now() < end);
+  throw new Error(`${message}: ${JSON.stringify(value!)}`);
+}
+async function port() {
+  const server = createServer();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  await new Promise<void>(resolve => server.close(() => resolve()));
+  return address.port;
+}
+export async function fixtureModel() {
+  const requests: Record<string, any>[] = [];
+  const held: { body: Record<string, any>; response: ServerResponse }[] = [];
+  const counts = new Map<string, number>();
+  let hold = false;
+  let invalid = false;
+  let timeout = false;
+  let briefFields: Record<string, unknown> = {};
+  function respond(response: ServerResponse, body: Record<string, any>, disposition = 'forward') {
+    const text = JSON.stringify(
+      invalid
+        ? { disposition: 'forward' }
+        : {
+            disposition,
+            symptom: 'Observed checkout behavior',
+            category: 'exception',
+            impact: 'Unknown beyond the reported facts',
+            reason:
+              disposition === 'forward'
+                ? 'A plausible application defect warrants repository investigation'
+                : disposition === 'dismiss'
+                  ? 'The reported validation rejection is expected behavior'
+                  : 'The available signal does not establish an application symptom',
+            supportingFacts: ['The supplied normalized provider summary supports this disposition'],
+            ...briefFields,
+          },
+    );
+    if (body.stream) {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.write(
+        `data: ${JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 0, model: body.model, choices: [{ index: 0, delta: { role: 'assistant', content: text }, finish_reason: null }] })}\n\n`,
+      );
+      response.end(
+        `data: ${JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 0, model: body.model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } })}\n\ndata: [DONE]\n\n`,
+      );
+    } else {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(
+        JSON.stringify({
+          id: 'fixture',
+          object: 'chat.completion',
+          created: 0,
+          model: body.model,
+          choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }),
+      );
+    }
+  }
+  const server = createServer(async (request, response) => {
+    if (!request.url?.endsWith('/chat/completions')) {
+      response.writeHead(404);
+      response.end();
+      return;
+    }
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    requests.push(body);
+    const text = JSON.stringify(body.messages);
+    const label = /expected-validation/.test(text)
+      ? 'dismiss'
+      : /ambiguous-signal/.test(text)
+        ? 'await_evidence'
+        : 'forward';
+    counts.set(label, (counts.get(label) || 0) + 1);
+    if (hold || timeout) {
+      held.push({ body, response });
+      return;
+    }
+    respond(response, body, label);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  return {
+    endpoint: `http://127.0.0.1:${address.port}/v1`,
+    requests,
+    counts,
+    setInvalid(value: boolean) {
+      invalid = value;
+    },
+    setTimeout(value: boolean) {
+      timeout = value;
+    },
+    setHold(value: boolean) {
+      hold = value;
+    },
+    setBriefFields(value: Record<string, unknown>) {
+      briefFields = value;
+    },
+    heldRequests() {
+      return held.filter(item => !item.response.destroyed && !item.response.writableEnded).length;
+    },
+    release() {
+      for (const item of held.splice(0)) if (!item.response.destroyed) respond(item.response, item.body);
+    },
+    async close() {
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    },
+  };
+}
+export function signal(id: string, overrides: Partial<Signal> = {}): Signal {
+  return {
+    incidentId: id,
+    occurrenceId: `${id}-1`,
+    countMode: 'event',
+    count: 1,
+    kind: 'exception',
+    status: 'open',
+    severity: 'error',
+    summary: `Checkout defect ${id}`,
+    project: 'checkout',
+    service: 'checkout',
+    environment: 'production',
+    observedAt: new Date().toISOString(),
+    origin: 'application',
+    references: [{ kind: 'issue', id }],
+    ...overrides,
+  };
+}
+export async function runtime(backend: 'libsql' | 'postgres', endpoint: string) {
+  const root = await mkdtemp(join(tmpdir(), `intake-${backend}-`));
+  const listenPort = await port();
+  const base = `http://127.0.0.1:${listenPort}`;
+  const namespace = randomBytes(6).toString('hex');
+  const ids = [
+    'replay',
+    'generic',
+    'invalid',
+    'eligible',
+    'routes',
+    'retry',
+    'budget',
+    'cooldown',
+    'samples',
+    'other-scope',
+    'sentry',
+    'mapping',
+    'origin',
+    'config-map',
+    'scope-change',
+    'sensitive',
+    'counts',
+  ];
+  const keys = Object.fromEntries(
+    ids.map(id => [
+      id,
+      id === 'sentry' ? randomBytes(32).toString('hex') : `whsec_${randomBytes(32).toString('base64')}`,
+    ]),
+  );
+  const application = {
+    project: 'checkout',
+    service: 'checkout',
+    orgId: 'local',
+    userId: 'local',
+    factoryProjectId: 'trusted-project',
+    repository: 'https://github.com/example/checkout',
+    branch: 'main',
+    language: 'TypeScript',
+    applicationType: 'web',
+    remediation: 'report-only',
+  };
+  const config = {
+    connections: ids.map(id => ({
+      id: `${namespace}-${id}`,
+      orgId: 'local',
+      provider: id === 'sentry' ? 'sentry' : 'generic',
+      installation: 'installation',
+      projects: ['checkout', 'unmapped'],
+      secretEnv: `SIGNING_${id.replaceAll('-', '_').toUpperCase()}`,
+      applications:
+        id === 'mapping'
+          ? [application, { ...application, service: 'inventory', repository: 'https://github.com/example/inventory' }]
+          : [application],
+      policy: {
+        cooldownMs: id === 'cooldown' ? 60000 : 0,
+        budget: id === 'budget' ? 1 : 100,
+        ...(id === 'eligible' ? { minimumCount: 2 } : {}),
+        ...(id === 'samples' ? { minimumSamples: 100, minimumRegressionRatio: 2 } : {}),
+      },
+    })),
+    pretriage: {
+      endpoint,
+      model: 'openai/gpt-5-mini',
+      timeoutMs: 800,
+      leaseMs: 1500,
+      retryMs: 1500,
+      maxAttempts: 2,
+      intervalMs: 100,
+    },
+  };
+  const path = join(root, 'connections.json');
+  await writeFile(path, JSON.stringify(config));
+  const configured =
+    backend === 'postgres'
+      ? { DATABASE_PROVIDER: 'postgres', DATABASE_URL: process.env.F2_TEST_POSTGRES_URL }
+      : { DATABASE_PROVIDER: 'local', MASTRA_STORAGE_URL: `file:${join(root, 'mastra.db')}` };
+  if (backend === 'postgres')
+    assert.ok(configured.DATABASE_URL, 'F2_TEST_POSTGRES_URL must attach an isolated local PostgreSQL test database');
+  const env = {
+    PATH: process.env.PATH,
+    HOME: root,
+    TMPDIR: tmpdir(),
+    LANG: 'en_US.UTF-8',
+    NODE_ENV: 'development',
+    HOST: '127.0.0.1',
+    PORT: String(listenPort),
+    MASTRA_PROJECT_ROOT: root,
+    MASTRA_APP_DATA_DIR: join(root, 'app-data'),
+    MASTRA_TELEMETRY_DISABLED: '1',
+    FACTORY_CREDENTIAL_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
+    OPENAI_API_KEY: 'fixture-only',
+    OBSERVABILITY_CONFIG_PATH: path,
+    ...configured,
+    ...Object.fromEntries(ids.map(id => [`SIGNING_${id.replaceAll('-', '_').toUpperCase()}`, keys[id]])),
+  };
+  let output = '';
+  function processRuntime(listenPort: number) {
+    const base = `http://127.0.0.1:${listenPort}`;
+    let child: ReturnType<typeof spawn> | undefined;
+    async function stop(signal: NodeJS.Signals = 'SIGTERM') {
+      if (!child || child.exitCode !== null || child.signalCode !== null) return;
+      const closed = once(child, 'close');
+      child.kill(signal);
+      const timer = globalThis.setTimeout(() => child?.kill('SIGKILL'), 5000);
+      timer.unref();
+      await closed;
+      clearTimeout(timer);
+    }
+    async function start() {
+      child = spawn(process.execPath, [entry], { cwd: root, env: { ...env, PORT: String(listenPort) }, stdio: 'pipe' });
+      child.stdout!.on('data', chunk => (output += chunk));
+      child.stderr!.on('data', chunk => (output += chunk));
+      for (let attempt = 0; attempt < 300; attempt++) {
+        if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Runtime failed: ${output}`);
+        try {
+          await fetch(`${base}/api/health`, { signal: AbortSignal.timeout(500) });
+          return;
+        } catch {
+          await setTimeout(100);
+        }
+      }
+      await stop();
+      throw new Error(`Runtime did not listen: ${output}`);
+    }
+    return { start, stop, base };
+  }
+  const primary = processRuntime(listenPort);
+  const replicas: ReturnType<typeof processRuntime>[] = [];
+  async function operator(path: string, method = 'GET', target = base) {
+    path = path.replace(/(\/observability\/connections\/)([^/]+)/, (_, prefix, id) => `${prefix}${namespace}-${id}`);
+    const response = await fetch(`${target}${path}`, { method, headers: { Origin: target } });
+    const text = await response.text();
+    assert.ok(response.ok, `${method} ${path}: ${response.status} ${text}`);
+    return JSON.parse(text);
+  }
+  async function send(
+    id: string,
+    payload: unknown,
+    delivery = randomBytes(12).toString('hex'),
+    headers: Record<string, string> = {},
+    target = base,
+  ) {
+    const body = Buffer.from(typeof payload === 'string' ? payload : JSON.stringify(payload));
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const signing: Record<string, string> =
+      id === 'sentry'
+        ? {
+            'sentry-hook-signature': createHmac('sha256', keys[id]).update(body).digest('hex'),
+            'sentry-hook-request-id': delivery,
+            'sentry-hook-resource': 'issue',
+          }
+        : {
+            'webhook-id': delivery,
+            'webhook-timestamp': timestamp,
+            'webhook-signature': `v1,${createHmac('sha256', Buffer.from(keys[id].slice(6), 'base64'))
+              .update(`${delivery}.${timestamp}.`)
+              .update(body)
+              .digest('base64')}`,
+          };
+    return fetch(`${target}/webhooks/observability/${namespace}-${id}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...signing, ...headers },
+      body,
+    });
+  }
+  async function faultPersistence(operation: () => Promise<void>) {
+    // Real database DDL makes receipt persistence unavailable; no product boundary is mocked.
+    if (backend === 'libsql') {
+      const { createClient } = require('@libsql/client');
+      const client = createClient({ url: configured.MASTRA_STORAGE_URL });
+      await client.execute('ALTER TABLE observability_receipts RENAME TO observability_receipts_outage');
+      try {
+        await operation();
+      } finally {
+        await client.execute('ALTER TABLE observability_receipts_outage RENAME TO observability_receipts');
+        client.close();
+      }
+    } else {
+      const { Pool } = require('pg');
+      const pool = new Pool({ connectionString: configured.DATABASE_URL });
+      await pool.query('ALTER TABLE observability_receipts RENAME TO observability_receipts_outage');
+      try {
+        await operation();
+      } finally {
+        await pool.query('ALTER TABLE observability_receipts_outage RENAME TO observability_receipts');
+        await pool.end();
+      }
+    }
+  }
+  await primary.start();
+  return {
+    base,
+    receiver: (id: string) => `${base}/webhooks/observability/${namespace}-${id}`,
+    send,
+    operator,
+    stop: primary.stop,
+    start: primary.start,
+    async configure(id: string, changes: Record<string, unknown>) {
+      Object.assign(
+        config.connections.find(connection => connection.id === `${namespace}-${id}`)!,
+        changes,
+      );
+      await writeFile(path, JSON.stringify(config));
+    },
+    async configurePretriage(changes: Partial<typeof config.pretriage>) {
+      Object.assign(config.pretriage, changes);
+      await writeFile(path, JSON.stringify(config));
+    },
+    async startReplica() {
+      const replica = processRuntime(await port());
+      replicas.push(replica);
+      await replica.start();
+      return {
+        stop: replica.stop,
+        operator: (path: string, method = 'GET') => operator(path, method, replica.base),
+        send: (id: string, payload: unknown, delivery?: string, headers?: Record<string, string>) =>
+          send(id, payload, delivery, headers, replica.base),
+      };
+    },
+    faultPersistence,
+    crash: () => primary.stop('SIGKILL'),
+    output: () => output,
+    snapshot: (id: string) => operator(`/observability/connections/${id}`) as Promise<Snapshot>,
+    async close() {
+      await Promise.all([primary.stop(), ...replicas.map(replica => replica.stop())]);
+      for (const secret of Object.values(keys))
+        assert.ok(!output.includes(secret), 'Signing credentials must never enter runtime logs');
+    },
+  };
+}

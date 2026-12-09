@@ -11,9 +11,29 @@
   "scripts": {
     "setup": "npm ci && node scripts/setup.mjs",
     "format": "oxfmt .",
-    "format:check": "oxfmt --check ."
+    "format:check": "oxfmt --check .",
+    "dev": "node scripts/cli.mjs dev",
+    "build": "node scripts/cli.mjs build",
+    "start": "node scripts/cli.mjs start",
+    "test:unit": "node --test tests/configuration.test.ts",
+    "test:integration": "node --test tests/factory-lifecycle.test.ts",
+    "test:integration:postgres": "node --test --test-skip-pattern=\"turso|neon\" tests/factory-lifecycle.test.ts",
+    "typecheck": "tsc --noEmit",
+    "pretest:integration": "npm run build",
+    "pretest:integration:postgres": "npm run build"
   },
   "devDependencies": {
-    "oxfmt": "latest"
+    "@types/node": "^22.20.7",
+    "mastra": "latest",
+    "oxfmt": "latest",
+    "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "@libsql/core": "^0.18.0",
+    "@mastra/core": "latest",
+    "@mastra/factory": "latest",
+    "@mastra/libsql": "latest",
+    "@mastra/pg": "latest",
+    "pg-connection-string": "^2.14.1"
   }
 }

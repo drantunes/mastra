@@ -1,0 +1,40 @@
+import type { IMastraAuthProvider } from '@mastra/core/server';
+
+type AuthRequest = Parameters<IMastraAuthProvider['authenticateToken']>[1];
+
+const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+/** Single-user identity for a server bound to one exact loopback origin. */
+export function localOperatorAuth(origin: string): IMastraAuthProvider {
+  const expected = new URL(origin);
+  if (!['127.0.0.1', '[::1]', 'localhost'].includes(expected.hostname)) {
+    throw new Error('Local operator identity requires a loopback origin.');
+  }
+  function accepts(input: AuthRequest): boolean {
+    const request = input instanceof Request ? input : input.raw instanceof Request ? input.raw : undefined;
+    if (!request) return false;
+    const url = new URL(request.url);
+    if (url.origin !== expected.origin || request.headers.get('host') !== expected.host) return false;
+    const suppliedOrigin = request.headers.get('origin');
+    if (suppliedOrigin && suppliedOrigin !== expected.origin) return false;
+    if (!READ_METHODS.has(request.method) && suppliedOrigin !== expected.origin) return false;
+    const site = request.headers.get('sec-fetch-site');
+    return !site || site === 'same-origin' || site === 'none';
+  }
+  return {
+    name: 'local-operator',
+    async authenticateToken(_token, request) {
+      return accepts(request)
+        ? {
+            id: 'local',
+            name: 'Local operator',
+            organizationId: 'local',
+            role: 'owner',
+          }
+        : null;
+    },
+    authorizeUser(_user, request) {
+      return accepts(request);
+    },
+  };
+}

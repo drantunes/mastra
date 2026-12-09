@@ -10,5 +10,11 @@
   "printWidth": 120,
   "arrowParens": "avoid",
   "sortPackageJson": false,
-  "ignorePatterns": ["node_modules/**", ".mastra/**", "package-lock.json"]
+  "ignorePatterns": [
+    "node_modules/**",
+    ".mastra/**",
+    "package-lock.json",
+    "src/mastra/public/factory/**",
+    "examples/monitored-app/**"
+  ]
 }

@@ -1,0 +1,37 @@
+import { Mastra } from '@mastra/core';
+import { MastraFactory } from '@mastra/factory';
+import { factoryConfiguration, isHostedExecution, projectScope, serverAddress } from '../configs/factory.ts';
+import { registerObservabilityBoard } from '../configs/observability-board.ts';
+import { loadProjectEnvironment } from '../core/environment.ts';
+import { createFactoryStorage, selectStorageConfiguration } from '../core/storage.ts';
+
+loadProjectEnvironment();
+const scope = projectScope(process.env);
+// Validate configuration before opening a database. Errors never include connection values.
+const address = serverAddress(process.env);
+const selection = selectStorageConfiguration();
+const storage = createFactoryStorage(selection);
+export const factory = new MastraFactory(factoryConfiguration(storage, process.env));
+const prepared = await factory.prepare();
+await registerObservabilityBoard(factory, scope);
+
+export const mastra = new Mastra({
+  ...prepared,
+  storage: prepared.storage,
+  workers: prepared.workers,
+  workflows: prepared.workflows,
+  pubsub: prepared.pubsub,
+  server: {
+    ...prepared.server,
+    ...address,
+    // Factory's routes resolve their own tenants. Require the same local boundary
+    // first, including routes which Factory normally marks framework-public.
+    ...(!isHostedExecution(process.env)
+      ? {
+          apiRoutes: prepared.server?.apiRoutes?.map(route => ({ ...route, requiresAuth: true })),
+        }
+      : {}),
+  },
+});
+await factory.finalize();
+console.info(`[production-issues] Factory ready; storage=${selection.provider}; driver=${storage.constructor.name}`);

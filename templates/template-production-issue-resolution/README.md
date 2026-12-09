@@ -1,60 +1,48 @@
 # Production Issue Resolution
 
-Receive signed production monitoring signals and use a Mastra pre-triage agent to decide which incidents warrant investigation. Keep normalized facts, decisions and pending Factory handoffs across restarts using a local database, Turso, Neon or PostgreSQL.
+Send a production error or metric alert from Sentry or another monitoring tool. A Mastra agent reviews the incident and queues a Factory handoff when it finds a plausible defect. You can inspect the decision and its reason in the incident history.
 
 ## Why we built this
 
-Production investigations need durable context and a clear place for human review. This template groups repeated observations, filters noise using trusted application policy, and preserves an incident brief for review. A plausible defect produces a pending native handoff; expected events and insufficient evidence retain their reasons in local history.
+One checkout failure can trigger dozens of alerts. The template groups them into one incident and uses your service mapping to identify the repository that owns it.
 
 ## Prerequisites
 
-- **[OpenAI API key](https://platform.openai.com/api-keys)**: set `OPENAI_API_KEY` in `.env`. Factory also requires a key enrolled for your local operator in **Settings → Providers** before running model sessions.
-- Local setup generates `FACTORY_CREDENTIAL_ENCRYPTION_KEY`. Keep this key with the database when restarting or restoring the installation.
-- To receive monitoring signals, configure a Sentry integration client secret or a separate generic webhook signing key for each connection. Follow [connection setup and signing](docs/observability.md). The pre-triage agent uses the server-side OpenAI key.
-- Managed storage is optional locally. See [storage and deployment configuration](docs/storage.md) for the required attachment variables.
+- Set `OPENAI_API_KEY` in `.env` for pre-triage. To run model sessions in Factory, also add the key under **Settings → Providers**. [Get an OpenAI API key](https://platform.openai.com/api-keys)
+- For monitoring, get the Sentry integration client secret or create a signing key for each generic sender. [Webhook setup](docs/observability.md)
 
 ## Quickstart 🚀
 
-1. **Open the project**
-   - From the Mastra checkout, run `cd templates/template-production-issue-resolution`.
-   - For a standalone copy, open its root directory, where this README and `package.json` are located.
-2. **Set up the project**
-   - Run `npm run setup` to install dependencies and create `.env` from `.env.example`. Existing environment values are preserved, and a missing or blank encryption key is generated once.
-   - Fill in the credentials described under Prerequisites.
-3. **Create a Factory project**
-   - Run `npm run dev` and open [Factory](http://127.0.0.1:4111).
-   - The local operator signs in automatically. Create a project named **Checkout incidents** and save its project ID from the project URL.
-   - In `.env`, set `FACTORY_ORG_ID=local` and `FACTORY_PROJECT_ID` to that ID, then restart the server.
-4. **Open the board**
-   - Open **Checkout incidents** and select **Production issues**. The project retains the same identity after the restart, and its board contains **Received**, **Investigating**, **Human review** and **Closed** phases.
-   - Before starting a model session, add your OpenAI key in Factory's **Settings → Providers** for the local operator. Factory stores account credentials encrypted in the configured database.
+1. **Set up the template.** From the Mastra checkout, run the commands below. In a standalone copy, run the setup command from the project root.
 
-5. **Connect monitoring**
-   - Copy [the connection example](docs/observability.example.json), fill in your trusted application mapping, set `OBSERVABILITY_CONFIG_PATH` in `.env`, and restart. Follow the [intake guide](docs/observability.md) for the provider signing contract.
-   - Send a signed incident and inspect its disposition and pending handoff through the authenticated connection endpoint. Card delivery and repository investigation are separate from this intake.
+   ```sh
+   cd templates/template-production-issue-resolution
+   npm run setup
+   ```
+
+   Setup creates `.env` and generates the encryption key. Add your OpenAI key and keep the encryption key with the database.
+
+2. **Create a project.** Run `npm run dev`, open [Factory](http://127.0.0.1:4111) and create **Checkout incidents**. Copy the project ID from its URL.
+3. **Connect the board.** Set `FACTORY_ORG_ID=local` and `FACTORY_PROJECT_ID` to the project ID in `.env`. Restart the server and open **Production issues** in the project.
+4. **Connect monitoring.** Copy the example below, fill in your installation, project, service and repository, then set `OBSERVABILITY_CONFIG_PATH=observability.config.json` in `.env` and restart. [Configure the sender](docs/observability.md)
+
+   ```sh
+   cp docs/observability.example.json observability.config.json
+   ```
 
 ## Try it out
 
-- Restart `npm run dev` and reopen **Checkout incidents**. Its project ID and Production issues board remain the same.
-- Create a second project. The Production issues board is installed only for the project configured in `.env`.
-- Create an operator-owned board in another project, then restart. It keeps its own phases and behavior.
-- Resend one signed monitoring occurrence. Its grouped count and pre-triage work remain stable.
-- Compare a plausible defect, expected validation rejection and ambiguous signal in the connection history.
+- Send a signed checkout error. Open `/observability/connections/<id>` as an organization administrator to see the decision. A `forward` decision queues a handoff.
+- Resend the same occurrence. The count stays the same.
+- Restart Factory and reopen **Checkout incidents**. The board and incident history persist.
 
 ## Customization
 
-- Ask your coding agent, “Explore the Production issues board and propose a plan to add a waiting-for-evidence phase before changing the code.” Its definition is in `src/configs/observability-board.ts`.
-- Add a monitoring source using the [provider adapter guide](docs/provider-adapters.md). Configure filters, count/sample thresholds, cooldown and investigation budgets in the connection file.
-- Select a managed database in `.env` using [the storage guide](docs/storage.md). Keep the encryption key unchanged when moving the database and its stored credentials.
+- Ask your coding agent to review `src/configs/observability-board.ts` and propose how to add a **Waiting for evidence** phase.
+- Adjust severity, minimum count and cooldown in the connection file, or register another monitoring tool. [Provider adapter guide](docs/provider-adapters.md)
 
-## Local access
-
-Factory binds to `127.0.0.1:4111` by default. Open that exact origin. Local access uses a single operator and organization, both named `local`, with no external account. Requests must use the configured loopback host; writes must include the same local `Origin`. Repository commands receive an explicit environment allowlist that excludes application credentials.
-
-`npm run dev` is the verified local entry with the local operator and default file database. `npm run build` creates the production artifact, and `npm start` launches it with production configuration. Managed deployments retain Platform authentication and sandbox configuration. [Configure storage, restore state, and run checks](docs/storage.md).
+Local development uses a file database. For Turso, Neon or PostgreSQL, see the [storage and deployment guide](docs/storage.md).
 
 ## About Mastra templates
 
-This template lives in the [Mastra monorepo](https://github.com/mastra-ai/mastra/tree/main/templates).
-
-[Want to contribute?](https://github.com/mastra-ai/mastra/blob/main/CONTRIBUTING.md)
+Browse the [Mastra templates](https://github.com/mastra-ai/mastra/tree/main/templates) or read the [contribution guide](https://github.com/mastra-ai/mastra/blob/main/CONTRIBUTING.md).

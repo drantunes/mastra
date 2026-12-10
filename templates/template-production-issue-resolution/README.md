@@ -8,8 +8,8 @@ One checkout failure can trigger dozens of alerts. The template groups them into
 
 ## Prerequisites
 
-- Set `OPENAI_API_KEY` in `.env` for pre-triage. To run model sessions in Factory, also add the key under **Settings → Providers**. [Get an OpenAI API key](https://platform.openai.com/api-keys)
-- For monitoring, get the Sentry integration client secret or create a signing key for each generic sender. [Webhook setup](docs/observability.md)
+- **[OpenAI API key](https://platform.openai.com/api-keys)**: set `OPENAI_API_KEY` in `.env` for pre-triage. To run model sessions in Factory, also add the key under **Settings → Providers**.
+- **[Sentry integration](https://docs.sentry.io/integrations/integration-platform/webhooks/)**: set `SENTRY_PROJECT_ID`, `SENTRY_INSTALLATION_ID` and `SENTRY_CLIENT_SECRET` from your integration and project. Set `APPLICATION_REPOSITORY` to the application repository URL. For polling, also set `SENTRY_ORGANIZATION` and `SENTRY_AUTH_TOKEN`. [Connection setup](docs/observability.md)
 
 ## Quickstart 🚀
 
@@ -24,11 +24,7 @@ One checkout failure can trigger dozens of alerts. The template groups them into
 
 2. **Create a project.** Run `npm run dev`, open [Factory](http://127.0.0.1:4111) and create **Checkout incidents**. Copy the project ID from its URL.
 3. **Connect the board.** Set `FACTORY_ORG_ID=local` and `FACTORY_PROJECT_ID` to the project ID in `.env`. Restart the server and open **Production issues** in the project.
-4. **Connect monitoring.** Copy the example below, fill in your installation, project, service and repository, then set `OBSERVABILITY_CONFIG_PATH=observability.config.json` in `.env` and restart. [Configure the sender](docs/observability.md)
-
-   ```sh
-   cp docs/observability.example.json observability.config.json
-   ```
+4. **Connect monitoring.** Fill in the Sentry and repository values in `.env`. Review the shared application mapping in [`src/configs/observability.ts`](src/configs/observability.ts) and restart. The default connection is `checkout-sentry`, with service `checkout` on branch `main`. [Configure the sender and optional polling](docs/observability.md)
 
 ## Try it out
 
@@ -39,7 +35,7 @@ One checkout failure can trigger dozens of alerts. The template groups them into
 ## Customization
 
 - Ask your coding agent to review `src/configs/observability-board.ts` and propose how to add a **Waiting for evidence** phase.
-- Adjust severity, minimum count and cooldown in the connection file, or register another monitoring tool. [Provider adapter guide](docs/provider-adapters.md)
+- Set `POLICY.ENVIRONMENTS` or `POLICY.SEVERITIES` in `.env`, or edit `src/configs/observability.ts` to add connections with individual policies. Shared defaults are optional; production and warning/error/fatal are used when omitted. [Configuration guide](docs/observability.md) · [Provider adapter guide](docs/provider-adapters.md)
 
 Local development uses a file database. For Turso, Neon or PostgreSQL, see the [storage and deployment guide](docs/storage.md).
 

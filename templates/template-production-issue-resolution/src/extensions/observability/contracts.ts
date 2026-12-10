@@ -65,9 +65,32 @@ export const signalSchema = z.object({
 });
 export type Signal = z.infer<typeof signalSchema>;
 export type EvidenceResult = { status: 'unsupported' | 'unavailable' | 'denied' | 'expired' | 'empty'; reason: string };
+export type PollRequest = {
+  origin: string;
+  organization: string;
+  token: string;
+  projects: string[];
+  environments: string[];
+  start: string;
+  end: string;
+  cursor?: string;
+  limit: number;
+  signal: AbortSignal;
+};
+export type PollPage = { signals: Signal[]; nextCursor?: string };
+export class ProviderReadError extends Error {
+  readonly status: 'denied' | 'unavailable' | 'throttled' | 'invalid' | 'expired';
+  readonly retryAt?: number;
+  constructor(status: ProviderReadError['status'], retryAt?: number) {
+    super(`Provider read ${status}`);
+    this.status = status;
+    this.retryAt = retryAt;
+  }
+}
 export interface ProviderAdapter {
   readonly id: string;
   readonly capabilities: { webhook: boolean; polling: boolean; evidence: boolean };
+  poll?(request: PollRequest): Promise<PollPage>;
   healthCheck(): Promise<{ status: 'configured' }>;
   verifyWebhook(bytes: Buffer, headers: Headers, secret: string, now: number): string;
   normalizeWebhook(payload: unknown, headers: Headers): { installation: string; signal: Signal };

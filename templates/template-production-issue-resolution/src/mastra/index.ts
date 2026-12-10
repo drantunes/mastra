@@ -1,6 +1,7 @@
 import { Mastra } from '@mastra/core';
 import { receiverPath, ObservabilityIntegration } from '../extensions/observability/integration.ts';
-import { loadObservabilityConfiguration } from '../configs/observability.ts';
+import { observabilityConfiguration } from '../configs/observability.ts';
+import { loadObservabilityConfiguration } from '../core/observability.ts';
 import { MastraFactory } from '@mastra/factory';
 import { factoryConfiguration, isHostedExecution, projectScope, serverAddress } from '../configs/factory.ts';
 import { registerObservabilityBoard } from '../configs/observability-board.ts';
@@ -12,12 +13,9 @@ const scope = projectScope(process.env);
 // Validate configuration before opening a database. Errors never include connection values.
 const address = serverAddress(process.env);
 const selection = selectStorageConfiguration();
+const monitoring = await loadObservabilityConfiguration(process.env, observabilityConfiguration(process.env));
 const storage = createFactoryStorage(selection);
-const observability = new ObservabilityIntegration(
-  await loadObservabilityConfiguration(process.env),
-  storage,
-  process.env,
-);
+const observability = new ObservabilityIntegration(monitoring, storage, process.env);
 await observability.prepare();
 export const factory = new MastraFactory({
   ...factoryConfiguration(storage, process.env),

@@ -15,14 +15,16 @@
     "dev": "node scripts/cli.mjs dev",
     "build": "node scripts/cli.mjs build",
     "start": "node scripts/cli.mjs start",
-    "test:unit": "node --test tests/configuration.test.ts",
+    "test:unit": "node --test tests/configuration.test.ts tests/observability-configuration.test.ts",
     "test:integration": "node --test tests/factory-lifecycle.test.ts",
     "test:integration:postgres": "node --test --test-skip-pattern=\"turso|neon\" tests/factory-lifecycle.test.ts",
     "typecheck": "tsc --noEmit",
     "pretest:integration": "npm run build",
     "pretest:integration:postgres": "npm run build",
     "test:intake": "node --test tests/observability-intake.test.ts",
-    "pretest:intake": "npm run build"
+    "pretest:intake": "npm run build",
+    "test:polling": "node --test tests/observability-polling.test.ts",
+    "pretest:polling": "npm run build"
   },
   "devDependencies": {
     "@types/node": "^22.20.7",

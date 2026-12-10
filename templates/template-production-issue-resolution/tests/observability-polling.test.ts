@@ -1,0 +1,355 @@
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { connectionSchema } from '../src/core/observability.ts';
+import { createFactoryStorage } from '../src/core/storage.ts';
+import { IntakeStorage } from '../src/extensions/observability/storage.ts';
+import { signal } from './helpers/intake-runtime.ts';
+import { test } from 'node:test';
+import { setTimeout } from 'node:timers/promises';
+import { fixtureModel, runtime, until } from './helpers/intake-runtime.ts';
+import { issue, json, sentryServer, type ProviderRequest } from './helpers/sentry-server.ts';
+
+for (const backend of ['libsql', 'postgres'] as const) {
+  test(`${backend} hybrid_poll_and_webhook_share_one_incident`, { timeout: 120000 }, async t => {
+    const provider = await sentryServer();
+    t.after(() => provider.close());
+    const model = await fixtureModel();
+    t.after(() => model.close());
+    const snapshot = issue('checkout-defect', { count: '10' });
+    const firstPage: ProviderRequest[] = [];
+    provider.handle(request => {
+      if (request.url.pathname.includes('/sentry/') && request.url.searchParams.get('project') === 'checkout') {
+        if (!request.url.searchParams.has('cursor') && firstPage.length === 0) firstPage.push(request);
+        else json(request.response, [snapshot]);
+      } else json(request.response, []);
+    });
+    const app = await runtime(backend, model.endpoint, provider);
+    t.after(() => app.close());
+    await until(
+      async () => firstPage.length,
+      count => count === 1,
+      'The first poll must reach the actual regional HTTPS endpoint',
+    );
+    for (let index = 0; index < 10; index++) {
+      const payload = {
+        installation: { uuid: 'installation' },
+        action: 'created',
+        data: {
+          issue: snapshot,
+          event: { event_id: `checkout-event-${index}`, datetime: snapshot.lastSeen, environment: 'production' },
+        },
+      };
+      assert.equal((await app.send('sentry', payload, `event-${index}`)).status, 202);
+    }
+    const forwarded = await until(
+      () => app.snapshot('sentry'),
+      state => state.handoffs.length === 1,
+      'Hybrid webhook events must reach the real pre-triage agent',
+    );
+    assert.equal(forwarded.incidents[0].data.count, 10);
+    // A malicious Link can contribute only its cursor. Credentials and all query
+    // scope must remain bound to the configured regional endpoint.
+    json(firstPage[0].response, [snapshot], {
+      Link: '<https://attacker.invalid/steal?project=-1&cursor=page-two>; rel="next"; results="true"; cursor="page-two"',
+    });
+    const complete = await until(
+      () => app.snapshot('sentry'),
+      state => state.polls[0]?.data.pages === 2 && !state.polls[0].data.backlog,
+      'Both bounded pages must be committed',
+    );
+    assert.equal(complete.incidents.length, 1);
+    assert.equal(complete.incidents[0].data.count, 10, 'Snapshot totals cover the same webhook occurrences');
+    assert.equal(complete.handoffs.length, 1);
+    assert.equal(complete.tasks.filter(row => row.data.status === 'complete').length, 1);
+    assert.equal(complete.occurrences.length, 11, 'Ten event IDs and one stable snapshot remain after repeated pages');
+    assert.equal(
+      model.requests.filter(request => JSON.stringify(request).includes('checkout-defect')).length,
+      1,
+      'Unchanged facts reuse the actual agent decision',
+    );
+    const slow = await until(
+      () => app.snapshot('sentry-slow'),
+      state => state.polls[0]?.data.health === 'healthy',
+      'The second independent schedule must also complete',
+    );
+    assert.ok(slow.polls[0].data.nextDue - complete.polls[0].data.nextDue > 3500000);
+    const firstWindow = complete.polls[0].data.watermark!;
+    const beforeRestart = complete.polls[0].data.nextDue;
+    await app.stop();
+    await app.start();
+    assert.equal(
+      (await app.snapshot('sentry')).polls[0].data.nextDue,
+      beforeRestart,
+      'Restart must retain the completed schedule',
+    );
+    await until(
+      () => app.snapshot('sentry'),
+      state => state.polls[0].data.watermark !== firstWindow,
+      'Only the short schedule must become due again',
+      40000,
+    );
+    assert.equal(provider.requests.filter(request => request.url.pathname.includes('/sentry-slow/')).length, 1);
+    const laterWindow = provider.requests
+      .filter(
+        request =>
+          request.url.pathname.includes('/sentry/') &&
+          request.url.searchParams.get('project') === 'checkout' &&
+          !request.url.searchParams.has('cursor'),
+      )
+      .at(-1)!;
+    assert.ok(
+      Date.parse(laterWindow.url.searchParams.get('start')!) < Date.parse(firstWindow),
+      'Completed windows must overlap',
+    );
+    for (const request of provider.requests) {
+      assert.equal(
+        request.authorization,
+        request.url.pathname.includes('/sentry-isolated/') ? 'Bearer isolated-read-token' : 'Bearer fixture-read-token',
+      );
+      assert.ok(request.url.searchParams.getAll('project').length > 0);
+      assert.deepEqual(request.url.searchParams.getAll('environment'), ['production']);
+      assert.equal(request.url.searchParams.get('query'), '', 'Explicit all-status query reconciles closures');
+      assert.equal(request.url.searchParams.get('limit'), '2');
+      assert.ok(request.url.searchParams.has('start') && request.url.searchParams.has('end'));
+    }
+    const state = await app.snapshot('sentry');
+    assert.equal(state.incidents[0].data.count, 10);
+    assert.equal(state.handoffs.length, 1);
+    assert.ok(!JSON.stringify(state).includes('fixture-read-token'));
+    assert.ok(!app.output().includes('fixture-read-token'));
+    assert.ok(
+      [401, 403].includes(
+        (
+          await fetch(`${app.base}/observability/connections/unknown`, {
+            headers: { Origin: 'https://foreign.invalid' },
+          })
+        ).status,
+      ),
+    );
+  });
+
+  test(`${backend} poll_recovery_fences_stale_workers`, { timeout: 120000 }, async t => {
+    const provider = await sentryServer();
+    t.after(() => provider.close());
+    const model = await fixtureModel();
+    t.after(() => model.close());
+    const pageOne = issue('recovered-issue', { count: '3' });
+    const pageTwo = issue('recovered-issue', { count: '5', lastSeen: new Date().toISOString() });
+    let phase = 'throttle';
+    let deadline = 0;
+    let held: ProviderRequest | undefined;
+    provider.handle(request => {
+      if (!request.url.pathname.includes('/sentry/') || request.url.searchParams.get('project') !== 'checkout') {
+        json(request.response, []);
+        return;
+      }
+      const cursor = request.url.searchParams.get('cursor');
+      if (!cursor)
+        json(request.response, [pageOne], {
+          Link: '<https://de.sentry.io/?cursor=resume>; rel="next"; results="true"',
+        });
+      else if (phase === 'throttle') {
+        deadline = Math.ceil(Date.now() / 1000) * 1000 + 3000;
+        phase = 'hold';
+        json(request.response, {}, { 'Retry-After': '1', 'X-Sentry-Rate-Limit-Reset': String(deadline / 1000) }, 429);
+      } else if (phase === 'hold') {
+        held = request;
+      } else if (phase === 'expired') {
+        phase = 'replayed';
+        json(request.response, {}, {}, 400);
+      } else json(request.response, [pageTwo]);
+    });
+    const app = await runtime(backend, model.endpoint, provider);
+    t.after(() => app.close());
+    const throttled = await until(
+      () => app.snapshot('sentry'),
+      state => state.polls[0]?.data.health === 'throttled',
+      '429 must persist a quota deadline and committed first page',
+    );
+    assert.equal(throttled.polls[0].data.cursor, 'resume');
+    assert.equal(throttled.incidents[0].data.count, 3);
+    assert.equal(throttled.polls[0].data.retryAt, deadline);
+    const oldWatermark = throttled.polls[0].data.watermark;
+    const calls = provider.requests.length;
+    await app.crash();
+    await app.start();
+    if (Date.now() < deadline - 200) {
+      await setTimeout(Math.min(200, deadline - Date.now() - 100));
+      assert.equal(
+        provider.requests.filter(
+          request => request.url.pathname.includes('/sentry/') && request.url.searchParams.has('cursor'),
+        ).length,
+        1,
+        'Restart must honor the persisted throttle deadline',
+      );
+    }
+    await until(
+      async () => held,
+      value => Boolean(value),
+      'The committed cursor must resume after the later provider reset',
+    );
+    assert.ok(held!.at >= deadline);
+    assert.equal(held!.url.searchParams.get('start'), throttled.polls[0].data.windowStart);
+    assert.equal(held!.url.searchParams.get('end'), throttled.polls[0].data.windowEnd);
+    assert.ok(provider.requests.length >= calls);
+    await app.stop();
+    const stopped = await app.inspectPoll('sentry');
+    assert.equal(stopped.leaseUntil, 0, 'Graceful stop aborts the read and releases ownership');
+    assert.equal(stopped.cursor, 'resume', 'Aborted page cannot advance progress');
+    held = undefined;
+    await app.start();
+    await until(
+      async () => held,
+      value => Boolean(value),
+      'Released ownership must be immediately recoverable',
+    );
+    // Kill the owner while its HTTPS page is in flight. The successor must take
+    // over after expiry; the old transport must never admit its late page.
+    await app.crash();
+    phase = 'expired';
+    await app.start();
+    const recovered = await until(
+      () => app.snapshot('sentry'),
+      state =>
+        state.polls[0]?.data.health === 'healthy' &&
+        !state.polls[0].data.backlog &&
+        state.incidents[0]?.data.count === 5,
+      'Expired cursor must restart the fixed window and deduplicate committed pages',
+    );
+    json(held!.response, [issue('late-owner-must-not-enter')]);
+    await setTimeout(150);
+    const final = await app.snapshot('sentry');
+    assert.equal(final.incidents.length, 1);
+    assert.equal(final.incidents[0].data.count, 5);
+    assert.equal(final.occurrences.length, 2);
+    assert.equal(final.handoffs.length, 1);
+    assert.equal(final.polls[0].data.cursor, undefined);
+    assert.notEqual(final.polls[0].data.watermark, oldWatermark);
+    assert.equal(recovered.polls[0].data.leaseUntil, 0);
+    assert.equal(recovered.polls[0].data.owner, undefined);
+    await app.stop();
+    await app.start();
+    assert.equal((await app.snapshot('sentry')).incidents[0].data.count, 5);
+    await app.stop();
+    // Exercise the fencing and atomic admission boundary with two live owners
+    // against the same persistent adapter, including a partially written page.
+    const root = await mkdtemp(join(tmpdir(), 'poll-fencing-'));
+    const factory = createFactoryStorage(
+      backend === 'libsql'
+        ? { provider: 'local', url: `file:${join(root, 'polls.db')}` }
+        : {
+            provider: 'postgres',
+            connectionString: process.env.F3_TEST_POSTGRES_URL || process.env.F2_TEST_POSTGRES_URL!,
+          },
+    );
+    t.after(() => factory.close());
+    const store = new IntakeStorage(factory);
+    const connection = connectionSchema.parse({
+      id: `fencing-${randomBytes(6).toString('hex')}`,
+      orgId: 'local',
+      provider: 'sentry',
+      installation: 'installation',
+      mode: 'poll',
+      secretEnv: 'UNUSED',
+      projects: ['checkout'],
+      applications: [],
+      polling: {
+        origin: 'https://de.sentry.io',
+        organization: 'shopping',
+        tokenEnv: 'TOKEN',
+        timeoutMs: 100,
+        leaseMs: 1000,
+      },
+    });
+    await store.init([connection]);
+    const quota = connection.id;
+    await store.ensurePollQuota(quota);
+    const first = await store.claimPoll(connection, 'old-owner', quota);
+    assert.ok(first);
+    await assert.rejects(
+      store.completePoll(
+        first,
+        [signal('must-roll-back'), signal('invalid-scope', { project: 'foreign' })],
+        'uncommitted',
+      ),
+    );
+    let persisted = await store.snapshot(connection.id);
+    assert.equal(persisted.receipts.length, 0, 'Failure after first receipt must roll back the entire page');
+    assert.equal(persisted.incidents.length, 0);
+    assert.equal((await store.pollSchedule(connection))!.cursor, undefined);
+    assert.equal(await store.claimPoll(connection, 'contender', quota), undefined, 'A live lease cannot be stolen');
+    await setTimeout(1050);
+    const replacement = await store.claimPoll(connection, 'replacement', quota);
+    assert.ok(replacement);
+    assert.equal(await store.completePoll(first, [signal('late-owner')], 'stale-cursor'), false);
+    await store.failPoll(first, 'denied');
+    await store.releasePoll(first);
+    assert.equal(
+      (await store.pollSchedule(connection))!.owner,
+      'replacement',
+      'A stale worker cannot mutate or release a successor claim',
+    );
+    assert.equal(await store.completePoll(replacement, [signal('survives')]), true);
+    persisted = await store.snapshot(connection.id);
+    assert.equal(persisted.incidents.length, 1);
+    assert.equal(persisted.receipts.length, 1);
+    assert.equal((await store.pollSchedule(connection))!.leaseUntil, 0);
+    // Administrative pause also fences an already-fetched page.
+    await store.storage.ops.updateMany(
+      'observability_polls',
+      { id: connection.id },
+      { data: { ...(await store.pollSchedule(connection))!, nextDue: 0 } },
+    );
+    const pausedClaim = await store.claimPoll(connection, 'shutdown-owner', quota);
+    assert.ok(pausedClaim);
+    await store.pause(connection, true);
+    assert.equal(await store.completePoll(pausedClaim, [signal('paused-page')]), false);
+    assert.equal((await store.snapshot(connection.id)).incidents.length, 1);
+    const peer = { ...connection, id: `${connection.id}-peer` };
+    const other = { ...connection, id: `${connection.id}-other` };
+    await store.init([peer, other]);
+    const quotaClaim = await store.claimPoll(peer, 'quota-owner', quota);
+    assert.ok(quotaClaim);
+    const sharedDeadline = Date.now() + 5000;
+    await store.failPoll(quotaClaim, 'throttled', sharedDeadline);
+    assert.equal(
+      await store.claimPoll(other, 'same-caller', quota),
+      undefined,
+      'Different connections sharing a caller must honor one durable quota',
+    );
+    const separateQuota = `${quota}-isolated`;
+    await store.ensurePollQuota(separateQuota);
+    const isolated = await store.claimPoll(other, 'different-caller', separateQuota);
+    assert.ok(isolated, 'An independent caller must progress while another is throttled');
+    await store.completePoll(isolated, []);
+    const reconciledConnection = { ...connection, id: `${connection.id}-status` };
+    await store.init([reconciledConnection]);
+    const open = signal('status-reconciliation', { countMode: 'snapshot', occurrenceId: 'snapshot-open', count: 5 });
+    const closed = { ...open, occurrenceId: 'snapshot-resolved', status: 'resolved' as const };
+    await store.receive(reconciledConnection, 'sentry', 'open-webhook', open);
+    const beforeWebhook = await store.claimPoll(reconciledConnection, 'before-new-webhook', separateQuota);
+    assert.ok(beforeWebhook);
+    await store.receive(reconciledConnection, 'sentry', 'resolved-webhook', closed);
+    assert.equal(await store.completePoll(beforeWebhook, [open], 'status-next'), true);
+    let statusState = await store.snapshot(reconciledConnection.id);
+    assert.equal(
+      (statusState.incidents[0] as any).data.reconcile,
+      true,
+      'An older request cannot override a conflicting webhook',
+    );
+    const afterWebhook = await store.claimPoll(reconciledConnection, 'after-new-webhook', separateQuota);
+    assert.ok(afterWebhook);
+    await store.completePoll(afterWebhook, [closed]);
+    statusState = await store.snapshot(reconciledConnection.id);
+    assert.equal((statusState.incidents[0] as any).data.reconcile, false);
+    assert.equal(
+      (statusState.incidents[0] as any).data.signal.status,
+      'resolved',
+      'Authoritative poll reconciles status even when lastSeen did not change',
+    );
+    assert.equal((statusState.incidents[0] as any).data.count, 5);
+  });
+}

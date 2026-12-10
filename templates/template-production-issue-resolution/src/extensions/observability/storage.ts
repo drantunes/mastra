@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout } from 'node:timers/promises';
 import { UniqueViolationError } from '@mastra/core/storage';
 import type { CollectionSchema, FactoryStorage, FactoryStorageOps } from '@mastra/core/storage';
-import type { Application, Connection } from '../../configs/observability.ts';
+import type { Application, Connection } from '../../core/observability.ts';
 import { safeSignal, type Decision, type Signal } from './contracts.ts';
 
 export const tables = {
@@ -12,6 +12,8 @@ export const tables = {
   incidents: 'observability_incidents',
   tasks: 'observability_pretriage',
   handoffs: 'observability_handoffs',
+  polls: 'observability_polls',
+  quotas: 'observability_quotas',
 };
 const schemas: CollectionSchema[] = Object.values(tables).map(name => ({
   name,
@@ -38,6 +40,7 @@ export type Incident = {
   signal: Signal;
   version: number;
   fingerprint: string;
+  ingressRevision?: number;
   distinctEvents: number;
   snapshotCount: number;
   count: number;
@@ -67,6 +70,27 @@ export type Task = {
   reason?: string;
 };
 type Row<T> = Record<string, unknown> & { id: string; connection: string; data: T };
+export type PollState = {
+  nextDue: number;
+  retryAt: number;
+  attempts: number;
+  leaseUntil: number;
+  owner?: string;
+  token?: string;
+  cursor?: string;
+  windowStart?: string;
+  windowEnd?: string;
+  watermark?: string;
+  pages: number;
+  backlog: boolean;
+  health: 'configured' | 'healthy' | 'throttled' | 'denied' | 'unavailable' | 'invalid' | 'expired';
+  claimRevision?: number;
+  quota?: string;
+  quotaRetryAt?: number;
+  paused?: boolean;
+};
+export type PollClaim = { connection: Connection; state: PollState; quota: string };
+type Quota = { retryAt: number; revision: number };
 type Guard = {
   orgId: string;
   installation: string;
@@ -152,7 +176,10 @@ function eligibility(connection: Connection, incident: Incident): string {
 }
 
 export class IntakeStorage {
-  constructor(readonly storage: FactoryStorage) {}
+  readonly storage: FactoryStorage;
+  constructor(storage: FactoryStorage) {
+    this.storage = storage;
+  }
   async init(connections: Connection[]): Promise<void> {
     await this.storage.ensureCollections(schemas);
     for (const connection of connections) {
@@ -183,7 +210,25 @@ export class IntakeStorage {
       await this.transaction(connection.id, async (ops, guard) => {
         // The active configuration fences workers from an older replica. A
         // connection's provider/installation identity stays pinned across reloads.
+        const changed = guard.configuration !== configurationIdentity(connection);
         guard.configuration = configurationIdentity(connection);
+        if (connection.mode !== 'webhook') {
+          const row = await ops.findOne<Row<PollState>>(tables.polls, { id: connection.id });
+          if (!row || changed)
+            await ops.upsertOne(tables.polls, ['id'], {
+              id: connection.id,
+              connection: connection.id,
+              data: {
+                nextDue: 0,
+                retryAt: 0,
+                attempts: 0,
+                leaseUntil: 0,
+                pages: 0,
+                backlog: false,
+                health: 'configured',
+              },
+            });
+        }
         await ops.updateMany(tables.guards, { id: connection.id }, { data: guard });
         for (const row of await ops.findMany<Row<Incident>>(tables.incidents, { connection: connection.id })) {
           await this.refresh(ops, connection, guard, row.data);
@@ -277,6 +322,24 @@ export class IntakeStorage {
     delivery: string,
     signal: Signal,
   ): Promise<{ duplicate: boolean; incidentId: string }> {
+    // Durable duplicate receipts can be acknowledged without waiting behind a
+    // page transaction, preserving the webhook sender's short response budget.
+    const receiptId = identity(connection.orgId, connection.installation, connection.id, provider, delivery);
+    const receipt = await this.storage.ops.findOne<Row<{ incidentId: string }>>(tables.receipts, { id: receiptId });
+    if (receipt) return { duplicate: true, incidentId: receipt.data.incidentId };
+    return this.transaction(connection.id, (ops, guard) =>
+      this.receiveInTransaction(ops, guard, connection, provider, delivery, signal),
+    );
+  }
+  private async receiveInTransaction(
+    ops: FactoryStorageOps,
+    guard: Guard,
+    connection: Connection,
+    provider: string,
+    delivery: string,
+    signal: Signal,
+    authoritativeBeforeRevision?: number,
+  ): Promise<{ duplicate: boolean; incidentId: string }> {
     signal = safeSignal(signal);
     const incidentId = identity(
       connection.orgId,
@@ -289,147 +352,291 @@ export class IntakeStorage {
     );
     const receiptId = identity(connection.orgId, connection.installation, connection.id, provider, delivery);
     const occurrenceId = identity(incidentId, signal.countMode, signal.occurrenceId);
-    // A committed receipt is sufficient to acknowledge a replay, including on a
-    // different replica or after restart. New deliveries still deduplicate inside
-    // the transaction which commits their incident, budget and task together.
-    const receipt = await this.storage.ops.findOne<Row<{ incidentId: string }>>(tables.receipts, { id: receiptId });
-    if (receipt) return { duplicate: true, incidentId: receipt.data.incidentId };
-    return this.transaction(connection.id, async (ops, guard) => {
-      if (guard.configuration !== configurationIdentity(connection))
-        throw new Error('Connection configuration changed');
-      const existingReceipt = await ops.findOne<Row<{ incidentId: string }>>(tables.receipts, { id: receiptId });
-      if (existingReceipt) return { duplicate: true, incidentId: existingReceipt.data.incidentId };
+    if (guard.configuration !== configurationIdentity(connection)) throw new Error('Connection configuration changed');
+    const existingReceipt = await ops.findOne<Row<{ incidentId: string }>>(tables.receipts, { id: receiptId });
+    if (existingReceipt && authoritativeBeforeRevision === undefined)
+      return { duplicate: true, incidentId: existingReceipt.data.incidentId };
+    if (!existingReceipt)
       await ops.insertOne(tables.receipts, {
         id: receiptId,
         connection: connection.id,
         data: { incidentId, receivedAt: new Date().toISOString(), occurrenceId },
       });
-      if (await ops.findOne(tables.occurrences, { id: occurrenceId })) return { duplicate: true, incidentId };
+    const existingOccurrence = await ops.findOne(tables.occurrences, { id: occurrenceId });
+    if (existingOccurrence && authoritativeBeforeRevision === undefined) return { duplicate: true, incidentId };
+    if (!existingOccurrence)
       await ops.insertOne(tables.occurrences, {
         id: occurrenceId,
         connection: connection.id,
         incident: incidentId,
         data: { incidentId, mode: signal.countMode, observedAt: signal.observedAt },
       });
-      const previous = (await ops.findOne<Row<Incident>>(tables.incidents, { id: incidentId }))?.data;
-      const stale = previous && Date.parse(signal.observedAt) < Date.parse(previous.signal.observedAt);
-      const fingerprint = facts(signal);
-      const ambiguous = Boolean(
-        previous &&
-        Date.parse(signal.observedAt) === Date.parse(previous.signal.observedAt) &&
-        fingerprint !== previous.fingerprint,
-      );
-      const meaningful = !previous || (!stale && !ambiguous && fingerprint !== previous.fingerprint);
-      const incident: Incident = previous
-        ? { ...previous }
-        : {
-            id: incidentId,
-            connection: connection.id,
-            provider,
-            scope: { orgId: connection.orgId, installation: connection.installation },
-            signal,
-            version: 0,
-            fingerprint,
-            distinctEvents: 0,
-            snapshotCount: 0,
-            count: 0,
-            firstSeen: signal.firstSeen || signal.observedAt,
-            lastSeen: signal.lastSeen || signal.observedAt,
-            eligibility: 'pending',
-            reconcile: false,
-            history: [],
-          };
-      incident.distinctEvents += signal.countMode === 'event' ? 1 : 0;
-      let snapshotChanged = false;
-      if (signal.countMode === 'snapshot' && signal.count >= incident.snapshotCount) {
-        const through = signal.lastSeen || signal.observedAt;
-        if (
-          signal.count > incident.snapshotCount ||
-          !incident.snapshotThrough ||
-          Date.parse(through) > Date.parse(incident.snapshotThrough)
-        ) {
-          incident.snapshotCount = signal.count;
-          incident.snapshotThrough = through;
-          incident.snapshotFrom = signal.firstSeen;
-          snapshotChanged = true;
-        }
-      }
-      // A cumulative snapshot already covers events in its interval. Distinct
-      // later events add to that baseline until a newer snapshot covers them.
-      const outsideSnapshot = (observedAt: string) =>
+    const previous = (await ops.findOne<Row<Incident>>(tables.incidents, { id: incidentId }))?.data;
+    const stale = previous && Date.parse(signal.observedAt) < Date.parse(previous.signal.observedAt);
+    const fingerprint = facts(signal);
+    const authoritative =
+      authoritativeBeforeRevision !== undefined && (previous?.ingressRevision || 0) <= authoritativeBeforeRevision;
+    const ambiguous = Boolean(
+      !authoritative &&
+      previous &&
+      Date.parse(signal.observedAt) === Date.parse(previous.signal.observedAt) &&
+      fingerprint !== previous.fingerprint,
+    );
+    const meaningful = !previous || (!stale && !ambiguous && fingerprint !== previous.fingerprint);
+    const incident: Incident = previous
+      ? { ...previous }
+      : {
+          id: incidentId,
+          connection: connection.id,
+          provider,
+          scope: { orgId: connection.orgId, installation: connection.installation },
+          signal,
+          version: 0,
+          fingerprint,
+          distinctEvents: 0,
+          snapshotCount: 0,
+          count: 0,
+          firstSeen: signal.firstSeen || signal.observedAt,
+          lastSeen: signal.lastSeen || signal.observedAt,
+          eligibility: 'pending',
+          reconcile: false,
+          history: [],
+        };
+    incident.distinctEvents += !existingOccurrence && signal.countMode === 'event' ? 1 : 0;
+    let snapshotChanged = false;
+    if (signal.countMode === 'snapshot' && signal.count >= incident.snapshotCount) {
+      const through = signal.lastSeen || signal.observedAt;
+      if (
+        signal.count > incident.snapshotCount ||
         !incident.snapshotThrough ||
-        Date.parse(observedAt) > Date.parse(incident.snapshotThrough) ||
-        Boolean(incident.snapshotFrom && Date.parse(observedAt) < Date.parse(incident.snapshotFrom));
-      if (signal.countMode === 'event' && outsideSnapshot(signal.observedAt)) incident.count++;
-      if (snapshotChanged) {
-        // Only a new snapshot needs historical overlap reconciliation. Ordinary
-        // event receipts increment stored counters without reading history.
-        const events = await ops.findMany<Row<{ mode: string; observedAt: string }>>(tables.occurrences, {
-          incident: incidentId,
-        });
-        const uncovered = events.filter(
-          row => row.data.mode === 'event' && outsideSnapshot(row.data.observedAt),
-        ).length;
-        incident.count = Math.max(incident.count, incident.snapshotCount + uncovered);
+        Date.parse(through) > Date.parse(incident.snapshotThrough)
+      ) {
+        incident.snapshotCount = signal.count;
+        incident.snapshotThrough = through;
+        incident.snapshotFrom = signal.firstSeen;
+        snapshotChanged = true;
       }
-      if (Date.parse(signal.firstSeen || signal.observedAt) < Date.parse(incident.firstSeen))
-        incident.firstSeen = signal.firstSeen || signal.observedAt;
-      if (Date.parse(signal.lastSeen || signal.observedAt) > Date.parse(incident.lastSeen))
-        incident.lastSeen = signal.lastSeen || signal.observedAt;
-      if (!stale && !ambiguous) {
-        incident.signal = signal;
-        incident.fingerprint = fingerprint;
-      }
-      if (ambiguous) incident.reconcile = true;
-      else if (!stale && previous && Date.parse(signal.observedAt) > Date.parse(previous.signal.observedAt))
-        incident.reconcile = false;
-      // The incident identity proves scope on a fresh authenticated admission;
-      // old rows without this proof remain held during replay and recovery.
-      incident.scope ||= { orgId: connection.orgId, installation: connection.installation };
-      await this.refresh(ops, connection, guard, incident, meaningful || ambiguous);
-      if (incident.eligibility === 'eligible' && incident.decision?.version !== incident.version) {
-        const taskId = identity(incidentId, String(incident.version));
-        if (!(await ops.findOne(tables.tasks, { id: taskId }))) {
-          const now = Date.now();
-          if (now - guard.budgetStart >= connection.policy.budgetWindowMs) {
-            guard.budgetStart = now;
-            guard.used = 0;
-          }
-          if (guard.used >= connection.policy.budget) incident.eligibility = 'budget_exhausted';
-          else if (incident.lastScheduledAt && now - incident.lastScheduledAt < connection.policy.cooldownMs)
-            incident.eligibility = 'cooldown';
-          else {
-            guard.used++;
-            incident.lastScheduledAt = now;
-            const task: Task = {
-              id: taskId,
-              incidentId,
-              version: incident.version,
-              status: 'pending',
-              attempts: 0,
-              due: now,
-              leaseUntil: 0,
-            };
-            await ops.insertOne(tables.tasks, {
-              id: taskId,
-              connection: connection.id,
-              incident: incidentId,
-              data: task,
-            });
-            await ops.updateMany(tables.guards, { id: connection.id }, { data: guard });
-          }
+    }
+    // A cumulative snapshot already covers events in its interval. Distinct
+    // later events add to that baseline until a newer snapshot covers them.
+    const outsideSnapshot = (observedAt: string) =>
+      !incident.snapshotThrough ||
+      Date.parse(observedAt) > Date.parse(incident.snapshotThrough) ||
+      Boolean(incident.snapshotFrom && Date.parse(observedAt) < Date.parse(incident.snapshotFrom));
+    if (!existingOccurrence && signal.countMode === 'event' && outsideSnapshot(signal.observedAt)) incident.count++;
+    if (snapshotChanged) {
+      // Only a new snapshot needs historical overlap reconciliation. Ordinary
+      // event receipts increment stored counters without reading history.
+      const events = await ops.findMany<Row<{ mode: string; observedAt: string }>>(tables.occurrences, {
+        incident: incidentId,
+      });
+      const uncovered = events.filter(row => row.data.mode === 'event' && outsideSnapshot(row.data.observedAt)).length;
+      incident.count = Math.max(incident.count, incident.snapshotCount + uncovered);
+    }
+    if (Date.parse(signal.firstSeen || signal.observedAt) < Date.parse(incident.firstSeen))
+      incident.firstSeen = signal.firstSeen || signal.observedAt;
+    if (Date.parse(signal.lastSeen || signal.observedAt) > Date.parse(incident.lastSeen))
+      incident.lastSeen = signal.lastSeen || signal.observedAt;
+    if (!stale && !ambiguous) {
+      incident.signal = signal;
+      incident.fingerprint = fingerprint;
+    }
+    if (ambiguous) incident.reconcile = true;
+    else if (
+      !stale &&
+      previous &&
+      (authoritative || Date.parse(signal.observedAt) > Date.parse(previous.signal.observedAt))
+    )
+      incident.reconcile = false;
+    // The incident identity proves scope on a fresh authenticated admission;
+    // old rows without this proof remain held during replay and recovery.
+    incident.scope ||= { orgId: connection.orgId, installation: connection.installation };
+    incident.ingressRevision = guard.revision;
+    await this.refresh(ops, connection, guard, incident, meaningful || ambiguous);
+    if (incident.eligibility === 'eligible' && incident.decision?.version !== incident.version) {
+      const taskId = identity(incidentId, String(incident.version));
+      if (!(await ops.findOne(tables.tasks, { id: taskId }))) {
+        const now = Date.now();
+        if (now - guard.budgetStart >= connection.policy.budgetWindowMs) {
+          guard.budgetStart = now;
+          guard.used = 0;
+        }
+        if (guard.used >= connection.policy.budget) incident.eligibility = 'budget_exhausted';
+        else if (incident.lastScheduledAt && now - incident.lastScheduledAt < connection.policy.cooldownMs)
+          incident.eligibility = 'cooldown';
+        else {
+          guard.used++;
+          incident.lastScheduledAt = now;
+          const task: Task = {
+            id: taskId,
+            incidentId,
+            version: incident.version,
+            status: 'pending',
+            attempts: 0,
+            due: now,
+            leaseUntil: 0,
+          };
+          await ops.insertOne(tables.tasks, {
+            id: taskId,
+            connection: connection.id,
+            incident: incidentId,
+            data: task,
+          });
+          await ops.updateMany(tables.guards, { id: connection.id }, { data: guard });
         }
       }
-      const pendingHandoff = await ops.findOne<Row<Record<string, unknown>>>(tables.handoffs, { id: incidentId });
-      if (pendingHandoff && pendingHandoff.data.version === incident.version) {
-        await ops.updateMany(
-          tables.handoffs,
-          { id: incidentId },
-          { data: { ...pendingHandoff.data, count: incident.count, references: incident.signal.references } },
+    }
+    const pendingHandoff = await ops.findOne<Row<Record<string, unknown>>>(tables.handoffs, { id: incidentId });
+    if (pendingHandoff && pendingHandoff.data.version === incident.version) {
+      await ops.updateMany(
+        tables.handoffs,
+        { id: incidentId },
+        { data: { ...pendingHandoff.data, count: incident.count, references: incident.signal.references } },
+      );
+    }
+    await ops.upsertOne(tables.incidents, ['id'], { id: incidentId, connection: connection.id, data: incident });
+    return { duplicate: false, incidentId };
+  }
+
+  async pollSchedule(connection: Connection, quota?: string): Promise<PollState | undefined> {
+    const state = (await this.storage.ops.findOne<Row<PollState>>(tables.polls, { id: connection.id }))?.data;
+    if (state) {
+      const guard = (await this.storage.ops.findOne<Row<Guard>>(tables.guards, { id: connection.id }))?.data;
+      state.paused = guard?.paused || guard?.configuration !== configurationIdentity(connection);
+      const quotaId = quota || state.quota;
+      if (quotaId)
+        state.quotaRetryAt = (await this.storage.ops.findOne<Row<Quota>>(tables.quotas, { id: quotaId }))?.data.retryAt;
+    }
+    return state;
+  }
+  async ensurePollQuota(quota: string): Promise<void> {
+    try {
+      await this.storage.ops.insertOne(tables.quotas, {
+        id: quota,
+        connection: quota,
+        data: { retryAt: 0, revision: 0 },
+      });
+    } catch (error) {
+      if (!(error instanceof UniqueViolationError)) throw error;
+    }
+  }
+  async claimPoll(connection: Connection, owner: string, quota: string): Promise<PollClaim | undefined> {
+    return this.transaction(connection.id, async (ops, guard) => {
+      if (
+        !connection.enabled ||
+        connection.mode === 'webhook' ||
+        guard.paused ||
+        guard.configuration !== configurationIdentity(connection)
+      )
+        return;
+      // This shared row serializes quota checks across connections and replicas.
+      const budget = await ops.updateAtomic<Row<Quota>>(tables.quotas, { id: quota }, row => ({
+        data: { ...row.data, revision: row.data.revision + 1 },
+      }));
+      if (!budget) throw new Error('Provider quota unavailable');
+      const state = (await ops.findOne<Row<PollState>>(tables.polls, { id: connection.id }))!.data;
+      const now = Date.now();
+      if (Math.max(state.nextDue, state.retryAt, state.leaseUntil, budget?.data.retryAt || 0) > now) return;
+      const settings = connection.polling!;
+      state.claimRevision = guard.revision;
+      state.quota = quota;
+      state.owner = owner;
+      state.token = randomUUID();
+      state.leaseUntil = now + settings.leaseMs;
+      if (!state.windowEnd) {
+        state.windowEnd = new Date(now).toISOString();
+        state.windowStart = new Date(
+          Math.max(now - settings.lookbackMs, state.watermark ? Date.parse(state.watermark) - settings.overlapMs : 0),
+        ).toISOString();
+        state.pages = 0;
+      }
+      await ops.updateMany(tables.polls, { id: connection.id }, { data: state });
+      return { connection, state, quota };
+    });
+  }
+  private async currentPoll(ops: FactoryStorageOps, guard: Guard, claim: PollClaim): Promise<PollState | undefined> {
+    if (guard.paused || guard.configuration !== configurationIdentity(claim.connection)) return;
+    const state = (await ops.findOne<Row<PollState>>(tables.polls, { id: claim.connection.id }))?.data;
+    if (!state || state.token !== claim.state.token || state.leaseUntil <= Date.now()) return;
+    return state;
+  }
+  async completePoll(claim: PollClaim, signals: Signal[], nextCursor?: string): Promise<boolean> {
+    return this.transaction(claim.connection.id, async (ops, guard) => {
+      const state = await this.currentPoll(ops, guard, claim);
+      if (!state) return false;
+      if (
+        signals.length > claim.connection.polling!.pageSize ||
+        (nextCursor && (nextCursor.length > 500 || nextCursor === state.cursor))
+      )
+        throw new Error('Invalid bounded page');
+      for (const value of signals) {
+        const signal = safeSignal(value);
+        if (!claim.connection.projects.includes(signal.project)) throw new Error('Unauthorized poll project');
+        await this.receiveInTransaction(
+          ops,
+          guard,
+          claim.connection,
+          claim.connection.provider,
+          `poll:${identity(signal.project, signal.kind, signal.incidentId, signal.occurrenceId)}`,
+          signal,
+          claim.state.claimRevision,
         );
       }
-      await ops.upsertOne(tables.incidents, ['id'], { id: incidentId, connection: connection.id, data: incident });
-      return { duplicate: false, incidentId };
+      if (state.leaseUntil <= Date.now()) throw new Error('Poll lease expired before page commit');
+      state.pages++;
+      state.cursor = nextCursor;
+      state.backlog = Boolean(nextCursor);
+      state.attempts = 0;
+      state.retryAt = 0;
+      state.health = 'healthy';
+      state.leaseUntil = 0;
+      state.owner = undefined;
+      state.token = undefined;
+      if (!nextCursor) {
+        state.watermark = state.windowEnd;
+        state.windowStart = undefined;
+        state.windowEnd = undefined;
+      }
+      state.nextDue = nextCursor ? Date.now() : Date.now() + claim.connection.polling!.interval;
+      await ops.updateMany(tables.polls, { id: claim.connection.id }, { data: state });
+      return true;
+    });
+  }
+  async failPoll(claim: PollClaim, health: PollState['health'], retryAt?: number): Promise<void> {
+    await this.transaction(claim.connection.id, async (ops, guard) => {
+      const state = await this.currentPoll(ops, guard, claim);
+      if (!state) return;
+      state.attempts++;
+      const backoff = Math.min(1000 * 2 ** Math.min(state.attempts - 1, 12), 3600000);
+      state.retryAt = retryAt ?? Date.now() + Math.ceil(backoff / 2 + (Math.random() * backoff) / 2);
+      if (health === 'expired') {
+        state.cursor = undefined;
+        state.pages = 0;
+        state.backlog = true;
+      }
+      state.health = health;
+      state.owner = undefined;
+      state.token = undefined;
+      state.leaseUntil = 0;
+      if (health === 'throttled') {
+        const quota = (await ops.findOne<Row<Quota>>(tables.quotas, { id: claim.quota }))?.data;
+        await ops.upsertOne(tables.quotas, ['id'], {
+          id: claim.quota,
+          connection: claim.quota,
+          data: { retryAt: Math.max(state.retryAt, quota?.retryAt || 0), revision: (quota?.revision || 0) + 1 },
+        });
+      }
+      await ops.updateMany(tables.polls, { id: claim.connection.id }, { data: state });
+    });
+  }
+  async releasePoll(claim: PollClaim): Promise<void> {
+    await this.transaction(claim.connection.id, async (ops, guard) => {
+      const state = await this.currentPoll(ops, guard, claim);
+      if (!state) return;
+      state.owner = undefined;
+      state.token = undefined;
+      state.leaseUntil = 0;
+      await ops.updateMany(tables.polls, { id: claim.connection.id }, { data: state });
     });
   }
   async claim(

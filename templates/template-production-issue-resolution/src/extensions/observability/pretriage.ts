@@ -1,6 +1,6 @@
 import { Agent } from '@mastra/core/agent';
 import { MastraWorker } from '@mastra/core/worker';
-import type { ObservabilityConfiguration } from '../../configs/observability.ts';
+import type { ObservabilityConfiguration } from '../../core/observability.ts';
 import { decisionSchema, redact, safeSignal } from './contracts.ts';
 import { IntakeStorage } from './storage.ts';
 

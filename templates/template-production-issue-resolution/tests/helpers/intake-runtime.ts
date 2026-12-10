@@ -10,7 +10,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { createFactoryStorage } from '../../src/core/storage.ts';
 import type { Signal } from '../../src/extensions/observability/contracts.ts';
+import { IntakeStorage } from '../../src/extensions/observability/storage.ts';
 import type { Incident, Task } from '../../src/extensions/observability/storage.ts';
 
 const require = createRequire(import.meta.url);
@@ -20,6 +22,7 @@ export type Snapshot = {
   tasks: { id: string; data: Task }[];
   receipts: unknown[];
   occurrences: unknown[];
+  polls: { id: string; data: import('../../src/extensions/observability/storage.ts').PollState }[];
   handoffs: { id: string; data: Record<string, any> }[];
 };
 export async function until<T>(
@@ -169,34 +172,40 @@ export function signal(id: string, overrides: Partial<Signal> = {}): Signal {
     ...overrides,
   };
 }
-export async function runtime(backend: 'libsql' | 'postgres', endpoint: string) {
+export async function runtime(
+  backend: 'libsql' | 'postgres',
+  endpoint: string,
+  polling?: { proxy: string; ca: string },
+) {
   const root = await mkdtemp(join(tmpdir(), `intake-${backend}-`));
   const listenPort = await port();
   const base = `http://127.0.0.1:${listenPort}`;
   const namespace = randomBytes(6).toString('hex');
-  const ids = [
-    'replay',
-    'generic',
-    'invalid',
-    'eligible',
-    'routes',
-    'retry',
-    'budget',
-    'cooldown',
-    'samples',
-    'other-scope',
-    'sentry',
-    'mapping',
-    'origin',
-    'config-map',
-    'scope-change',
-    'sensitive',
-    'counts',
-  ];
+  const ids = polling
+    ? ['sentry', 'sentry-slow', 'sentry-peer', 'sentry-isolated']
+    : [
+        'replay',
+        'generic',
+        'invalid',
+        'eligible',
+        'routes',
+        'retry',
+        'budget',
+        'cooldown',
+        'samples',
+        'other-scope',
+        'sentry',
+        'mapping',
+        'origin',
+        'config-map',
+        'scope-change',
+        'sensitive',
+        'counts',
+      ];
   const keys = Object.fromEntries(
     ids.map(id => [
       id,
-      id === 'sentry' ? randomBytes(32).toString('hex') : `whsec_${randomBytes(32).toString('base64')}`,
+      id.startsWith('sentry') ? randomBytes(32).toString('hex') : `whsec_${randomBytes(32).toString('base64')}`,
     ]),
   );
   const application = {
@@ -215,14 +224,38 @@ export async function runtime(backend: 'libsql' | 'postgres', endpoint: string) 
     connections: ids.map(id => ({
       id: `${namespace}-${id}`,
       orgId: 'local',
-      provider: id === 'sentry' ? 'sentry' : 'generic',
+      provider: id.startsWith('sentry') ? 'sentry' : 'generic',
+      ...(polling
+        ? {
+            mode: id === 'sentry' ? 'both' : 'poll',
+            polling: {
+              origin: 'https://de.sentry.io',
+              organization: id === 'sentry-peer' ? 'sentry' : id,
+              quotaIdentity: id === 'sentry-isolated' ? 'isolated-caller' : 'shared-caller',
+              tokenEnv:
+                id === 'sentry-peer'
+                  ? 'SENTRY_TEST_TOKEN'
+                  : id === 'sentry-isolated'
+                    ? 'ISOLATED_TEST_TOKEN'
+                    : 'SENTRY_TEST_TOKEN',
+              interval: id === 'sentry-slow' ? 'hour' : 0.5,
+              lookbackMs: 3600000,
+              overlapMs: 1000,
+              pageSize: 2,
+              timeoutMs: 900,
+              leaseMs: 1600,
+            },
+          }
+        : {}),
       installation: 'installation',
-      projects: ['checkout', 'unmapped'],
+      projects: polling && id === 'sentry-peer' ? ['peer'] : ['checkout', 'unmapped'],
       secretEnv: `SIGNING_${id.replaceAll('-', '_').toUpperCase()}`,
       applications:
         id === 'mapping'
           ? [application, { ...application, service: 'inventory', repository: 'https://github.com/example/inventory' }]
-          : [application],
+          : polling && id === 'sentry-peer'
+            ? [{ ...application, project: 'peer', service: 'peer' }]
+            : [application],
       policy: {
         cooldownMs: id === 'cooldown' ? 60000 : 0,
         budget: id === 'budget' ? 1 : 100,
@@ -244,10 +277,16 @@ export async function runtime(backend: 'libsql' | 'postgres', endpoint: string) 
   await writeFile(path, JSON.stringify(config));
   const configured =
     backend === 'postgres'
-      ? { DATABASE_PROVIDER: 'postgres', DATABASE_URL: process.env.F2_TEST_POSTGRES_URL }
+      ? {
+          DATABASE_PROVIDER: 'postgres',
+          DATABASE_URL: process.env.F3_TEST_POSTGRES_URL || process.env.F2_TEST_POSTGRES_URL,
+        }
       : { DATABASE_PROVIDER: 'local', MASTRA_STORAGE_URL: `file:${join(root, 'mastra.db')}` };
   if (backend === 'postgres')
-    assert.ok(configured.DATABASE_URL, 'F2_TEST_POSTGRES_URL must attach an isolated local PostgreSQL test database');
+    assert.ok(
+      configured.DATABASE_URL,
+      'F3_TEST_POSTGRES_URL or F2_TEST_POSTGRES_URL must attach an isolated local PostgreSQL test database',
+    );
   const env = {
     PATH: process.env.PATH,
     HOME: root,
@@ -262,6 +301,17 @@ export async function runtime(backend: 'libsql' | 'postgres', endpoint: string) 
     FACTORY_CREDENTIAL_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
     OPENAI_API_KEY: 'fixture-only',
     OBSERVABILITY_CONFIG_PATH: path,
+    ...(polling
+      ? {
+          NODE_USE_ENV_PROXY: '1',
+          HTTPS_PROXY: polling.proxy,
+          HTTP_PROXY: polling.proxy,
+          NO_PROXY: '127.0.0.1,localhost',
+          NODE_EXTRA_CA_CERTS: polling.ca,
+          SENTRY_TEST_TOKEN: 'fixture-read-token',
+          ISOLATED_TEST_TOKEN: 'isolated-read-token',
+        }
+      : {}),
     ...configured,
     ...Object.fromEntries(ids.map(id => [`SIGNING_${id.replaceAll('-', '_').toUpperCase()}`, keys[id]])),
   };
@@ -314,21 +364,20 @@ export async function runtime(backend: 'libsql' | 'postgres', endpoint: string) 
   ) {
     const body = Buffer.from(typeof payload === 'string' ? payload : JSON.stringify(payload));
     const timestamp = String(Math.floor(Date.now() / 1000));
-    const signing: Record<string, string> =
-      id === 'sentry'
-        ? {
-            'sentry-hook-signature': createHmac('sha256', keys[id]).update(body).digest('hex'),
-            'sentry-hook-request-id': delivery,
-            'sentry-hook-resource': 'issue',
-          }
-        : {
-            'webhook-id': delivery,
-            'webhook-timestamp': timestamp,
-            'webhook-signature': `v1,${createHmac('sha256', Buffer.from(keys[id].slice(6), 'base64'))
-              .update(`${delivery}.${timestamp}.`)
-              .update(body)
-              .digest('base64')}`,
-          };
+    const signing: Record<string, string> = id.startsWith('sentry')
+      ? {
+          'sentry-hook-signature': createHmac('sha256', keys[id]).update(body).digest('hex'),
+          'sentry-hook-request-id': delivery,
+          'sentry-hook-resource': 'issue',
+        }
+      : {
+          'webhook-id': delivery,
+          'webhook-timestamp': timestamp,
+          'webhook-signature': `v1,${createHmac('sha256', Buffer.from(keys[id].slice(6), 'base64'))
+            .update(`${delivery}.${timestamp}.`)
+            .update(body)
+            .digest('base64')}`,
+        };
     return fetch(`${target}/webhooks/observability/${namespace}-${id}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...signing, ...headers },
@@ -340,11 +389,16 @@ export async function runtime(backend: 'libsql' | 'postgres', endpoint: string) 
     if (backend === 'libsql') {
       const { createClient } = require('@libsql/client');
       const client = createClient({ url: configured.MASTRA_STORAGE_URL });
-      await client.execute('ALTER TABLE observability_receipts RENAME TO observability_receipts_outage');
       try {
-        await operation();
+        // Let this diagnostic DDL client wait for real worker transactions.
+        await client.execute('PRAGMA busy_timeout = 5000');
+        await client.execute('ALTER TABLE observability_receipts RENAME TO observability_receipts_outage');
+        try {
+          await operation();
+        } finally {
+          await client.execute('ALTER TABLE observability_receipts_outage RENAME TO observability_receipts');
+        }
       } finally {
-        await client.execute('ALTER TABLE observability_receipts_outage RENAME TO observability_receipts');
         client.close();
       }
     } else {
@@ -388,6 +442,22 @@ export async function runtime(backend: 'libsql' | 'postgres', endpoint: string) 
         send: (id: string, payload: unknown, delivery?: string, headers?: Record<string, string>) =>
           send(id, payload, delivery, headers, replica.base),
       };
+    },
+    async inspectPoll(id: string) {
+      const storage = createFactoryStorage(
+        backend === 'postgres'
+          ? { provider: 'postgres', connectionString: configured.DATABASE_URL! }
+          : { provider: 'local', url: configured.MASTRA_STORAGE_URL! },
+      );
+      try {
+        await new IntakeStorage(storage).init([]);
+        return (await storage.ops.findOne<{ data: import('../../src/extensions/observability/storage.ts').PollState }>(
+          'observability_polls',
+          { id: `${namespace}-${id}` },
+        ))!.data;
+      } finally {
+        await storage.close();
+      }
     },
     faultPersistence,
     crash: () => primary.stop('SIGKILL'),

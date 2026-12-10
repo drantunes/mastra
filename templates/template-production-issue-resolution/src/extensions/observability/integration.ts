@@ -1,10 +1,11 @@
 import { registerApiRoute } from '@mastra/core/server';
 import type { FactoryStorage } from '@mastra/core/storage';
 import type { FactoryIntegration, IntegrationContext } from '@mastra/factory';
-import type { ObservabilityConfiguration } from '../../configs/observability.ts';
+import type { ObservabilityConfiguration } from '../../core/observability.ts';
 import { safeSignal, type ProviderAdapter } from './contracts.ts';
 import { providerRegistry } from './providers/index.ts';
 import { IntakeStorage } from './storage.ts';
+import { PollingWorker } from './polling.ts';
 import { createPretriageAgent, PretriageWorker } from './pretriage.ts';
 
 export const receiverPath = '/webhooks/observability/:connectionId';
@@ -50,7 +51,11 @@ export class ObservabilityIntegration implements FactoryIntegration {
     this.registry = providerRegistry(adapters);
     for (const connection of config.connections) {
       const adapter = this.registry.get(connection.provider);
-      if (!adapter || !adapter.capabilities.webhook || connection.mode !== 'webhook')
+      if (
+        !adapter ||
+        (connection.mode !== 'poll' && !adapter.capabilities.webhook) ||
+        (connection.mode !== 'webhook' && (!adapter.capabilities.polling || !adapter.poll))
+      )
         throw new Error('Configured observability mode is unsupported by its adapter.');
     }
   }
@@ -75,7 +80,8 @@ export class ObservabilityIntegration implements FactoryIntegration {
         requiresAuth: false,
         handler: async c => {
           const connection = connections.get(c.req.param('connectionId'));
-          if (!connection || !connection.enabled) return c.json({ error: 'Connection unavailable' }, 404);
+          if (!connection || !connection.enabled || connection.mode === 'poll')
+            return c.json({ error: 'Connection unavailable' }, 404);
           const adapter = this.registry.get(connection.provider)!;
           let bytes: Buffer;
           try {
@@ -127,7 +133,11 @@ export class ObservabilityIntegration implements FactoryIntegration {
           if (!(await ctx.auth.isOrganizationAdmin(c as never, connection.orgId)))
             return c.json({ error: 'Forbidden' }, 403);
           try {
+            const poll = connection.mode !== 'webhook' ? await this.store.pollSchedule(connection) : undefined;
             return c.json({
+              polling: poll
+                ? { ...poll, lagMs: poll.watermark ? Math.max(0, Date.now() - Date.parse(poll.watermark)) : null }
+                : null,
               capabilities: this.registry.get(connection.provider)!.capabilities,
               ...(await this.store.snapshot(connection.id)),
             });
@@ -171,6 +181,9 @@ export class ObservabilityIntegration implements FactoryIntegration {
     ];
   }
   workers() {
-    return [new PretriageWorker(this.store, this.config, this.agent)];
+    return [
+      new PretriageWorker(this.store, this.config, this.agent),
+      new PollingWorker(this.store, this.config, this.registry, this.env),
+    ];
   }
 }

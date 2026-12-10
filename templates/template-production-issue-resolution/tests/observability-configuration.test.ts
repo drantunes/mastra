@@ -1,0 +1,357 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { observabilityConfiguration } from '../src/configs/observability.ts';
+import { loadObservabilityConfiguration, type ObservabilityConfigurationInput } from '../src/core/observability.ts';
+
+const execute = promisify(execFile);
+const essential: NodeJS.ProcessEnv = {
+  SENTRY_PROJECT_ID: '001234567890',
+  SENTRY_INSTALLATION_ID: 'installation',
+  SENTRY_ORGANIZATION: 'shopping',
+  FACTORY_PROJECT_ID: 'factory-project',
+  APPLICATION_REPOSITORY: 'https://github.com/example/checkout',
+  SENTRY_CLIENT_SECRET: 'fixture-signing-secret-at-least-32-bytes',
+  SENTRY_AUTH_TOKEN: 'fixture-read-secret',
+};
+function load(env: NodeJS.ProcessEnv, input = observabilityConfiguration(env)) {
+  return loadObservabilityConfiguration(env, input);
+}
+
+test('editable monitoring configuration starts empty and uses one shared trusted application mapping', async () => {
+  assert.deepEqual((await load({})).connections, []);
+  const configuration = await load(essential);
+  const connection = configuration.connections[0];
+  assert.equal(connection.id, 'checkout-sentry');
+  assert.equal(connection.projects[0], '001234567890', 'Numeric-looking IDs remain exact strings');
+  assert.equal(connection.mode, 'webhook');
+  assert.equal(connection.applications[0].project, connection.projects[0]);
+  assert.equal(connection.applications[0].orgId, connection.orgId);
+  assert.equal(connection.applications[0].factoryProjectId, essential.FACTORY_PROJECT_ID);
+  assert.deepEqual(connection.policy.environments, ['production']);
+  assert.deepEqual(connection.policy.severities, ['warning', 'error', 'fatal']);
+  assert.ok(!JSON.stringify(configuration).includes(essential.SENTRY_CLIENT_SECRET!));
+  assert.ok(!JSON.stringify(configuration).includes(essential.SENTRY_AUTH_TOKEN!));
+});
+
+test('connections can be added independently when the optional Sentry entry is unconfigured', async () => {
+  const input = observabilityConfiguration({});
+  assert.equal(input.connections!.length, 0);
+  const application = observabilityConfiguration(essential).connections![0].applications[0];
+  input.connections!.push({
+    id: 'generic-only',
+    provider: 'generic',
+    orgId: application.orgId,
+    installation: 'generic-installation',
+    projects: [application.project],
+    secretEnv: 'GENERIC_KEY',
+    applications: [application],
+  });
+  const configuration = await load({ GENERIC_KEY: `whsec_${Buffer.alloc(32, 4).toString('base64')}` }, input);
+  assert.equal(configuration.connections.length, 1);
+  assert.equal(configuration.connections[0].provider, 'generic');
+  assert.equal(configuration.connections[0].secretEnv, 'GENERIC_KEY');
+});
+
+test('every operational default and editable application default accepts typed environment overrides', async () => {
+  const env = {
+    ...essential,
+    'APPLICATION.SERVICE': 'payments',
+    'APPLICATION.ORG_ID': 'team',
+    'APPLICATION.USER_ID': 'operator',
+    'APPLICATION.BRANCH': 'release',
+    'APPLICATION.PATH': 'apps/payments',
+    'APPLICATION.LANGUAGE': 'JavaScript',
+    'APPLICATION.APPLICATION_TYPE': 'api',
+    'APPLICATION.BOARD': 'production',
+    'APPLICATION.REMEDIATION': 'issue-driven',
+    'CONNECTION.ID': 'payments-sentry',
+    'CONNECTION.SECRET_ENV': 'PAYMENTS_SIGNING_KEY',
+    'CONNECTION.ENABLED': 'false',
+    'CONNECTION.MODE': 'both',
+    'CONNECTION.SIGNALS': '["exception","performance"]',
+    'POLICY.ENVIRONMENTS': 'staging,production',
+    'POLICY.SERVICES': '[]',
+    'POLICY.SEVERITIES': 'warning,error',
+    'POLICY.IGNORE': '["expected validation"]',
+    'POLICY.MINIMUM_COUNT': '2',
+    'POLICY.MINIMUM_SAMPLES': '0',
+    'POLICY.MINIMUM_REGRESSION_RATIO': '1.5',
+    'POLICY.COOLDOWN_MS': '0',
+    'POLICY.BUDGET': '0',
+    'POLICY.BUDGET_WINDOW_MS': '1000',
+    'POLICY.ALLOW_SELF_OBSERVATION': 'false',
+    'POLLING.ORIGIN': 'https://de.sentry.io',
+    'POLLING.TOKEN_ENV': 'PAYMENTS_READ_KEY',
+    'POLLING.QUOTA_IDENTITY': 'payments-caller',
+    'POLLING.INTERVAL': '2.5',
+    'POLLING.LOOKBACK_MS': '600000',
+    'POLLING.OVERLAP_MS': '5000',
+    'POLLING.PAGE_SIZE': '2',
+    'POLLING.TIMEOUT_MS': '500',
+    'POLLING.LEASE_MS': '1500',
+    'PRETRIAGE.MODEL': 'openai/gpt-5',
+    'PRETRIAGE.ENDPOINT': 'http://127.0.0.1:8000/v1',
+    'PRETRIAGE.TIMEOUT_MS': '500',
+    'PRETRIAGE.LEASE_MS': '1500',
+    'PRETRIAGE.RETRY_MS': '100',
+    'PRETRIAGE.MAX_ATTEMPTS': '2',
+    'PRETRIAGE.INTERVAL_MS': '100',
+    PAYMENTS_SIGNING_KEY: essential.SENTRY_CLIENT_SECRET,
+    PAYMENTS_READ_KEY: essential.SENTRY_AUTH_TOKEN,
+  };
+  const configuration = await load(env);
+  const connection = configuration.connections[0];
+  assert.equal(connection.id, 'payments-sentry');
+  assert.equal(connection.enabled, false);
+  assert.equal(connection.mode, 'both');
+  assert.equal(connection.secretEnv, 'PAYMENTS_SIGNING_KEY');
+  assert.deepEqual(connection.signals, ['exception', 'performance']);
+  assert.deepEqual(connection.applications[0], {
+    project: essential.SENTRY_PROJECT_ID,
+    service: 'payments',
+    orgId: 'team',
+    userId: 'operator',
+    factoryProjectId: essential.FACTORY_PROJECT_ID,
+    repository: essential.APPLICATION_REPOSITORY,
+    branch: 'release',
+    path: 'apps/payments',
+    language: 'JavaScript',
+    applicationType: 'api',
+    board: 'production',
+    remediation: 'issue-driven',
+  });
+  assert.deepEqual(connection.policy, {
+    environments: ['staging', 'production'],
+    services: [],
+    severities: ['warning', 'error'],
+    ignore: ['expected validation'],
+    minimumCount: 2,
+    minimumSamples: 0,
+    minimumRegressionRatio: 1.5,
+    cooldownMs: 0,
+    budget: 0,
+    budgetWindowMs: 1000,
+    allowSelfObservation: false,
+  });
+  assert.deepEqual(connection.polling, {
+    organization: 'shopping',
+    origin: 'https://de.sentry.io',
+    tokenEnv: 'PAYMENTS_READ_KEY',
+    quotaIdentity: 'payments-caller',
+    interval: 150000,
+    lookbackMs: 600000,
+    overlapMs: 5000,
+    pageSize: 2,
+    timeoutMs: 500,
+    leaseMs: 1500,
+  });
+  assert.deepEqual(configuration.pretriage, {
+    model: 'openai/gpt-5',
+    endpoint: 'http://127.0.0.1:8000/v1',
+    timeoutMs: 500,
+    leaseMs: 1500,
+    retryMs: 100,
+    maxAttempts: 2,
+    intervalMs: 100,
+  });
+});
+
+test('individual connections override shared defaults without losing false, zero or empty arrays', async () => {
+  const input = observabilityConfiguration(essential);
+  const first = input.connections![0];
+  const second = {
+    ...first,
+    id: 'other-sentry',
+    mode: 'webhook' as const,
+    enabled: false,
+    policy: {
+      environments: [],
+      services: [],
+      severities: [],
+      ignore: [],
+      cooldownMs: 0,
+      budget: 0,
+      allowSelfObservation: false,
+    },
+    applications: first.applications.map(application => ({ ...application, branch: 'custom' })),
+  };
+  const configuration = await load(
+    {
+      ...essential,
+      'CONNECTION.ENABLED': 'true',
+      'POLICY.BUDGET': '7',
+      'POLICY.COOLDOWN_MS': '1000',
+      'POLICY.ALLOW_SELF_OBSERVATION': 'true',
+      'APPLICATION.PATH': 'shared',
+    },
+    { ...input, connections: [first, second] },
+  );
+  assert.equal(configuration.connections.length, 2);
+  assert.equal(configuration.connections[0].policy.budget, 7);
+  const overridden = configuration.connections[1];
+  assert.equal(overridden.enabled, false);
+  assert.equal(overridden.policy.budget, 0);
+  assert.equal(overridden.policy.cooldownMs, 0);
+  assert.equal(overridden.policy.allowSelfObservation, false);
+  assert.deepEqual(overridden.policy.environments, []);
+  assert.deepEqual(overridden.policy.services, []);
+  assert.deepEqual(overridden.policy.severities, []);
+  assert.deepEqual(overridden.policy.ignore, []);
+  assert.equal(overridden.applications[0].branch, 'custom');
+  assert.equal(overridden.applications[0].path, 'shared');
+});
+
+test('poll intervals accept named helpers and fractional minutes and convert only once', async () => {
+  for (const [interval, expected] of [
+    ['minute', 60000],
+    ['hour', 3600000],
+    ['day', 86400000],
+    ['0.5', 30000],
+  ] as const) {
+    const configuration = await load({ ...essential, 'CONNECTION.MODE': 'poll', 'POLLING.INTERVAL': interval });
+    assert.equal(configuration.connections[0].polling!.interval, expected);
+  }
+});
+
+test('invalid overrides and incomplete mappings fail without exposing credential values', async () => {
+  for (const [key, value] of [
+    ['CONNECTION.ENABLED', 'yes'],
+    ['POLICY.BUDGET', 'NaN'],
+    ['POLICY.BUDGET', '-1'],
+    ['POLICY.ENVIRONMENTS', '[not-json'],
+    ['POLICY.SEVERITIES', 'verbose'],
+    ['POLICY.MINIMUM_COUNT', '0'],
+    ['POLLING.INTERVAL', '0'],
+    ['POLLING.LEASE_MS', '1000'],
+    ['POLLING.ORIGIN', 'https://foreign.invalid'],
+    ['PRETRIAGE.LEASE_MS', '1000'],
+    ['PRETRIAGE.TIMEOUT_MS', 'Infinity'],
+  ]) {
+    await assert.rejects(load({ ...essential, 'CONNECTION.MODE': 'both', [key]: value }), error => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /Invalid observability configuration/);
+      assert.ok(!error.message.includes(essential.SENTRY_CLIENT_SECRET!));
+      assert.ok(!error.message.includes(essential.SENTRY_AUTH_TOKEN!));
+      return true;
+    });
+  }
+  for (const field of [
+    'SENTRY_INSTALLATION_ID',
+    'FACTORY_PROJECT_ID',
+    'APPLICATION_REPOSITORY',
+    'SENTRY_CLIENT_SECRET',
+  ]) {
+    await assert.rejects(load({ ...essential, [field]: '' }), /Invalid observability configuration/);
+  }
+  const complete = observabilityConfiguration(essential);
+  for (const field of ['id', 'secretEnv']) {
+    const incomplete = structuredClone(complete);
+    delete (incomplete.connections![0] as Record<string, unknown>)[field];
+    await assert.rejects(load(essential, incomplete), /Invalid observability configuration/);
+  }
+  for (const field of ['service', 'orgId', 'userId', 'branch', 'language', 'applicationType']) {
+    const incomplete = structuredClone(complete);
+    delete (incomplete.connections![0].applications[0] as Record<string, unknown>)[field];
+    await assert.rejects(load(essential, incomplete), /Invalid observability configuration/);
+  }
+});
+
+test('legacy JSON requires explicit opt-in and generic providers keep their own identity and key', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'monitoring-legacy-'));
+  const legacy = observabilityConfiguration(essential);
+  const connection = legacy.connections![0];
+  connection.id = 'generic-checkout';
+  connection.provider = 'generic';
+  connection.secretEnv = 'GENERIC_KEY';
+  delete connection.polling;
+  await writeFile(join(root, 'legacy.json'), JSON.stringify(legacy));
+  const env = {
+    MASTRA_PROJECT_ROOT: root,
+    OBSERVABILITY_CONFIG_PATH: 'legacy.json',
+    GENERIC_KEY: `whsec_${Buffer.alloc(32, 3).toString('base64')}`,
+  };
+  const configuration = await load(env, { connections: [] });
+  assert.equal(configuration.connections[0].provider, 'generic');
+  assert.equal(configuration.connections[0].secretEnv, 'GENERIC_KEY');
+  assert.deepEqual((await load({ ...env, OBSERVABILITY_CONFIG_PATH: '' }, { connections: [] })).connections, []);
+  for (const field of ['id', 'secretEnv']) {
+    const invalid = structuredClone(legacy);
+    delete (invalid.connections![0] as Record<string, unknown>)[field];
+    await writeFile(join(root, 'legacy.json'), JSON.stringify(invalid));
+    await assert.rejects(load(env), /Invalid observability configuration/);
+  }
+});
+
+test('malformed legacy nested values cannot be coerced into empty configuration objects', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'monitoring-invalid-'));
+  for (const malformed of [false, [], 0, 'unexpected', null]) {
+    for (const location of ['root', 'connection', 'application', 'policy', 'polling', 'pretriage']) {
+      const source: any = observabilityConfiguration(essential);
+      let invalid: unknown = source;
+      if (location === 'root') invalid = malformed;
+      else if (location === 'connection') source.connections[0] = malformed;
+      else if (location === 'application') source.connections[0].applications[0] = malformed;
+      else if (location === 'pretriage') source.pretriage = malformed;
+      else source.connections[0][location] = malformed;
+      await writeFile(join(root, 'invalid.json'), JSON.stringify(invalid));
+      await assert.rejects(
+        load({ ...essential, MASTRA_PROJECT_ROOT: root, OBSERVABILITY_CONFIG_PATH: 'invalid.json' }),
+        /Invalid observability configuration/,
+        `${location} must reject ${JSON.stringify(malformed)}`,
+      );
+    }
+  }
+});
+
+test('native loadEnvFile supports dotted keys, injected precedence and fresh blank setup through the real configuration entry', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'monitoring-env-'));
+  const environment = fileURLToPath(new URL('../src/core/environment.ts', import.meta.url));
+  const editable = fileURLToPath(new URL('../src/configs/observability.ts', import.meta.url));
+  const core = fileURLToPath(new URL('../src/core/observability.ts', import.meta.url));
+  const imports = `import assert from 'node:assert/strict'; import { loadProjectEnvironment } from ${JSON.stringify(environment)}; import { observabilityConfiguration } from ${JSON.stringify(editable)}; import { loadObservabilityConfiguration } from ${JSON.stringify(core)}; loadProjectEnvironment(); const config = await loadObservabilityConfiguration(process.env, observabilityConfiguration(process.env));`;
+  await writeFile(join(root, '.env'), await readFile(new URL('../.env.example', import.meta.url), 'utf8'));
+  await execute(
+    process.execPath,
+    ['--input-type=module', '-e', `${imports} assert.equal(config.connections.length, 0);`],
+    {
+      cwd: root,
+      env: { PATH: process.env.PATH, MASTRA_PROJECT_ROOT: root },
+    },
+  );
+  await writeFile(
+    join(root, '.env'),
+    Object.entries({
+      ...essential,
+      'POLICY.ENVIRONMENTS': 'staging',
+      'POLICY.BUDGET': '0',
+      'POLICY.ALLOW_SELF_OBSERVATION': 'false',
+      'CONNECTION.ENABLED': 'false',
+    })
+      .map(([key, value]) => `${key}=${value}`)
+      .join('\n'),
+  );
+  await execute(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `${imports}
+    assert.equal(process.env['POLICY.ENVIRONMENTS'], 'production,staging');
+    assert.deepEqual(config.connections[0].policy.environments, ['production','staging']);
+    assert.equal(config.connections[0].enabled, false); assert.equal(config.connections[0].policy.budget, 0);
+    assert.equal(config.connections[0].policy.allowSelfObservation, false);
+    assert.equal(config.connections[0].projects[0], '001234567890');
+  `,
+    ],
+    {
+      cwd: root,
+      env: { PATH: process.env.PATH, MASTRA_PROJECT_ROOT: root, 'POLICY.ENVIRONMENTS': 'production,staging' },
+    },
+  );
+});

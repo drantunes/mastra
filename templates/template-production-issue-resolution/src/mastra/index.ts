@@ -6,6 +6,8 @@ import { MastraFactory } from '@mastra/factory';
 import { factoryConfiguration, isHostedExecution, projectScope, serverAddress } from '../configs/factory.ts';
 import { registerObservabilityBoard } from '../configs/observability-board.ts';
 import { loadProjectEnvironment } from '../core/environment.ts';
+import { configuredGithub } from '../configs/source-control.ts';
+import { observabilityInvestigation } from '../extensions/observability/skill.ts';
 import { createFactoryStorage, selectStorageConfiguration } from '../core/storage.ts';
 
 loadProjectEnvironment();
@@ -15,14 +17,23 @@ const address = serverAddress(process.env);
 const selection = selectStorageConfiguration();
 const monitoring = await loadObservabilityConfiguration(process.env, observabilityConfiguration(process.env));
 const storage = createFactoryStorage(selection);
-const observability = new ObservabilityIntegration(monitoring, storage, process.env);
+const github = configuredGithub(process.env);
+const observability = new ObservabilityIntegration(monitoring, storage, process.env, undefined, github);
 await observability.prepare();
 export const factory = new MastraFactory({
   ...factoryConfiguration(storage, process.env),
-  integrations: [observability],
+  integrations: [...(github ? [github] : []), observability],
+  skills: [observabilityInvestigation],
+  boardEngine: observability.boardEngine,
 });
 const prepared = await factory.prepare();
-await registerObservabilityBoard(factory, scope);
+await registerObservabilityBoard(
+  factory,
+  scope,
+  monitoring,
+  observability.governance.context?.runtime,
+  observability.governance.context?.storage.projects,
+);
 
 export const mastra = new Mastra({
   ...prepared,

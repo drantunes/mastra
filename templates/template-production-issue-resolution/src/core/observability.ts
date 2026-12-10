@@ -12,11 +12,30 @@ const applicationSchema = z
     factoryProjectId: identifier,
     repository: z.string().min(1).max(500),
     branch: identifier,
-    path: z.string().max(500).default('.'),
+    path: z
+      .string()
+      .max(500)
+      .refine(
+        value => !value.startsWith('/') && !value.includes('\\') && !value.split('/').includes('..'),
+        'Application path must stay within the repository',
+      )
+      .default('.'),
     language: identifier,
     applicationType: identifier,
     board: identifier.default('observability'),
     remediation: z.enum(['report-only', 'issue-driven', 'direct']).default('report-only'),
+    issueCreationAuthorized: z.boolean().optional(),
+    verificationCommands: z
+      .array(
+        z
+          .object({
+            command: z.string().regex(/^[A-Za-z0-9_./-]+$/),
+            args: z.array(z.string().max(500)).max(30).default([]),
+          })
+          .strict(),
+      )
+      .max(10)
+      .optional(),
   })
   .strict();
 const policySchema = z
@@ -122,6 +141,46 @@ export type Application = z.infer<typeof applicationSchema>;
 export type ObservabilityConfiguration = z.infer<typeof configurationSchema>;
 export type ObservabilityConfigurationInput = z.input<typeof configurationSchema>;
 
+/** Factory's native project keys are UUIDs; unresolved intake mappings remain valid configuration. */
+export function isFactoryProjectId(value: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+}
+
+/** Interpret operator-owned GitHub mappings without rewriting their persisted shape. */
+export function githubRepository(value: string): string {
+  let slug = value;
+  if (value.startsWith('https://')) {
+    let url: URL;
+    try {
+      url = new URL(value);
+    } catch {
+      throw new Error('Invalid configured GitHub repository');
+    }
+    if (
+      url.origin !== 'https://github.com' ||
+      url.username ||
+      url.password ||
+      url.port ||
+      url.search ||
+      url.hash ||
+      url.href !== value ||
+      /[%\\]/.test(value)
+    )
+      throw new Error('Invalid configured GitHub repository origin');
+    slug = url.pathname
+      .slice(1)
+      .replace(/\/$/, '')
+      .replace(/\.git$/, '');
+  }
+  if (
+    !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$/.test(slug) ||
+    slug.split('/').some(part => part === '.' || part === '..') ||
+    slug.endsWith('.git')
+  )
+    throw new Error('Invalid configured GitHub repository slug');
+  return slug;
+}
+
 // These schemas own both defaults and the types accepted by environment overrides.
 // No separate defaults table can drift from runtime validation.
 const environmentGroups = {
@@ -142,7 +201,11 @@ const arrayFields = new Set([
   'POLICY.severities',
   'POLICY.ignore',
 ]);
-const booleanFields = new Set(['CONNECTION.enabled', 'POLICY.allowSelfObservation']);
+const booleanFields = new Set([
+  'CONNECTION.enabled',
+  'POLICY.allowSelfObservation',
+  'APPLICATION.issueCreationAuthorized',
+]);
 const numberFields = new Set([
   'POLICY.minimumCount',
   'POLICY.minimumSamples',
@@ -188,7 +251,7 @@ function overrides(env: NodeJS.ProcessEnv) {
           .filter(([, field]) => !(field instanceof z.ZodObject))
           .flatMap(([name, field]) => {
             // Nested groups have their own prefix; arrays of objects remain explicit code.
-            if (['applications', 'policy', 'polling'].includes(name)) return [];
+            if (['applications', 'policy', 'polling', 'verificationCommands'].includes(name)) return [];
             const raw = env[environmentKey(group, name)]?.trim();
             if (!raw) return [];
             const value = environmentValue(group, name, raw);

@@ -7,6 +7,9 @@ import { providerRegistry } from './providers/index.ts';
 import { IntakeStorage } from './storage.ts';
 import { PollingWorker } from './polling.ts';
 import { createPretriageAgent, PretriageWorker } from './pretriage.ts';
+import { ObservabilityGovernance } from './governance.ts';
+import { HandoffWorker } from './handoff.ts';
+import type { RequestContext } from '@mastra/core/request-context';
 
 export const receiverPath = '/webhooks/observability/:connectionId';
 const BODY_LIMIT = 1024 * 1024;
@@ -39,14 +42,26 @@ export class ObservabilityIntegration implements FactoryIntegration {
   readonly id = 'observability';
   readonly store: IntakeStorage;
   readonly agent;
+  readonly governance: ObservabilityGovernance;
+  get boardEngine() {
+    return this.governance.boardEngine;
+  }
+  get processors() {
+    return this.governance.processors;
+  }
+  sessionTools({ requestContext }: { requestContext: RequestContext }) {
+    return this.governance.tools(requestContext);
+  }
   private readonly registry: Map<string, ProviderAdapter>;
   constructor(
     private readonly config: ObservabilityConfiguration,
     storage: FactoryStorage,
     private readonly env: NodeJS.ProcessEnv,
     adapters?: ProviderAdapter[],
+    github?: FactoryIntegration,
   ) {
     this.store = new IntakeStorage(storage);
+    this.governance = new ObservabilityGovernance(this.store, config, env, github);
     this.agent = createPretriageAgent(config.pretriage, env.OPENAI_API_KEY);
     this.registry = providerRegistry(adapters);
     for (const connection of config.connections) {
@@ -73,6 +88,7 @@ export class ObservabilityIntegration implements FactoryIntegration {
     };
   }
   routes(ctx: IntegrationContext) {
+    this.governance.context = ctx;
     const connections = new Map(this.config.connections.map(connection => [connection.id, connection]));
     return [
       registerApiRoute(receiverPath, {
@@ -180,10 +196,11 @@ export class ObservabilityIntegration implements FactoryIntegration {
       }),
     ];
   }
-  workers() {
+  workers(ctx: IntegrationContext) {
     return [
       new PretriageWorker(this.store, this.config, this.agent),
       new PollingWorker(this.store, this.config, this.registry, this.env),
+      new HandoffWorker(this.store, this.config, ctx.runtime, () => this.governance.engine),
     ];
   }
 }

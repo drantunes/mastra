@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout } from 'node:timers/promises';
 import { UniqueViolationError } from '@mastra/core/storage';
 import type { CollectionSchema, FactoryStorage, FactoryStorageOps } from '@mastra/core/storage';
+import { githubRepository } from '../../core/observability.ts';
 import type { Application, Connection } from '../../core/observability.ts';
 import { safeSignal, type Decision, type Signal } from './contracts.ts';
 
@@ -14,6 +15,9 @@ export const tables = {
   handoffs: 'observability_handoffs',
   polls: 'observability_polls',
   quotas: 'observability_quotas',
+  investigations: 'observability_investigations',
+  bindings: 'observability_card_bindings',
+  approvals: 'observability_build_approvals',
 };
 const schemas: CollectionSchema[] = Object.values(tables).map(name => ({
   name,
@@ -69,6 +73,46 @@ export type Task = {
   token?: string;
   reason?: string;
 };
+export type Handoff = {
+  incidentId: string;
+  version: number;
+  status: 'pending' | 'running' | 'complete' | 'held';
+  application: Application;
+  brief: Decision;
+  source: { provider: string; connection: string; project: string; incidentId: string };
+  count: number;
+  references: Signal['references'];
+  token?: string;
+  leaseUntil?: number;
+  due?: number;
+  attempts?: number;
+  workItemId?: string;
+  reason?: string;
+  investigationStarted?: boolean;
+};
+export type Investigation = {
+  incidentId: string;
+  workItemId: string;
+  version: number;
+  bindingId: string;
+  classification:
+    | 'confirmed_defect'
+    | 'performance_regression'
+    | 'external_dependency'
+    | 'infrastructure'
+    | 'expected_behavior'
+    | 'duplicate'
+    | 'insufficient_evidence';
+  findings: string;
+  uncertainty: string;
+  citations: string[];
+  recordedAt: string;
+  evidence?: { bindingId: string; citations: string[]; statuses: string[] };
+  capabilityStatuses?: Record<string, string>;
+  issue?: { status: 'intent' | 'ambiguous' | 'complete'; marker: string; url?: string; number?: number };
+  verification?: { bindingId: string; commit: string; commands: string[] };
+  changeRequest?: { url: string; commit: string };
+};
 type Row<T> = Record<string, unknown> & { id: string; connection: string; data: T };
 export type PollState = {
   nextDue: number;
@@ -105,6 +149,7 @@ function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
   if (value && typeof value === 'object')
     return `{${Object.entries(value)
+      .filter(([, entry]) => entry !== undefined)
       .sort(([left], [right]) => left.localeCompare(right))
       .map(([key, value]) => `${JSON.stringify(key)}:${canonical(value)}`)
       .join(',')}}`;
@@ -113,8 +158,50 @@ function canonical(value: unknown): string {
 function configurationIdentity(connection: Connection): string {
   return identity(canonical(connection));
 }
+function applicationAuthority(application: Application) {
+  const { issueCreationAuthorized, verificationCommands, ...base } = application;
+  return {
+    ...base,
+    ...(issueCreationAuthorized ? { issueCreationAuthorized } : {}),
+    ...(verificationCommands?.length ? { verificationCommands } : {}),
+  };
+}
 function destinationIdentity(application: Application): string {
-  return identity(canonical(application));
+  return identity(canonical(applicationAuthority(application)));
+}
+export function sameApplication(left: Application, right: Application): boolean {
+  const normalize = (value: Application) => ({
+    ...applicationAuthority(value),
+    repository: githubRepository(value.repository),
+  });
+  try {
+    return canonical(normalize(left)) === canonical(normalize(right));
+  } catch {
+    return false;
+  }
+}
+function matchesDestination(application: Application, destination: string): boolean {
+  const base = applicationAuthority(application);
+  const repositories = new Set([application.repository]);
+  try {
+    const slug = githubRepository(application.repository);
+    repositories.add(slug);
+    repositories.add(`https://github.com/${slug}`);
+    repositories.add(`https://github.com/${slug}.git`);
+  } catch {
+    /* Intake can retain an unresolved mapping without using credentials. */
+  }
+  return [...repositories].some(repository =>
+    [
+      { ...base, repository },
+      {
+        ...base,
+        repository,
+        issueCreationAuthorized: application.issueCreationAuthorized ?? false,
+        verificationCommands: application.verificationCommands || [],
+      },
+    ].some(candidate => identity(canonical(candidate)) === destination),
+  );
 }
 function transactionContended(error: unknown): boolean {
   // Retry only explicit transaction-abort/lock codes. A failed rollback or an
@@ -261,15 +348,14 @@ export class IntakeStorage {
     const active = guard.configuration === configurationIdentity(connection);
     if (!incident.destination && candidate && scopeMatches && active)
       incident.destination = destinationIdentity(candidate);
-    incident.application =
-      candidate && scopeMatches && active && destinationIdentity(candidate) === incident.destination
-        ? candidate
-        : undefined;
+    const destinationMatches = candidate && incident.destination && matchesDestination(candidate, incident.destination);
+    if (destinationMatches) incident.destination = destinationIdentity(candidate);
+    incident.application = candidate && scopeMatches && active && destinationMatches ? candidate : undefined;
     const evaluation = !active
       ? 'configuration_changed'
       : !scopeMatches
         ? 'scope_changed'
-        : candidate && destinationIdentity(candidate) !== incident.destination
+        : candidate && !destinationMatches
           ? 'routing_changed'
           : guard.paused
             ? 'paused'
@@ -491,7 +577,14 @@ export class IntakeStorage {
       await ops.updateMany(
         tables.handoffs,
         { id: incidentId },
-        { data: { ...pendingHandoff.data, count: incident.count, references: incident.signal.references } },
+        {
+          data: {
+            ...pendingHandoff.data,
+            count: incident.count,
+            references: incident.signal.references,
+            ...(pendingHandoff.data.count !== incident.count ? { status: 'pending' } : {}),
+          },
+        },
       );
     }
     await ops.upsertOne(tables.incidents, ['id'], { id: incidentId, connection: connection.id, data: incident });
@@ -716,12 +809,216 @@ export class IntakeStorage {
               },
               count: incident.count,
               references: incident.signal.references,
+              workItemId: (await ops.findOne<Row<Handoff>>(tables.handoffs, { id: incident.id }))?.data.workItemId,
+              investigationStarted: (await ops.findOne<Row<Handoff>>(tables.handoffs, { id: incident.id }))?.data
+                .investigationStarted,
             },
           });
         await ops.updateMany(tables.incidents, { id: incident.id }, { data: incident });
       }
       current.leaseUntil = 0;
       await ops.updateMany(tables.tasks, { id: task.id }, { data: current });
+    });
+  }
+  async approveBuild(
+    connection: Connection,
+    incidentId: string,
+    cardId: string,
+    userId: string,
+    transitionId: string,
+    version: number,
+  ) {
+    await this.transaction(connection.id, async (ops, guard) => {
+      if (guard.paused || guard.configuration !== configurationIdentity(connection))
+        throw new Error('Build approval unavailable');
+      await ops.upsertOne(tables.approvals, ['id'], {
+        id: incidentId,
+        connection: connection.id,
+        data: { cardId, userId, transitionId, version },
+      });
+    });
+  }
+  async revokeBuild(connection: Connection, incidentId: string) {
+    await this.transaction(connection.id, async ops => {
+      await ops.deleteMany(tables.approvals, { id: incidentId });
+    });
+  }
+  async buildApproval(
+    incidentId: string,
+  ): Promise<{ cardId: string; userId: string; transitionId: string; version: number } | undefined> {
+    return (
+      await this.storage.ops.findOne<Row<{ cardId: string; userId: string; transitionId: string; version: number }>>(
+        tables.approvals,
+        { id: incidentId },
+      )
+    )?.data;
+  }
+  async connectionActive(connection: Connection): Promise<boolean> {
+    const guard = (await this.storage.ops.findOne<Row<Guard>>(tables.guards, { id: connection.id }))?.data;
+    return Boolean(
+      connection.enabled && guard && !guard.paused && guard.configuration === configurationIdentity(connection),
+    );
+  }
+  async cardIntent(connection: Connection, incidentId: string, application: Application): Promise<string> {
+    return this.transaction(connection.id, async (ops, guard) => {
+      if (guard.paused || guard.configuration !== configurationIdentity(connection))
+        throw new Error('Card intent unavailable');
+      const previous = await ops.findOne<Row<{ nonce: string; application: Application }>>(tables.bindings, {
+        id: incidentId,
+      });
+      if (previous) {
+        if (!sameApplication(previous.data.application, application)) throw new Error('Card intent target changed');
+        return previous.data.nonce;
+      }
+      const nonce = randomUUID();
+      await ops.insertOne(tables.bindings, { id: incidentId, connection: connection.id, data: { nonce, application } });
+      return nonce;
+    });
+  }
+  async ownsCard(cardId: string): Promise<boolean> {
+    return (await this.storage.ops.findMany<Row<{ cardId?: string }>>(tables.bindings, {})).some(
+      row => row.data.cardId === cardId,
+    );
+  }
+  async bindCard(connection: Connection, incidentId: string, cardId: string, application: Application): Promise<void> {
+    await this.transaction(connection.id, async (ops, guard) => {
+      if (guard.paused || guard.configuration !== configurationIdentity(connection))
+        throw new Error('Card binding configuration unavailable');
+      const previous = await ops.findOne<Row<{ cardId: string; application: Application }>>(tables.bindings, {
+        id: incidentId,
+      });
+      if (
+        previous &&
+        ((previous.data.cardId && previous.data.cardId !== cardId) ||
+          !sameApplication(previous.data.application, application))
+      )
+        throw new Error('Native card binding cannot change');
+      if (!previous) throw new Error('Durable card intent required');
+      await ops.updateMany(tables.bindings, { id: incidentId }, { data: { ...previous.data, cardId, application } });
+    });
+  }
+  async cardBinding(incidentId: string): Promise<{ cardId: string; application: Application } | undefined> {
+    return (
+      await this.storage.ops.findOne<Row<{ cardId: string; application: Application }>>(tables.bindings, {
+        id: incidentId,
+      })
+    )?.data;
+  }
+  async incident(id: string): Promise<Incident | undefined> {
+    return (await this.storage.ops.findOne<Row<Incident>>(tables.incidents, { id }))?.data;
+  }
+  async handoff(id: string): Promise<Handoff | undefined> {
+    return (await this.storage.ops.findOne<Row<Handoff>>(tables.handoffs, { id }))?.data;
+  }
+  async claimHandoff(connection: Connection, leaseMs = 60000): Promise<Handoff | undefined> {
+    return this.transaction(connection.id, async (ops, guard) => {
+      if (!connection.enabled || guard.paused || guard.configuration !== configurationIdentity(connection)) return;
+      for (const row of await ops.findMany<Row<Handoff>>(tables.handoffs, { connection: connection.id })) {
+        const handoff = row.data;
+        if (
+          handoff.status === 'held' ||
+          handoff.status === 'complete' ||
+          (handoff.leaseUntil || 0) > Date.now() ||
+          (handoff.due || 0) > Date.now()
+        )
+          continue;
+        const incident = (await ops.findOne<Row<Incident>>(tables.incidents, { id: handoff.incidentId }))?.data;
+        if (!incident) continue;
+        await this.refresh(ops, connection, guard, incident);
+        if (
+          incident.version !== handoff.version ||
+          incident.decision?.version !== incident.version ||
+          incident.decision.brief.disposition !== 'forward' ||
+          incident.eligibility !== 'eligible' ||
+          !incident.application
+        )
+          continue;
+        handoff.application = incident.application;
+        handoff.count = incident.count;
+        handoff.references = incident.signal.references;
+        handoff.token = randomUUID();
+        handoff.leaseUntil = Date.now() + leaseMs;
+        handoff.status = 'running';
+        handoff.attempts = (handoff.attempts || 0) + 1;
+        await ops.updateMany(tables.handoffs, { id: row.id }, { data: handoff });
+        return handoff;
+      }
+    });
+  }
+  async currentHandoff(connection: Connection, claim: Handoff): Promise<boolean> {
+    const handoff = await this.handoff(claim.incidentId);
+    const incident = await this.incident(claim.incidentId);
+    const guard = (await this.storage.ops.findOne<Row<Guard>>(tables.guards, { id: connection.id }))?.data;
+    return Boolean(
+      guard &&
+      !guard.paused &&
+      guard.configuration === configurationIdentity(connection) &&
+      handoff &&
+      handoff.token === claim.token &&
+      (handoff.leaseUntil || 0) > Date.now() &&
+      incident?.version === claim.version &&
+      incident.decision?.version === claim.version &&
+      incident.decision.brief.disposition === 'forward',
+    );
+  }
+  async finishHandoff(
+    connection: Connection,
+    claim: Handoff,
+    result?: { workItemId: string; investigationStarted: boolean },
+  ): Promise<void> {
+    await this.transaction(connection.id, async (ops, guard) => {
+      if (guard.configuration !== configurationIdentity(connection)) return;
+      const row = await ops.findOne<Row<Handoff>>(tables.handoffs, { id: claim.incidentId });
+      if (
+        !row ||
+        row.data.token !== claim.token ||
+        row.data.version !== claim.version ||
+        (row.data.leaseUntil || 0) <= Date.now()
+      )
+        return;
+      const data = row.data;
+      data.status = result && data.count === claim.count ? 'complete' : 'pending';
+      data.reason = result
+        ? undefined
+        : 'Native handoff unavailable; check the configured project, compatible board, repository and runtime. Retry is automatic.';
+      if (result) Object.assign(data, result);
+      data.token = undefined;
+      data.leaseUntil = 0;
+      data.due = result ? 0 : Date.now() + Math.min(1000 * 2 ** Math.min(data.attempts || 1, 10), 60000);
+      await ops.updateMany(tables.handoffs, { id: claim.incidentId }, { data });
+    });
+  }
+  async investigation(id: string): Promise<Investigation | undefined> {
+    return (await this.storage.ops.findOne<Row<Investigation>>(tables.investigations, { id }))?.data;
+  }
+  async updateInvestigation<T>(
+    connection: Connection,
+    incidentId: string,
+    update: (
+      current: Investigation | undefined,
+    ) => Promise<{ value: Investigation; result: T }> | { value: Investigation; result: T },
+  ): Promise<T> {
+    return this.transaction(connection.id, async (ops, guard) => {
+      if (guard.paused || guard.configuration !== configurationIdentity(connection))
+        throw new Error('Investigation configuration unavailable');
+      const current = (await ops.findOne<Row<Investigation>>(tables.investigations, { id: incidentId }))?.data;
+      const { value, result } = await update(current);
+      // External creation belongs to the incident lifetime, not an evidence
+      // version. Never forget an uncertain write or regress a known reference.
+      if (current?.issue) {
+        if (value.issue && value.issue.marker !== current.issue.marker)
+          throw new Error('Incident issue intent cannot change');
+        if (
+          current.issue.status === 'complete' &&
+          value.issue?.status === 'complete' &&
+          value.issue.url !== current.issue.url
+        )
+          throw new Error('Confirmed incident issue reference cannot change');
+        value.issue = current.issue.status === 'complete' ? current.issue : value.issue || current.issue;
+        if (current.issue.status === 'ambiguous' && value.issue.status === 'intent') value.issue.status = 'ambiguous';
+      }
+      await ops.upsertOne(tables.investigations, ['id'], { id: incidentId, connection: connection.id, data: value });
+      return result;
     });
   }
   async snapshot(connection: string) {

@@ -34,6 +34,22 @@ const sentryEnvelope = z.object({
         timestamp: z.union([z.number(), z.string()]).optional(),
         environment: z.string().max(200).optional(),
         release: z.union([z.string().max(200), z.object({ version: z.string().max(200) })]).nullish(),
+        contexts: z
+          .object({
+            trace: z
+              .object({
+                trace_id: z
+                  .string()
+                  .regex(/^[a-fA-F0-9]{32}$/)
+                  .refine(id => !/^0+$/.test(id))
+                  .optional()
+                  .catch(undefined),
+              })
+              .nullish()
+              .catch(undefined),
+          })
+          .nullish()
+          .catch(undefined),
         tags: z
           .array(z.tuple([z.string(), z.string()]))
           .max(100)
@@ -64,7 +80,7 @@ const sentryEnvelope = z.object({
 
 export const sentryProvider: ProviderAdapter = {
   id: 'sentry',
-  capabilities: { webhook: true, polling: true, evidence: false },
+  capabilities: { webhook: true, polling: true, evidence: true },
   async healthCheck() {
     return { status: 'configured' };
   },
@@ -123,6 +139,9 @@ export const sentryProvider: ProviderAdapter = {
         references: [
           { kind: 'issue', id: event.issue_id },
           { kind: 'event', id: event.event_id },
+          ...(event.contexts?.trace?.trace_id
+            ? [{ kind: 'trace', id: event.contexts.trace.trace_id.toLowerCase() }]
+            : []),
         ],
       });
     } else if (['issue', 'event', 'error'].includes(resource || '') && issue) {
@@ -156,7 +175,13 @@ export const sentryProvider: ProviderAdapter = {
         firstSeen: issue.firstSeen,
         lastSeen: issue.lastSeen,
         release: typeof event?.release === 'object' ? event?.release?.version : event?.release || undefined,
-        references: [{ kind: 'issue', id: issue.id }, ...(event ? [{ kind: 'event', id: event.event_id }] : [])],
+        references: [
+          { kind: 'issue', id: issue.id },
+          ...(event ? [{ kind: 'event', id: event.event_id }] : []),
+          ...(event?.contexts?.trace?.trace_id
+            ? [{ kind: 'trace', id: event.contexts.trace.trace_id.toLowerCase() }]
+            : []),
+        ],
       });
     } else throw new Error('Unsupported Sentry payload');
     return { installation: parsed.installation.uuid, signal: safeSignal(signal) };
@@ -257,8 +282,9 @@ export const sentryProvider: ProviderAdapter = {
   },
   async getEvidence() {
     return {
-      status: 'unsupported',
-      reason: 'Sentry detailed evidence retrieval is not enabled by this adapter.',
+      status: 'unavailable',
+      reason:
+        'Use observability_evidence in an active incident-bound Factory session; connection-wide evidence reads are disallowed.',
     };
   },
 };

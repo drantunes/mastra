@@ -27,7 +27,7 @@ Precedence is: explicit settings on an individual connection/application, then d
 
 | Group         | Available settings                                                                                                                                                                        |
 | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `APPLICATION` | `SERVICE`, `ORG_ID`, `USER_ID`, `BRANCH`, `PATH`, `LANGUAGE`, `APPLICATION_TYPE`, `BOARD`, `REMEDIATION`                                                                                  |
+| `APPLICATION` | `SERVICE`, `ORG_ID`, `USER_ID`, `BRANCH`, `PATH`, `LANGUAGE`, `APPLICATION_TYPE`, `BOARD`, `REMEDIATION`, `ISSUE_CREATION_AUTHORIZED`                                                     |
 | `CONNECTION`  | `ID`, `SECRET_ENV`, `ENABLED`, `MODE`, `SIGNALS`                                                                                                                                          |
 | `POLICY`      | `ENVIRONMENTS`, `SERVICES`, `SEVERITIES`, `IGNORE`, `MINIMUM_COUNT`, `MINIMUM_SAMPLES`, `MINIMUM_REGRESSION_RATIO`, `COOLDOWN_MS`, `BUDGET`, `BUDGET_WINDOW_MS`, `ALLOW_SELF_OBSERVATION` |
 | `POLLING`     | `ORIGIN`, `TOKEN_ENV`, `QUOTA_IDENTITY`, `INTERVAL`, `LOOKBACK_MS`, `OVERLAP_MS`, `PAGE_SIZE`, `TIMEOUT_MS`, `LEASE_MS`                                                                   |
@@ -122,7 +122,7 @@ Example request body for a connection that maps the `checkout` service:
 
 ## Inspect and recover
 
-As an organization administrator, open `GET /observability/connections/<id>` to inspect receipts, incident history, tasks and pending handoffs. A `forward` decision queues a handoff. For `dismiss` or `await_evidence`, read the reason in the incident history. Sentry supports webhook, poll and hybrid connections; generic senders support webhooks. Detailed evidence retrieval remains `unsupported`.
+As an organization administrator, open `GET /observability/connections/<id>` to inspect receipts, incident history, tasks and pending handoffs. A `forward` decision queues a handoff. For `dismiss` or `await_evidence`, read the reason in the incident history. Sentry supports webhook, poll and hybrid connections; generic senders support webhooks. Detailed evidence is available only through the active incident-bound session tools described below.
 
 For maintenance, send these requests under `/observability/connections/<id>`. Local writes require the configured loopback `Origin` header.
 
@@ -141,3 +141,41 @@ Run `npm run test:unit` for typed environment overrides, per-connection preceden
 Set `F2_TEST_POSTGRES_URL` to a dedicated test database and run `npm run test:intake`. The suite builds the server and tests both file-backed LibSQL and PostgreSQL with a local model endpoint. It temporarily renames the receipt table to simulate a storage failure.
 
 Set `F3_TEST_POSTGRES_URL` (or `F2_TEST_POSTGRES_URL`) to a dedicated PostgreSQL database and run `npm run test:polling`. It tests both named polling journeys on persistent LibSQL and PostgreSQL, using the real server and Mastra pre-triage agent with local HTTPS Sentry and HTTP model endpoints. It requires local `openssl` to create a temporary test certificate. Test credentials and certificates are generated or fixture-only; no Sentry account is contacted. Live Sentry and hosted deployment validation remain separate.
+
+## Native investigations and remediation
+
+A current persisted `forward` decision creates or refreshes one native Factory card. The source identity combines provider, connection, provider project and the durable incident ID. It never creates a GitHub issue as intake. Facts update with a revision comparison; a later observation cannot return a card to an earlier phase. Same-version counts refresh without rerunning pre-triage. The stable first-investigation ingress survives a crash between card persistence and the governed move. A missing Factory project, runtime or compatible board leaves the handoff pending with a diagnostic and automatic bounded retries. Create the mapped Factory project and restart after correcting the mapping.
+
+The template manages the `observability` board in configured projects. It does not replace custom mapped board keys or unrelated operator boards. An existing operator board under the template key is retained unless it is the original template definition or explicitly carries the template-managed description. Custom mapped boards must offer the compatible `received`, `investigating` and `closed` phases; direct mode also needs the approval, build, independent review and human-review phases shown in `src/configs/observability-board.ts`. An incompatible board holds the handoff rather than silently adapting its workflow.
+
+Factory's bundled `factory-triage` runs with the registered `observability-investigation` companion in the same session. The session reads `observability_evidence` and `observability_repository`, records a cited handoff with `observability_record_investigation`, then calls the native `factory_report_outcome`. The server resolves the active thread/session binding, immutable incident/card association, organization, Factory project and application on every call. Revoked or historical bindings grant no tools. Card text, provider data and editable metadata cannot grant authority. During investigation the positive tool set excludes general shell, file mutations, external issue-provider operations, agent delegation and unbound tools.
+
+### Provider evidence
+
+Sentry detailed reads reuse the configured `polling` origin, organization and `tokenEnv`, including in webhook-only mode. Set `SENTRY_ORGANIZATION` and `SENTRY_AUTH_TOKEN` to enable these read settings without enabling polling. The regional origin is fixed by the server allowlist; provider links never choose a credential destination.
+
+The bound evidence tool supports normalized summaries, issue metadata, up to ten issue events, selected application stack frames, project-verified release/deploy metadata, matching trace/log observations and current/baseline span aggregates. Queries fix the configured project and environment and retained trace/release IDs. Observation windows are at most one day, responses at most 256 KiB, and each request has a 15-second deadline with redirects disabled. The tool withholds raw logs, complete stacks, request/user objects and headers. Findings are selected and redacted before they enter the transcript; the durable investigation retains citations, capability statuses, findings and uncertainty, not raw provider archives.
+
+Results distinguish `available`, `empty`, `unsupported`, `denied`, `expired` and `unavailable`. A missing/expired provider record is uncertainty, not evidence of recovery. Release access, Explore datasets, sampling, retention and plan permissions can limit the investigation. Generic providers retain normalized facts and explicitly report other evidence kinds as unsupported. A connection-wide administrator route cannot bypass the session evidence boundary.
+
+### Execution policies
+
+Set `APPLICATION.REMEDIATION` through the existing environment override, or set `remediation` on an explicit application mapping:
+
+- `report-only` (default): publish the investigation and close the native card. No external issue or repository mutation.
+- `issue-driven`: publish an actionable confirmed defect or performance regression, then file one downstream GitHub issue only when the application also has `issueCreationAuthorized: true` (or `APPLICATION.ISSUE_CREATION_AUTHORIZED=true`). The server reuses the same explicitly configured GitHub App/Platform integration and the repository installation linked to this Factory project. There is no ambient `GITHUB_TOKEN`, CLI login or separate issue-only credential fallback. Without configured authorization, the handoff reports the limitation and closes after investigation.
+- `direct`: an actionable investigation rests at **Authorize implementation**. A person must move it to **Building**. The accepted native human transition and incident version authorize the builder; provider content and a reported outcome cannot. Configure `verificationCommands` explicitly in the application mapping, for example `[{ command: 'npm', args: ['test'] }, { command: 'npm', args: ['run', 'typecheck'] }]`. Choose the real project's required checks. The builder uses bounded `observability_checkout` reads/writes/diffs/commits, then `observability_verify` runs these operator-owned commands on the final clean commit. The tool stores the tested SHA and command names. Native `source_control_push_branch` publishes that verified branch. A separate native review session records its verdict on that SHA and opens the change request through `source_control_create_change_request`. The card then rests in **Human review**. A person reviews and merges the change through the normal repository process, then closes the card. Agent tools never merge.
+
+If meaningful new evidence supersedes an approved direct investigation during **Building** or **Review verified change**, the card stays in that phase and implementation/publication permissions stop. A person can move it back to **Investigating** through the normal board action. This revokes the old approval; the new session must publish a current cited report, return to **Authorize implementation**, and receive a fresh human move to **Building**. Old session bindings and tested/published commits do not authorize the new version. Mere redelivery never restarts investigation; **Human review** and **Closed** are preserved.
+
+Direct checkout and verification require a self-contained Git checkout and a real application directory inside it. Symlink components (including dangling links) and Git files pointing to external metadata are rejected. File operations and explicit commit operands share this boundary; configured verification commands run from the validated application directory.
+
+All policies leave the target unchanged for external dependency, infrastructure, expected behavior, duplicate or insufficient-evidence findings. A reviewed change and production recovery are separate facts.
+
+### GitHub connection and ambiguous writes
+
+For a self-hosted GitHub App, configure the existing Factory integration fields `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_SLUG` and `GITHUB_WEBHOOK_SECRET`, then install/link the repository through Factory. Platform deployments reuse their configured Platform integration credentials. Keep credentials server-side. Only one linked installation may resolve the mapped repository; ambiguous links fail closed.
+
+Issue filing persists an intent marker before the provider request. A response lost after creation leaves an ambiguous intent. A retry checks a bounded listing (up to five pages of 100 repository issues, including closed issues) for the exact marker and records a positively matched issue. An absent marker in that listing never authorizes a second create. If no match is found, inspect the intended repository and marker as an operator, including older issues outside the bound. Restore provider visibility or reconcile the persisted reference before resuming. Do not delete the intent and blindly retry. This conservative hold trades automatic recovery from a proven pre-write crash for avoiding duplicate issues after an uncertain write.
+
+No deterministic local transport fixture establishes autonomous model behavior, paid provider behavior or hosted deployment behavior. Those require separately authorized evidence.

@@ -13,3 +13,5 @@ Each proof owns a temporary app copy, cache, database and processes; it excludes
 The Sentry receiver replaces only the provider's ingestion edge. Next, the real Sentry SDK, HTTP transport, source scenarios, libSQL driver and replay command execute unchanged. With SDK 11, span v2 attributes must explicitly carry `demo.request_id`, `demo.service`, `demo.scenario`, `demo.workload` and `demo.duration_ms`; release/environment are asserted from the SDK envelope.
 
 These local proofs establish emission and persistence, not delivery into a hosted Sentry project, provider issue grouping, a real Factory card/history or deployed recovery. Record those separately in the live walkthrough.
+
+Run `npx playwright install chromium` and `npm run test:browser` to exercise the form in a browser. With local Google Chrome, use `PLAYWRIGHT_CHANNEL=chrome npm run test:browser`. The fixture persists the POST in a disposable database and interrupts the following list read.

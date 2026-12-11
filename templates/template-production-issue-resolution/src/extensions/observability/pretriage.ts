@@ -64,42 +64,51 @@ export class PretriageWorker extends MastraWorker {
     const settings = this.config.pretriage;
     for (const connection of this.config.connections) {
       if (!this.running) return;
-      const claimed = await this.store.claim(connection, settings.leaseMs, settings.maxAttempts);
-      if (!claimed) continue;
-      const { task, incident } = claimed;
-      this.abort = new AbortController();
-      const timeout = setTimeout(() => this.abort?.abort(), settings.timeoutMs);
-      try {
-        const result = await this.agent.generate(
-          JSON.stringify({
-            facts: safeSignal(incident.signal),
-            application: incident.application,
-            occurrenceHistory: { count: incident.count, firstSeen: incident.firstSeen, lastSeen: incident.lastSeen },
-          }),
-          {
-            structuredOutput: { schema: decisionSchema },
-            maxSteps: 1,
-            modelSettings: { maxRetries: 0 },
-            abortSignal: this.abort.signal,
-          },
-        );
-        const parsed = decisionSchema.parse(result.object);
-        const brief = decisionSchema.parse({
-          ...parsed,
-          symptom: redact(parsed.symptom),
-          impact: redact(parsed.impact),
-          reason: redact(parsed.reason),
-          supportingFacts: parsed.supportingFacts.map(redact),
-        });
-        if (!this.abort.signal.aborted)
-          await this.store.finish(connection, task, brief, settings.retryMs, settings.maxAttempts);
-        else await this.store.finish(connection, task, undefined, settings.retryMs, settings.maxAttempts);
-      } catch {
-        await this.store.finish(connection, task, undefined, settings.retryMs, settings.maxAttempts);
-      } finally {
-        clearTimeout(timeout);
-        this.abort = undefined;
-      }
+      await this.store.workerHealth.process(
+        'pretriage',
+        connection.id,
+        () => this.store.claim(connection, settings.leaseMs, settings.maxAttempts),
+        async claimed => {
+          const { task, incident } = claimed;
+          this.abort = new AbortController();
+          const timeout = setTimeout(() => this.abort?.abort(), settings.timeoutMs);
+          let decision;
+          try {
+            const result = await this.agent.generate(
+              JSON.stringify({
+                facts: safeSignal(incident.signal),
+                application: incident.application,
+                occurrenceHistory: {
+                  count: incident.count,
+                  firstSeen: incident.firstSeen,
+                  lastSeen: incident.lastSeen,
+                },
+              }),
+              {
+                structuredOutput: { schema: decisionSchema },
+                maxSteps: 1,
+                modelSettings: { maxRetries: 0 },
+                abortSignal: this.abort.signal,
+              },
+            );
+            const parsed = decisionSchema.parse(result.object);
+            decision = decisionSchema.parse({
+              ...parsed,
+              symptom: redact(parsed.symptom),
+              impact: redact(parsed.impact),
+              reason: redact(parsed.reason),
+              supportingFacts: parsed.supportingFacts.map(redact),
+            });
+          } catch {
+            // The task's durable retry policy handles invalid or unavailable model results.
+          } finally {
+            if (this.abort.signal.aborted) decision = undefined;
+            clearTimeout(timeout);
+            this.abort = undefined;
+          }
+          await this.store.finish(connection, task, decision, settings.retryMs, settings.maxAttempts);
+        },
+      );
     }
   }
   async stop() {

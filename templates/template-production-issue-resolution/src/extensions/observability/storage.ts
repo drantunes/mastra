@@ -1,3 +1,4 @@
+import { WorkerHealth } from './worker-health.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout } from 'node:timers/promises';
 import { UniqueViolationError } from '@mastra/core/storage';
@@ -281,6 +282,7 @@ function eligibility(connection: Connection, incident: Incident): string {
 }
 
 export class IntakeStorage {
+  readonly workerHealth = new WorkerHealth();
   readonly storage: FactoryStorage;
   constructor(storage: FactoryStorage) {
     this.storage = storage;

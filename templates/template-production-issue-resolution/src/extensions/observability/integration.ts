@@ -164,11 +164,15 @@ export class ObservabilityIntegration implements FactoryIntegration {
               polling: poll
                 ? { ...poll, lagMs: poll.watermark ? Math.max(0, Date.now() - Date.parse(poll.watermark)) : null }
                 : null,
+              workerFailures: this.store.workerHealth.forConnection(connection.id),
               capabilities: this.capabilities(connection),
               ...(await this.store.snapshot(connection.id)),
             });
           } catch {
-            return c.json({ error: 'Storage unavailable' }, 503);
+            return c.json(
+              { error: 'Storage unavailable', workerFailures: this.store.workerHealth.forConnection(connection.id) },
+              503,
+            );
           }
         },
       }),

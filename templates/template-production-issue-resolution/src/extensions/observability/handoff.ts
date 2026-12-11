@@ -49,13 +49,18 @@ export class HandoffWorker extends MastraWorker {
   async tick() {
     if (!this.runtime || !this.engine()) return;
     for (const connection of this.config.connections) {
-      const claim = await this.store.claimHandoff(connection);
-      if (!claim) continue;
-      try {
-        await this.deliver(connection, claim);
-      } catch {
-        await this.store.finishHandoff(connection, claim);
-      }
+      await this.store.workerHealth.process(
+        'handoff',
+        connection.id,
+        () => this.store.claimHandoff(connection),
+        async claim => {
+          try {
+            await this.deliver(connection, claim);
+          } catch {
+            await this.store.finishHandoff(connection, claim);
+          }
+        },
+      );
     }
   }
   async deliver(connection: Connection, claim: Handoff) {

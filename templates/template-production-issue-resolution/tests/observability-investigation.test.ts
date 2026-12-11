@@ -1553,3 +1553,27 @@ test('a superseded approval recovers on the original card after poll and webhook
   assert.equal(state.bindings.length, 1);
   assert.equal((await store.cardBinding(incidentId))!.cardId, id);
 });
+
+test('a connection claim failure leaves other handoffs operational and the failed connection can recover', async t => {
+  const runtime = await investigationRuntime();
+  t.after(() => runtime.close());
+  const first = await runtime.admit('first-connection', 'report-only');
+  const second = await runtime.admit('second-connection', 'direct');
+  const store = runtime.integration.store;
+  const { tables } = await import('../src/extensions/observability/storage.ts');
+  // Simulate a missing guard on just one connection, using the actual durable adapter.
+  const guard = (await runtime.storage.ops.findOne(tables.guards, { id: first.connection.id }))!;
+  await runtime.storage.ops.deleteMany(tables.guards, { id: first.connection.id });
+  const worker = runtime.worker();
+  await worker.tick();
+  await worker.tick();
+  assert.equal(store.workerHealth.forConnection(first.connection.id)[0]?.operation, 'claim');
+  assert.ok(await store.cardBinding(second.incidentId));
+  assert.equal(await store.cardBinding(first.incidentId), undefined);
+  await runtime.storage.ops.insertOne(tables.guards, guard);
+  await setTimeout(1050);
+  await worker.tick();
+  assert.deepEqual(store.workerHealth.forConnection(first.connection.id), []);
+  assert.ok(await store.cardBinding(first.incidentId));
+  assert.equal((await store.snapshot(second.connection.id)).bindings.length, 1);
+});

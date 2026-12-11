@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { observabilityConfiguration } from '../src/configs/observability.ts';
 import { loadObservabilityConfiguration, type ObservabilityConfigurationInput } from '../src/core/observability.ts';
@@ -354,4 +354,72 @@ test('native loadEnvFile supports dotted keys, injected precedence and fresh bla
       env: { PATH: process.env.PATH, MASTRA_PROJECT_ROOT: root, 'POLICY.ENVIRONMENTS': 'production,staging' },
     },
   );
+});
+
+test('generic intake maps its explicit service when the shared Sentry service differs', async () => {
+  const { genericProvider } = await import('../src/extensions/observability/providers/generic.ts');
+  const { createFactoryStorage } = await import('../src/core/storage.ts');
+  const { IntakeStorage } = await import('../src/extensions/observability/storage.ts');
+  const env = {
+    ...essential,
+    'APPLICATION.SERVICE': 'monitored-shopping-list-test',
+    CHECKOUT_WEBHOOK_SECRET: `whsec_${Buffer.alloc(32, 4).toString('base64')}`,
+    INHERITED_WEBHOOK_SECRET: `whsec_${Buffer.alloc(32, 5).toString('base64')}`,
+  };
+  const input = observabilityConfiguration(env);
+  const application = input.connections![0]!.applications[0]!;
+  const connection = {
+    id: 'checkout-generic',
+    provider: 'generic',
+    orgId: application.orgId,
+    installation: 'checkout-monitor',
+    projects: ['checkout'],
+    secretEnv: 'CHECKOUT_WEBHOOK_SECRET',
+    applications: [{ ...application, project: 'checkout', service: 'checkout' }],
+  };
+  input.connections!.push(connection, {
+    ...connection,
+    id: 'checkout-generic-inherited',
+    secretEnv: 'INHERITED_WEBHOOK_SECRET',
+    applications: [{ ...application, project: 'checkout' }],
+  });
+  const { connections } = await load(env, input);
+  const configured = connections.find(value => value.id === connection.id)!;
+  const inherited = connections.find(value => value.id === 'checkout-generic-inherited')!;
+  const { signal } = genericProvider.normalizeWebhook(
+    {
+      installation: 'checkout-monitor',
+      signal: {
+        incidentId: 'checkout-summary-error',
+        occurrenceId: 'event-001',
+        kind: 'runtime_error',
+        severity: 'error',
+        summary: 'Shopping-list item summary failed',
+        project: 'checkout',
+        service: 'checkout',
+        environment: 'production',
+        observedAt: new Date().toISOString(),
+        references: [{ kind: 'event', id: 'event-001' }],
+      },
+    },
+    new Headers(),
+  );
+  const temporary = await mkdtemp(join(tmpdir(), 'generic-service-mapping-'));
+  const storage = createFactoryStorage({ provider: 'local', url: pathToFileURL(join(temporary, 'mapping.db')).href });
+  try {
+    const intake = new IntakeStorage(storage);
+    await intake.init([configured, inherited]);
+    const accepted = await intake.receive(configured, 'generic', 'configured-delivery', signal);
+    const unmapped = await intake.receive(inherited, 'generic', 'inherited-delivery', signal);
+    const incident = await intake.incident(accepted.incidentId);
+    assert.equal(incident?.eligibility, 'eligible');
+    assert.equal(incident?.application?.service, 'checkout');
+    assert.equal(incident?.application?.repository, essential.APPLICATION_REPOSITORY);
+    assert.equal(incident?.application?.factoryProjectId, essential.FACTORY_PROJECT_ID);
+    assert.equal((await intake.incident(unmapped.incidentId))?.eligibility, 'unmapped');
+    assert.equal(application.service, 'monitored-shopping-list-test');
+  } finally {
+    await storage.close();
+    await rm(temporary, { recursive: true, force: true });
+  }
 });

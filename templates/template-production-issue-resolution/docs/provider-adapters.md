@@ -1,42 +1,69 @@
 # Add an observability provider
 
-Create an adapter under `src/extensions/observability/providers/`. Give it a unique ID, implement signature verification and normalization, and add it to the default list in `providerRegistry`. [Adapter contract](../src/extensions/observability/contracts.ts) · [Sentry adapter](../src/extensions/observability/providers/sentry.ts) · [Generic adapter](../src/extensions/observability/providers/generic.ts)
+Providers normalize monitoring observations into the same authenticated intake, incident history, pre-triage and native Factory handoff. Start with the bundled [`generic` adapter](../src/extensions/observability/providers/generic.ts) when your sender can use its envelope and signature. Write another adapter only for provider-specific authentication or payloads.
+
+## Connect the generic sender
+
+Add this connection after the conditional Sentry block in [`src/configs/observability.ts`](../src/configs/observability.ts), inside `observabilityConfiguration`. The existing `application` object supplies trusted repository and Factory routing:
 
 ```ts
-import type { ProviderAdapter } from '../contracts.ts';
-
-export const provider: ProviderAdapter = {
-  id: 'your-provider',
-  capabilities: { webhook: true, polling: false, evidence: false },
-
-  async healthCheck() {
-    return { status: 'configured' };
-  },
-
-  verifyWebhook(bytes, headers, secret, now) {
-    // Verify the original bytes and return a stable delivery ID.
-    throw new Error('Implement signature verification');
-  },
-
-  normalizeWebhook(payload, headers) {
-    // Validate the payload and return { installation, signal }.
-    throw new Error('Implement signal normalization');
-  },
-
-  async getEvidence() {
-    return { status: 'unsupported', reason: 'This provider sends webhooks only.' };
-  },
-};
+connections.push({
+  id: 'checkout-generic',
+  provider: 'generic',
+  orgId: application.orgId,
+  installation: 'checkout-monitor',
+  projects: ['checkout'],
+  secretEnv: 'CHECKOUT_WEBHOOK_SECRET',
+  applications: [{ ...application, project: 'checkout', service: 'checkout' }],
+});
 ```
 
-Add the connection to the editable `src/configs/observability.ts` array. Set its `provider` to the adapter ID and `secretEnv` to the name of its signing-key variable. The receiver checks the installation and project. The connection supplies the repository mapping. Schemas and types belong in `src/core/observability.ts`; provider-specific identity defaults belong in the editable mapping. Global dotted overrides fill omitted settings, while explicit per-connection values take precedence. Keep raw stacks and logs at the provider and use IDs for evidence references.
+The explicit `service: 'checkout'` matches the payload below, including when the integrated guide sets shared `APPLICATION.SERVICE` to a different Sentry project slug. Reuse the trusted repository and Factory routing, but select this sender's project/service pair explicitly.
 
-Test a signed event through the HTTP receiver. Check the stored incident and its capability result, then resend the event and confirm it counts once. [Connection setup and tests](observability.md)
+Set `CHECKOUT_WEBHOOK_SECRET` server-side to `whsec_` followed by a base64-encoded random signing key. Restart. Send the following JSON to `POST /webhooks/observability/checkout-generic`, using a fresh occurrence and delivery ID for each new observation:
+
+```json
+{
+  "installation": "checkout-monitor",
+  "signal": {
+    "incidentId": "checkout-summary-error",
+    "occurrenceId": "event-001",
+    "kind": "runtime_error",
+    "severity": "error",
+    "summary": "Shopping-list item summary failed",
+    "project": "checkout",
+    "service": "checkout",
+    "environment": "production",
+    "observedAt": "2026-12-10T12:00:00Z",
+    "references": [{ "kind": "event", "id": "event-001" }]
+  }
+}
+```
+
+Replace the timestamp with the actual observation time. Header `webhook-id` is the stable delivery ID; `webhook-timestamp` is the current Unix time in seconds. Compute HMAC-SHA256 over the exact bytes of `<webhook-id>.<webhook-timestamp>.<body>`, using the base64-decoded portion after `whsec_`. Send `webhook-signature: v1,<base64 digest>`. Requests outside the five-minute timestamp window fail. Retrying a receipt must preserve its delivery identity and body; a new occurrence keeps the incident ID and changes the occurrence ID. The provider returns `unsupported` for on-demand evidence, so findings must retain that limitation.
+
+A `202` acknowledges a durable receipt, not an investigation result. As an organization administrator, read `GET /observability/connections/checkout-generic` to inspect capabilities, incidents, decisions, metrics and sanitized diagnostics. Resend the same delivery and verify it counts once. A persisted `forward` decision must bind to a native work item in the mapped Factory project. Record that relationship for the [live extension journey](operator-guide.md#capture-duplicate-transport-another-provider-and-an-outage).
+
+## Implement a provider-specific adapter
+
+Create a cohesive module under `src/extensions/observability/providers/`, implement [`ProviderAdapter`](../src/extensions/observability/contracts.ts) and add it to the default list in [`providerRegistry`](../src/extensions/observability/providers/index.ts). Use the [Sentry implementation](../src/extensions/observability/providers/sentry.ts) for provider-specific webhook/poll normalization.
+
+- Give the adapter a unique `id` and declare `webhook`, `polling` and `evidence` capabilities accurately. Implement `healthCheck` and report unsupported evidence explicitly.
+- `verifyWebhook(bytes, headers, secret, now)` authenticates the original bytes and returns a stable delivery ID. Verify before parsing; use constant-time signature comparison and bound timestamp/replay semantics appropriate to the provider.
+- `normalizeWebhook(payload, headers)` validates the envelope and returns `{ installation, signal }`. Parse through `signalSchema` and redact through `safeSignal`. Keep provider IDs in typed references. Never retain raw stacks, logs, request/user data or credentials in durable summaries.
+- Installation, provider project and application mapping are separate identities. The receiver enforces installation/project scope; the server configuration supplies repository, branch, application path and Factory destination. Provider payloads cannot choose those destinations or authorize a repair.
+- Keep schemas and shared configuration defaults in `src/core/observability.ts`; an ordinary webhook adapter and connection should not need core changes. Global dotted overrides fill omitted settings, while explicit per-connection values take precedence. Add provider-specific identities to the editable mapping instead of copying Sentry defaults.
+
+The current investigation evidence collector retrieves scoped Sentry evidence and reports other providers as unsupported. Declaring an adapter capability alone does not add investigation retrieval. Adding full evidence support needs a separate implementation and verification of that boundary; do not imply it is available for a new adapter.
 
 ## Polling adapters
 
 Declare `capabilities.polling: true` and implement `poll(request): Promise<PollPage>`. The request supplies trusted projects, environments, a fixed window, opaque cursor, page limit and abort signal. Return validated, redacted `signals` and an optional `nextCursor`. Never return raw payloads or let a provider link override server scope or credential destination. Distinguish denied, expired, throttled and unavailable reads with `ProviderReadError`; throttling may supply an absolute `retryAt` deadline. Honor cancellation.
 
-The worker owns scheduling, leases and page commits. Adapters must use stable occurrence IDs and distinguish individual events from cumulative snapshots. A snapshot ID must describe its version and status independently of transport-specific action names. Use one shared provider normalizer for webhook and polling facts. The current connection polling settings describe the Sentry organization issues API; extending them for another API requires a corresponding validated configuration schema.
+The worker owns scheduling, leases and page commits. Use stable occurrence IDs and distinguish individual events from cumulative snapshots. A snapshot ID describes its version/status independently of transport action names. Share the provider normalizer across webhook and polling. The current polling settings describe Sentry's organization issues API; another API can require a separately validated configuration schema. That broader core change belongs outside the no-core-change webhook extension journey.
 
-Run the shared [polling journeys](../tests/observability-polling.test.ts) against every supported persistent backend. Include a wire-level provider failure after a committed page, rollback of a partially admitted page, lease takeover, stale writes and graceful shutdown.
+## Verify the boundary
+
+Run the shared [intake journeys](../tests/observability-intake.test.ts) through real signed HTTP and persistent storage. Cover invalid authentication, wrong installation/project, bounded payloads, duplicate delivery, restart and stored forward/card links. Keep paid models or unavailable provider APIs at the outer wire boundary of deterministic tests.
+
+For polling, extend the shared [polling journeys](../tests/observability-polling.test.ts). Include provider failure after a committed page, rollback of a partially admitted page, lease takeover, stale writes, throttling and graceful shutdown. For live acceptance, retain the second provider's actual receipt, normalized incident, decision, native card and adapter diff in the external [capture record](capture-record.md). Unit fixtures establish verifier behavior only.

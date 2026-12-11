@@ -715,3 +715,92 @@ for (const backend of ['libsql', 'postgres'] as const)
       assert.equal(state.handoffs.length, 1);
     });
   });
+
+test('trace changes and aggregate snapshots retain one task and the applicable event', async t => {
+  const { connectionSchema } = await import('../src/core/observability.ts');
+  const { createFactoryStorage } = await import('../src/core/storage.ts');
+  const { IntakeStorage, tables } = await import('../src/extensions/observability/storage.ts');
+  const { mkdtemp } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const root = await mkdtemp(join(tmpdir(), 'trace-merge-'));
+  const db = createFactoryStorage({ provider: 'local', url: 'file:' + join(root, 'intake.db') });
+  t.after(() => db.close());
+  const store = new IntakeStorage(db);
+  const connection = connectionSchema.parse({
+    id: 'merge',
+    orgId: 'local',
+    provider: 'sentry',
+    installation: 'install',
+    projects: ['checkout'],
+    secretEnv: 'UNUSED',
+    applications: [
+      {
+        project: 'checkout',
+        service: 'checkout',
+        orgId: 'local',
+        userId: 'reader',
+        factoryProjectId: 'demo',
+        repository: 'example/checkout',
+        branch: 'main',
+        language: 'TypeScript',
+        applicationType: 'web',
+      },
+    ],
+  });
+  await store.init([connection]);
+  for (const order of ['event-first', 'snapshot-first']) {
+    const event = signal(order, {
+      release: 'v1',
+      references: [
+        { kind: 'issue', id: order },
+        { kind: 'event', id: 'evt' },
+        { kind: 'trace', id: 'trace' },
+      ],
+    });
+    const snapshot = {
+      ...event,
+      countMode: 'snapshot' as const,
+      occurrenceId: 'snap',
+      release: undefined,
+      references: event.references.slice(0, 1),
+    };
+    const ordered = order === 'event-first' ? [event, snapshot] : [snapshot, event];
+    const { incidentId } = await store.receive(connection, 'sentry', order + '-1', ordered[0]!);
+    const old = (await store.incident(incidentId))!;
+    await db.ops.updateMany(
+      tables.incidents,
+      { id: incidentId },
+      { data: { ...old, fingerprint: 'legacy', latestOccurrence: undefined } },
+    );
+    await store.receive(connection, 'sentry', order + '-2', ordered[1]!);
+    assert.ok((await store.incident(incidentId))!.signal.references.some(ref => ref.id === 'evt'));
+    const next = {
+      ...event,
+      occurrenceId: 'two',
+      observedAt: new Date(Date.parse(event.observedAt) + 1000).toISOString(),
+      references: [
+        { kind: 'trace' as const, id: 'new-trace' },
+        { kind: 'event' as const, id: 'new-event' },
+        ...snapshot.references,
+      ],
+    };
+    await store.receive(connection, 'sentry', order + '-3', next);
+    const state = (await store.incident(incidentId))!;
+    assert.equal(state.version, old.version);
+    assert.equal(state.count, 2);
+    assert.equal(state.eligibility, 'eligible');
+    assert.ok(state.signal.references.some(ref => ref.id === 'new-event'));
+    assert.equal((await db.ops.findMany(tables.tasks, { incident: incidentId })).length, 1);
+    await store.receive(connection, 'sentry', order + '-4', {
+      ...snapshot,
+      release: 'v2',
+      occurrenceId: 'new-snapshot',
+      observedAt: new Date(Date.parse(next.observedAt) + 1000).toISOString(),
+    });
+    const newer = (await store.incident(incidentId))!;
+    assert.ok(newer.version > old.version);
+    assert.equal(newer.latestOccurrence?.release, 'v1');
+    assert.ok(!newer.signal.references.some(ref => ref.kind === 'event'));
+  }
+});

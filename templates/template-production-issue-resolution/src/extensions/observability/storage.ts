@@ -47,6 +47,7 @@ export type Incident = {
   signal: Signal;
   version: number;
   fingerprint: string;
+  latestOccurrence?: Pick<Signal, 'project' | 'service' | 'environment' | 'release' | 'observedAt' | 'references'>;
   ingressRevision?: number;
   distinctEvents: number;
   snapshotCount: number;
@@ -227,6 +228,15 @@ function transactionContended(error: unknown): boolean {
   }
   return false;
 }
+function occurrenceReference(reference: Signal['references'][number]) {
+  return reference.kind === 'trace' || reference.kind === 'event';
+}
+function eventEvidence(signal: Signal) {
+  const references = signal.references.filter(occurrenceReference);
+  if (!references.length) return;
+  const { project, service, environment, release, observedAt } = signal;
+  return { project, service, environment, release, observedAt, references };
+}
 function facts(signal: Signal): string {
   // Occurrence counters/timestamps change without requiring the same symptom to be classified again.
   return identity(
@@ -240,7 +250,7 @@ function facts(signal: Signal): string {
       origin: signal.origin,
       release: signal.release,
       metric: signal.metric,
-      references: signal.references.filter(reference => reference.kind !== 'event'),
+      references: signal.references.filter(reference => !occurrenceReference(reference)),
     }),
   );
 }
@@ -326,13 +336,13 @@ export class IntakeStorage {
         }
         await ops.updateMany(tables.guards, { id: connection.id }, { data: guard });
         for (const row of await ops.findMany<Row<Incident>>(tables.incidents, { connection: connection.id })) {
-          await this.refresh(ops, connection, guard, row.data);
+          await this.reevaluateIncident(ops, connection, guard, row.data);
           await ops.updateMany(tables.incidents, { id: row.id }, { data: row.data });
         }
       });
     }
   }
-  private async refresh(
+  private async reevaluateIncident(
     ops: FactoryStorageOps,
     connection: Connection,
     guard: Guard,
@@ -468,9 +478,20 @@ export class IntakeStorage {
         data: { incidentId, mode: signal.countMode, observedAt: signal.observedAt },
       });
     const previous = (await ops.findOne<Row<Incident>>(tables.incidents, { id: incidentId }))?.data;
-    const statusOnly = Boolean(
-      previous && facts({ ...signal, status: previous.signal.status }) === previous.fingerprint,
-    );
+    // Older installations included trace IDs in the stored fingerprint. Compare
+    // both signals with today's rules to preserve scheduled work on upgrade.
+    const comparable = previous?.signal;
+    const sameScope = comparable?.environment === signal.environment && comparable.service === signal.service;
+    if (sameScope && !signal.release && signal.countMode === 'snapshot')
+      signal = { ...signal, release: comparable.release };
+    const enrichedSnapshot =
+      sameScope &&
+      comparable.countMode === 'snapshot' &&
+      !comparable.release &&
+      Date.parse(comparable.observedAt) === Date.parse(signal.observedAt);
+    const previousFacts =
+      comparable && facts(enrichedSnapshot ? { ...comparable, release: signal.release } : comparable);
+    const statusOnly = Boolean(previous && facts({ ...signal, status: previous.signal.status }) === previousFacts);
     const actionObservation = await observeIssueActions(ops, connection.id, incidentId, signal, statusOnly);
     const stale = previous && Date.parse(signal.observedAt) < Date.parse(previous.signal.observedAt);
     const fingerprint = facts(signal);
@@ -481,10 +502,10 @@ export class IntakeStorage {
       !actionObservation.confirmation &&
       previous &&
       Date.parse(signal.observedAt) === Date.parse(previous.signal.observedAt) &&
-      fingerprint !== previous.fingerprint,
+      fingerprint !== previousFacts,
     );
     const meaningful =
-      !previous || (!stale && !ambiguous && !actionObservation.confirmation && fingerprint !== previous.fingerprint);
+      !previous || (!stale && !ambiguous && !actionObservation.confirmation && fingerprint !== previousFacts);
     const incident: Incident = previous
       ? { ...previous }
       : {
@@ -543,6 +564,26 @@ export class IntakeStorage {
       incident.signal = signal;
       incident.fingerprint = fingerprint;
     }
+    const priorEvidence = previous?.latestOccurrence ?? (previous && eventEvidence(previous.signal));
+    const receivedEvidence = eventEvidence(signal);
+    const latest =
+      !ambiguous &&
+      receivedEvidence &&
+      (!priorEvidence || Date.parse(receivedEvidence.observedAt) >= Date.parse(priorEvidence.observedAt))
+        ? receivedEvidence
+        : priorEvidence;
+    if (latest) {
+      incident.latestOccurrence = latest;
+      if (
+        latest.project === incident.signal.project &&
+        latest.service === incident.signal.service &&
+        latest.environment === incident.signal.environment &&
+        latest.release === incident.signal.release
+      ) {
+        const stable = incident.signal.references.filter(reference => !occurrenceReference(reference));
+        incident.signal = { ...incident.signal, references: [...stable, ...latest.references].slice(0, 20) };
+      }
+    }
     if (ambiguous) incident.reconcile = true;
     else if (
       !stale &&
@@ -554,7 +595,7 @@ export class IntakeStorage {
     // old rows without this proof remain held during replay and recovery.
     incident.scope ||= { orgId: connection.orgId, installation: connection.installation };
     incident.ingressRevision = guard.revision;
-    await this.refresh(
+    await this.reevaluateIncident(
       ops,
       connection,
       guard,
@@ -562,39 +603,7 @@ export class IntakeStorage {
       meaningful || ambiguous || actionObservation.recurrence,
       actionObservation.confirmation,
     );
-    if (incident.eligibility === 'eligible' && incident.decision?.version !== incident.version) {
-      const taskId = identity(incidentId, String(incident.version));
-      if (!(await ops.findOne(tables.tasks, { id: taskId }))) {
-        const now = Date.now();
-        if (now - guard.budgetStart >= connection.policy.budgetWindowMs) {
-          guard.budgetStart = now;
-          guard.used = 0;
-        }
-        if (guard.used >= connection.policy.budget) incident.eligibility = 'budget_exhausted';
-        else if (incident.lastScheduledAt && now - incident.lastScheduledAt < connection.policy.cooldownMs)
-          incident.eligibility = 'cooldown';
-        else {
-          guard.used++;
-          incident.lastScheduledAt = now;
-          const task: Task = {
-            id: taskId,
-            incidentId,
-            version: incident.version,
-            status: 'pending',
-            attempts: 0,
-            due: now,
-            leaseUntil: 0,
-          };
-          await ops.insertOne(tables.tasks, {
-            id: taskId,
-            connection: connection.id,
-            incident: incidentId,
-            data: task,
-          });
-          await ops.updateMany(tables.guards, { id: connection.id }, { data: guard });
-        }
-      }
-    }
+    await this.scheduleTriage(ops, connection, guard, incident, false);
     const pendingHandoff = await ops.findOne<Row<Record<string, unknown>>>(tables.handoffs, { id: incidentId });
     if (pendingHandoff && pendingHandoff.data.version === incident.version) {
       await ops.updateMany(
@@ -792,7 +801,7 @@ export class IntakeStorage {
           continue;
         const incident = (await ops.findOne<Row<Incident>>(tables.incidents, { id: task.incidentId }))?.data;
         if (incident) {
-          await this.refresh(ops, connection, guard, incident);
+          await this.reevaluateIncident(ops, connection, guard, incident);
           await ops.updateMany(tables.incidents, { id: incident.id }, { data: incident });
         }
         if (!incident || incident.version !== task.version || incident.eligibility !== 'eligible') {
@@ -820,7 +829,7 @@ export class IntakeStorage {
         return;
       const incident = (await ops.findOne<Row<Incident>>(tables.incidents, { id: task.incidentId }))?.data;
       if (incident) {
-        await this.refresh(ops, connection, guard, incident);
+        await this.reevaluateIncident(ops, connection, guard, incident);
         await ops.updateMany(tables.incidents, { id: incident.id }, { data: incident });
       }
       if (!incident || incident.version !== task.version || guard.paused || incident.eligibility !== 'eligible')
@@ -972,7 +981,7 @@ export class IntakeStorage {
           continue;
         const incident = (await ops.findOne<Row<Incident>>(tables.incidents, { id: handoff.incidentId }))?.data;
         if (!incident) continue;
-        await this.refresh(ops, connection, guard, incident);
+        await this.reevaluateIncident(ops, connection, guard, incident);
         if (
           incident.version !== handoff.version ||
           incident.decision?.version !== incident.version ||
@@ -1096,10 +1105,57 @@ export class IntakeStorage {
       guard.paused = paused;
       await ops.updateMany(tables.guards, { id: connection.id }, { data: guard });
       for (const row of await ops.findMany<Row<Incident>>(tables.incidents, { connection: connection.id })) {
-        await this.refresh(ops, connection, guard, row.data);
+        await this.reevaluateIncident(ops, connection, guard, row.data);
         await ops.updateMany(tables.incidents, { id: row.id }, { data: row.data });
       }
     });
+  }
+  private async scheduleTriage(
+    ops: FactoryStorageOps,
+    connection: Connection,
+    guard: Guard,
+    incident: Incident,
+    replay: boolean,
+  ) {
+    if (incident.eligibility !== 'eligible' || incident.decision?.version === incident.version) return;
+    const id = identity(incident.id, String(incident.version));
+    const existing = (await ops.findOne<Row<Task>>(tables.tasks, { id }))?.data;
+    const now = Date.now();
+    if (existing) {
+      if (replay && (existing.status === 'exhausted' || existing.status === 'obsolete')) {
+        await ops.updateMany(
+          tables.tasks,
+          { id },
+          { data: { ...existing, status: 'pending', attempts: 0, due: now, leaseUntil: 0, token: undefined } },
+        );
+      }
+      return;
+    }
+    if (now - guard.budgetStart >= connection.policy.budgetWindowMs) {
+      guard.budgetStart = now;
+      guard.used = 0;
+    }
+    if (guard.used >= connection.policy.budget) {
+      incident.eligibility = 'budget_exhausted';
+      return;
+    }
+    if (incident.lastScheduledAt && now - incident.lastScheduledAt < connection.policy.cooldownMs) {
+      incident.eligibility = 'cooldown';
+      return;
+    }
+    const task: Task = {
+      id,
+      incidentId: incident.id,
+      version: incident.version,
+      status: 'pending',
+      attempts: 0,
+      due: now,
+      leaseUntil: 0,
+    };
+    await ops.insertOne(tables.tasks, { id, connection: connection.id, incident: incident.id, data: task });
+    guard.used++;
+    incident.lastScheduledAt = now;
+    await ops.updateMany(tables.guards, { id: connection.id }, { data: guard });
   }
   async replay(connection: Connection) {
     await this.transaction(connection.id, async (ops, guard) => {
@@ -1112,40 +1168,8 @@ export class IntakeStorage {
       }
       for (const row of await ops.findMany<Row<Incident>>(tables.incidents, { connection: connection.id })) {
         const incident = row.data;
-        await this.refresh(ops, connection, guard, incident);
-        if (incident.eligibility === 'eligible' && incident.decision?.version !== incident.version) {
-          const id = identity(incident.id, String(incident.version));
-          const task = (await ops.findOne<Row<Task>>(tables.tasks, { id }))?.data;
-          if (task?.status === 'exhausted' || task?.status === 'obsolete') {
-            await ops.updateMany(
-              tables.tasks,
-              { id },
-              { data: { ...task, status: 'pending', attempts: 0, due: now, leaseUntil: 0, token: undefined } },
-            );
-          } else if (!task) {
-            if (guard.used >= connection.policy.budget) incident.eligibility = 'budget_exhausted';
-            else if (incident.lastScheduledAt && now - incident.lastScheduledAt < connection.policy.cooldownMs)
-              incident.eligibility = 'cooldown';
-            else {
-              guard.used++;
-              incident.lastScheduledAt = now;
-              await ops.insertOne(tables.tasks, {
-                id,
-                connection: connection.id,
-                incident: incident.id,
-                data: {
-                  id,
-                  incidentId: incident.id,
-                  version: incident.version,
-                  status: 'pending',
-                  attempts: 0,
-                  due: now,
-                  leaseUntil: 0,
-                },
-              });
-            }
-          }
-        }
+        await this.reevaluateIncident(ops, connection, guard, incident);
+        await this.scheduleTriage(ops, connection, guard, incident, true);
         await ops.updateMany(tables.incidents, { id: incident.id }, { data: incident });
       }
       await ops.updateMany(tables.guards, { id: connection.id }, { data: guard });

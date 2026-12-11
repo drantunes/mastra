@@ -956,3 +956,71 @@ test('superseded_direct_build_and_review_require_human_reinvestigation', { timeo
     }
   }
 });
+
+test('an approved session resumes with its elapsed-time reminder before the user signal', async t => {
+  const { MessageList } = await import('@mastra/core/agent');
+  const { createSignal } = await import('@mastra/core/signals');
+  const { Memory } = await import('@mastra/memory');
+  const { LibSQLStore } = await import('@mastra/libsql');
+  const { preserveInputHistoryOrder } = await import('../src/extensions/observability/thread-history.ts');
+  const storage = new LibSQLStore({ id: 'history', url: ':memory:' });
+  t.after(() => storage.close());
+  const memory = new Memory({ storage, options: { semanticRecall: false } });
+  const thread = await memory.createThread({ resourceId: 'shopping' });
+  const scope = { threadId: thread.id, resourceId: 'shopping' };
+  const list = new MessageList(scope);
+  list.addSignal(createSignal({ type: 'user', id: 'resume', contents: 'Resume the approved work' }));
+  list.addSignal(
+    createSignal({
+      type: 'reactive',
+      id: 'gap',
+      tagName: 'system-reminder',
+      contents: 'Elapsed time',
+      metadata: { precedesMessageId: 'resume' },
+    }),
+  );
+  const expected = list.get.input.db().map(message => [message.id, message.createdAt.getTime()]);
+  preserveInputHistoryOrder(list);
+  const reply = {
+    ...list.get.input.db()[1]!,
+    id: 'reply',
+    role: 'assistant' as const,
+    createdAt: new Date(Date.now() + 10),
+  };
+  await memory.persistMessages([...list.clear.input.db(), reply], [reply.id]);
+  const store = await storage.getStore('memory');
+  const saved = await store!.listMessages({ threadId: thread.id, orderBy: { field: 'createdAt', direction: 'ASC' } });
+  assert.deepEqual(
+    saved.messages.map(m => m.id),
+    ['gap', 'resume', 'reply'],
+  );
+  assert.deepEqual(
+    saved.messages.slice(0, 2).map(m => [m.id, new Date(m.createdAt).getTime()]),
+    expected,
+  );
+  assert.deepEqual(list.get.input.db(), []);
+});
+
+test('failed verification reports diagnostics without including assertion values', async () => {
+  const { memoryDiagnostics, verificationFailure } =
+    await import('../src/extensions/observability/verification-failure.ts');
+  const diagnostic = verificationFailure({
+    exitCode: 1,
+    stdout: 'not ok 2 - customer private test\n',
+    stderr: 'AssertionError: password=private-example',
+  });
+  assert.match(diagnostic, /exit=1.*failure markers=1.*assertion failed/);
+  assert.doesNotMatch(diagnostic, /customer|password|private/);
+  assert.deepEqual(memoryDiagnostics('- 12 1048576', '- 14 1048576'), [
+    'kernel OOM kills during check=2',
+    'kernel memory MiB=1024',
+  ]);
+  assert.deepEqual(memoryDiagnostics('', 'not available'), []);
+  const located = verificationFailure({
+    exitCode: 1,
+    stderr:
+      "TypeError: Cannot read properties of undefined (reading 'private-value') at /workspace/repo/tests/unit/cart.test.mjs:13:18",
+  });
+  assert.match(located, /property access on a missing value.*tests\/unit\/cart.test.mjs:13/);
+  assert.doesNotMatch(located, /private-value|workspace/);
+});

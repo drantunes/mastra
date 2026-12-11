@@ -1,3 +1,4 @@
+import { MessageList } from '@mastra/core/agent';
 import './investigation-environment.ts';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -485,6 +486,7 @@ export async function investigationRuntime(
     const processed = (await integration.processors.input[0].processInputStep!({
       requestContext,
       tools: offered,
+      messageList: new MessageList(),
     } as any)) as any;
     const tools = processed.tools as Record<string, any>;
     return {

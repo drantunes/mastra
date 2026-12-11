@@ -1,3 +1,5 @@
+import { preserveInputHistoryOrder } from './thread-history.ts';
+import { memoryDiagnostics, readOomKills, verificationFailure } from './verification-failure.ts';
 import { z } from 'zod';
 import { createTool } from '@mastra/core/tools';
 import type { RequestContext } from '@mastra/core/request-context';
@@ -369,6 +371,7 @@ export class ObservabilityGovernance {
             !(card && (await this.store.ownsCard(card.id)))
           )
             return;
+          preserveInputHistoryOrder(args.messageList);
           let bound: Bound;
           try {
             bound = await this.bound(args.requestContext);
@@ -486,9 +489,33 @@ export class ObservabilityGovernance {
       sandbox,
       githubRepository(bound.incident.application!.repository),
     );
-    const execute = async (command: string, args: string[], cwd: string) => {
-      const result = await sandbox.executeCommand!(command, args, { cwd, timeout: 120000, maxRetainedBytes: 4096 });
-      if (result.exitCode !== 0 || result.timedOut || result.killed) throw new Error('Bound command did not pass');
+    const oomKills = async (cwd: string) => {
+      try {
+        const sample = await sandbox.executeCommand!('node', ['-e', readOomKills], {
+          cwd,
+          timeout: 5000,
+          maxRetainedBytes: 64,
+        });
+        return sample.exitCode === 0 ? sample.stdout.trim() : '';
+      } catch {
+        return '';
+      }
+    };
+    const execute = async (command: string, args: string[], cwd: string, configuredCheck = false) => {
+      const before = configuredCheck ? await oomKills(cwd) : '';
+      const result = await sandbox.executeCommand!(command, args, {
+        cwd,
+        timeout: 120000,
+        maxRetainedBytes: configuredCheck ? 65536 : 4096,
+      });
+      if (result.exitCode !== 0 || result.timedOut || result.killed) {
+        if (!configuredCheck) throw new Error('Bound command did not pass');
+        const label =
+          command === 'npm' && args[0] === 'run' && /^[a-z][a-z0-9:-]{0,49}$/.test(args[1] ?? '')
+            ? 'npm run ' + args[1]
+            : 'Verification';
+        throw new Error(label + ' — ' + verificationFailure(result, memoryDiagnostics(before, await oomKills(cwd))));
+      }
       return result.stdout.trim();
     };
     const boundary = async (files: string[] = []) =>
@@ -499,12 +526,19 @@ export class ObservabilityGovernance {
           root,
         ),
       ) as { root: string; application: string; files: string[] };
-    const run = async (command: string, args: string[], application = false, files: string[] = []) => {
+    const run = async (
+      command: string,
+      args: string[],
+      application = false,
+      files: string[] = [],
+      configuredCheck = false,
+    ) => {
       const checked = await boundary(files);
       return execute(
         command,
         command === 'git' ? ['--literal-pathspecs', ...args] : args,
         application ? checked.application : checked.root,
+        configuredCheck,
       );
     };
     const checked = await boundary();
@@ -709,7 +743,7 @@ export class ObservabilityGovernance {
           const head = await run('git', ['rev-parse', 'HEAD']);
           if (await run('git', ['status', '--porcelain']))
             throw new Error('Commit the final change before verification');
-          for (const command of commands) await run(command.command, command.args, true);
+          for (const command of commands) await run(command.command, command.args, true, [], true);
           if (head !== (await run('git', ['rev-parse', 'HEAD'])) || (await run('git', ['status', '--porcelain'])))
             throw new Error('Verification changed the tested checkout');
           await this.store.updateInvestigation(bound.connection, bound.incident.id, current => {

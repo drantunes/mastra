@@ -190,7 +190,12 @@ export async function investigationWire(options: { modelOnly?: boolean } = {}) {
 }
 
 export async function investigationRuntime(
-  options: { backend?: 'libsql' | 'postgres'; repository?: string; hybridSentry?: boolean } = {},
+  options: {
+    backend?: 'libsql' | 'postgres';
+    repository?: string;
+    hybridSentry?: boolean;
+    reconciliation?: boolean;
+  } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), 'investigation-factory-'));
   const storage = createFactoryStorage(
@@ -205,6 +210,7 @@ export async function investigationRuntime(
     SIGNING_2: `whsec_${Buffer.alloc(32, 3).toString('base64')}`,
     SENTRY_SIGNING: 'fixture-sentry-signing-secret',
     SENTRY_READ: 'fixture-scoped-token',
+    SENTRY_WRITE: 'fixture-write-token',
   };
   const github: FactoryIntegration = {
     id: 'github',
@@ -292,6 +298,18 @@ export async function investigationRuntime(
         applications: [{ ...base, remediation: 'report-only' }],
         policy: { cooldownMs: 0, budget: 100 },
         polling: { origin: 'https://de.sentry.io', organization: 'checkout', tokenEnv: 'SENTRY_READ' },
+        ...(options.reconciliation
+          ? {
+              reconciliation: {
+                origin: 'https://de.sentry.io' as const,
+                organization: 'checkout',
+                writeTokenEnv: 'SENTRY_WRITE',
+                resolve: true,
+                archive: true,
+                archivePolicy: { kind: 'forever' as const },
+              },
+            }
+          : {}),
       },
     ],
   });

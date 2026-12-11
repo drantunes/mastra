@@ -30,6 +30,18 @@ export function observabilityConfiguration(env: NodeJS.ProcessEnv): Observabilit
       projects: [project],
       secretEnv: environmentString(env, 'CONNECTION.SECRET_ENV', 'SENTRY_CLIENT_SECRET'),
       applications: [{ ...application, project }],
+      ...(env.SENTRY_WRITES_ENABLED === 'true' && env.SENTRY_ORGANIZATION?.trim()
+        ? {
+            reconciliation: {
+              origin: environmentString(env, 'POLLING.ORIGIN', 'https://us.sentry.io') as PollingOrigin,
+              organization: env.SENTRY_ORGANIZATION.trim(),
+              writeTokenEnv: 'SENTRY_WRITE_TOKEN',
+              resolve: true,
+              archive: true,
+              archivePolicy: { kind: 'forever' as const },
+            },
+          }
+        : {}),
       ...(env.SENTRY_ORGANIZATION?.trim()
         ? {
             polling: {

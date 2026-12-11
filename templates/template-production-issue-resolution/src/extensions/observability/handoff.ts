@@ -169,7 +169,7 @@ export class HandoffWorker extends MastraWorker {
       item = current;
     }
     await this.store.bindCard(connection, claim.incidentId, item.id, app);
-    const ingress = `observability:investigation:${identity(app.orgId, app.factoryProjectId, claim.incidentId)}`;
+    const ingress = `observability:investigation:${identity(app.orgId, app.factoryProjectId, claim.incidentId, String(claim.version))}`;
     let started = Boolean(claim.investigationStarted);
     for (let attempt = 0; !started && attempt < 8; attempt++) {
       if (!(await this.store.currentHandoff(connection, claim))) return;
@@ -178,7 +178,12 @@ export class HandoffWorker extends MastraWorker {
         started = true;
         break;
       }
-      if (item.board !== app.board || item.stages.length !== 1 || item.stages[0] !== 'received') break;
+      if (
+        item.board !== app.board ||
+        item.stages.length !== 1 ||
+        !['received', 'closed', 'resolved', 'archived'].includes(item.stages[0]!)
+      )
+        break;
       const result = await engine.requestMove({
         orgId: app.orgId,
         factoryProjectId: app.factoryProjectId,

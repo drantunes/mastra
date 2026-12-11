@@ -25,6 +25,7 @@
     "test:intake": "node --test tests/observability-intake.test.ts",
     "pretest:intake": "npm run build",
     "test:polling": "node --test tests/observability-polling.test.ts",
+    "test:reconciliation": "node --experimental-transform-types --test tests/observability-reconciliation.test.ts",
     "test:investigation": "node --experimental-transform-types --test tests/observability-investigation.test.ts",
     "pretest:polling": "npm run build"
   },

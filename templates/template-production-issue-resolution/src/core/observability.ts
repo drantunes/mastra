@@ -74,6 +74,21 @@ const pollingSchema = z
   .strict()
   .refine(value => value.leaseMs > value.timeoutMs, 'Poll lease must exceed request timeout')
   .refine(value => value.overlapMs < value.lookbackMs, 'Overlap must be smaller than lookback');
+const reconciliationSchema = z
+  .object({
+    origin: z.enum(['https://sentry.io', 'https://us.sentry.io', 'https://de.sentry.io']),
+    organization: identifier.regex(/^[A-Za-z0-9_-]+$/),
+    writeTokenEnv: z.string().regex(/^[A-Z][A-Z0-9_]*$/),
+    resolve: z.boolean().default(false),
+    archive: z.boolean().default(false),
+    archivePolicy: z
+      .discriminatedUnion('kind', [
+        z.object({ kind: z.literal('forever') }).strict(),
+        z.object({ kind: z.literal('duration'), minutes: z.number().int().min(1).max(525600) }).strict(),
+      ])
+      .default({ kind: 'forever' }),
+  })
+  .strict();
 export const connectionSchema = z
   .object({
     id: identifier.regex(/^[A-Za-z0-9_-]+$/),
@@ -85,6 +100,7 @@ export const connectionSchema = z
     enabled: z.boolean().default(true),
     mode: z.enum(['webhook', 'poll', 'both']).default('webhook'),
     polling: pollingSchema.optional(),
+    reconciliation: reconciliationSchema.optional(),
     signals: z
       .array(kindSchema)
       .min(1)
@@ -251,7 +267,8 @@ function overrides(env: NodeJS.ProcessEnv) {
           .filter(([, field]) => !(field instanceof z.ZodObject))
           .flatMap(([name, field]) => {
             // Nested groups have their own prefix; arrays of objects remain explicit code.
-            if (['applications', 'policy', 'polling', 'verificationCommands'].includes(name)) return [];
+            if (['applications', 'policy', 'polling', 'reconciliation', 'verificationCommands'].includes(name))
+              return [];
             const raw = env[environmentKey(group, name)]?.trim();
             if (!raw) return [];
             const value = environmentValue(group, name, raw);

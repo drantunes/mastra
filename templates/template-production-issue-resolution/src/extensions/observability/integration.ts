@@ -8,6 +8,8 @@ import { IntakeStorage } from './storage.ts';
 import { PollingWorker } from './polling.ts';
 import { createPretriageAgent, PretriageWorker } from './pretriage.ts';
 import { ObservabilityGovernance } from './governance.ts';
+import { ReconciliationWorker } from './reconciliation.ts';
+import { z } from 'zod';
 import { HandoffWorker } from './handoff.ts';
 import type { RequestContext } from '@mastra/core/request-context';
 
@@ -77,13 +79,21 @@ export class ObservabilityIntegration implements FactoryIntegration {
   async prepare() {
     await this.store.init(this.config.connections);
   }
+  private capabilities(connection: ObservabilityConfiguration['connections'][number]) {
+    const adapter = this.registry.get(connection.provider)!;
+    return {
+      ...adapter.capabilities,
+      resolve: Boolean(adapter.capabilities.resolve && connection.reconciliation?.resolve),
+      archive: Boolean(adapter.capabilities.archive && connection.reconciliation?.archive),
+    };
+  }
   diagnostics() {
     return {
       connections: this.config.connections.map(connection => ({
         id: connection.id,
         provider: connection.provider,
         enabled: connection.enabled,
-        capabilities: this.registry.get(connection.provider)!.capabilities,
+        capabilities: this.capabilities(connection),
       })),
     };
   }
@@ -154,11 +164,65 @@ export class ObservabilityIntegration implements FactoryIntegration {
               polling: poll
                 ? { ...poll, lagMs: poll.watermark ? Math.max(0, Date.now() - Date.parse(poll.watermark)) : null }
                 : null,
-              capabilities: this.registry.get(connection.provider)!.capabilities,
+              capabilities: this.capabilities(connection),
               ...(await this.store.snapshot(connection.id)),
             });
           } catch {
             return c.json({ error: 'Storage unavailable' }, 503);
+          }
+        },
+      }),
+      registerApiRoute('/observability/connections/:connectionId/dispositions', {
+        method: 'POST',
+        requiresAuth: true,
+        handler: async c => {
+          const connection = connections.get(c.req.param('connectionId'));
+          if (!connection) return c.json({ error: 'Unknown connection' }, 404);
+          const user = z.object({ id: z.string().min(1) }).parse(await ctx.auth.ensureUser(c as never));
+          if (!(await ctx.auth.isOrganizationAdmin(c as never, connection.orgId)))
+            return c.json({ error: 'Forbidden' }, 403);
+          try {
+            const input = z
+              .object({
+                factoryProjectId: z.string().min(1),
+                workItemId: z.string().min(1),
+                expectedRevision: z.number().int().nonnegative(),
+                ingressId: z.string().min(1).max(200),
+                disposition: z.enum(['resolved', 'no_remediation']),
+                rationale: z.string().trim().min(1).max(1500),
+                members: z
+                  .array(
+                    z
+                      .object({
+                        incidentId: z.string().min(1),
+                        cardId: z.string().min(1),
+                        version: z.number().int().nonnegative(),
+                      })
+                      .strict(),
+                  )
+                  .min(1)
+                  .max(100),
+              })
+              .strict()
+              .parse(JSON.parse((await readBounded(c.req.raw)).toString('utf8')));
+            const card = await ctx.runtime?.workItems.getForProject(
+              connection.orgId,
+              input.factoryProjectId,
+              input.workItemId,
+            );
+            if (!card || (await this.governance.authorizeCard(card)).connection.id !== connection.id)
+              return c.json({ error: 'Unknown bound card' }, 403);
+            const result = await this.governance.requestDisposition({
+              ...input,
+              orgId: connection.orgId,
+              actor: { type: 'human', id: user.id },
+            });
+            return c.json(result, result.status === 'accepted' ? 202 : 409);
+          } catch {
+            return c.json(
+              { error: 'Final disposition rejected; check current findings, revision and explicit member bindings' },
+              409,
+            );
           }
         },
       }),
@@ -201,6 +265,7 @@ export class ObservabilityIntegration implements FactoryIntegration {
       new PretriageWorker(this.store, this.config, this.agent),
       new PollingWorker(this.store, this.config, this.registry, this.env),
       new HandoffWorker(this.store, this.config, ctx.runtime, () => this.governance.engine),
+      new ReconciliationWorker(this.store, this.config, this.registry, this.env, ctx),
     ];
   }
 }

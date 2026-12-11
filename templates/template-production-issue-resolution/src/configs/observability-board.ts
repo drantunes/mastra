@@ -18,7 +18,7 @@ export const observabilityBoard: StoredBoardInput = {
       kind: 'working',
       autoStart: true,
       runner: { context: 'triage', skill: 'factory-triage', instructions: investigationInstructions },
-      nextPhases: ['awaiting-approval', 'closed'],
+      nextPhases: ['awaiting-approval', 'closed', 'archived'],
       outcomes: [
         { key: 'await_approval', label: 'Confirmed defect needs human authorization', to: 'awaiting-approval' },
         { key: 'closed', label: 'Investigation reported', to: 'closed' },
@@ -54,8 +54,10 @@ export const observabilityBoard: StoredBoardInput = {
       nextPhases: ['human-review', 'building', 'investigating'],
       outcomes: [{ key: 'human_review', label: 'Verified change request needs a person', to: 'human-review' }],
     },
-    { key: 'human-review', name: 'Human review', kind: 'resting', nextPhases: ['building', 'closed'] },
-    { key: 'closed', name: 'Closed', kind: 'terminal', nextPhases: [] },
+    { key: 'human-review', name: 'Human review', kind: 'resting', nextPhases: ['building', 'closed', 'resolved'] },
+    { key: 'closed', name: 'Closed', kind: 'terminal', nextPhases: ['resolved', 'investigating'] },
+    { key: 'resolved', name: 'Confirmed resolution', kind: 'terminal', nextPhases: ['investigating'] },
+    { key: 'archived', name: 'No remediation required', kind: 'terminal', nextPhases: ['investigating'] },
   ],
 };
 export async function registerObservabilityBoard(

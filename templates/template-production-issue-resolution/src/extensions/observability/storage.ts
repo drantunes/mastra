@@ -4,6 +4,7 @@ import { UniqueViolationError } from '@mastra/core/storage';
 import type { CollectionSchema, FactoryStorage, FactoryStorageOps } from '@mastra/core/storage';
 import { githubRepository } from '../../core/observability.ts';
 import type { Application, Connection } from '../../core/observability.ts';
+import { observeIssueActions } from './reconciliation.ts';
 import { safeSignal, type Decision, type Signal } from './contracts.ts';
 
 export const tables = {
@@ -18,6 +19,8 @@ export const tables = {
   investigations: 'observability_investigations',
   bindings: 'observability_card_bindings',
   approvals: 'observability_build_approvals',
+  dispositions: 'observability_dispositions',
+  issueActions: 'observability_issue_actions',
 };
 const schemas: CollectionSchema[] = Object.values(tables).map(name => ({
   name,
@@ -158,7 +161,7 @@ function canonical(value: unknown): string {
       .join(',')}}`;
   return JSON.stringify(value) ?? 'null';
 }
-function configurationIdentity(connection: Connection): string {
+export function configurationIdentity(connection: Connection): string {
   return identity(canonical(connection));
 }
 function applicationAuthority(application: Application) {
@@ -333,6 +336,7 @@ export class IntakeStorage {
     guard: Guard,
     incident: Incident,
     evidenceChanged = false,
+    statusAcknowledgement = false,
   ): Promise<void> {
     const candidate = connection.applications.find(
       app => app.project === incident.signal.project && app.service === incident.signal.service,
@@ -363,7 +367,8 @@ export class IntakeStorage {
           : guard.paused
             ? 'paused'
             : eligibility(connection, incident);
-    const changed = evidenceChanged || (incident.evaluation ?? incident.eligibility) !== evaluation;
+    const changed =
+      evidenceChanged || (!statusAcknowledgement && (incident.evaluation ?? incident.eligibility) !== evaluation);
     incident.evaluation = evaluation;
     incident.eligibility = evaluation;
     if (changed) {
@@ -461,17 +466,23 @@ export class IntakeStorage {
         data: { incidentId, mode: signal.countMode, observedAt: signal.observedAt },
       });
     const previous = (await ops.findOne<Row<Incident>>(tables.incidents, { id: incidentId }))?.data;
+    const statusOnly = Boolean(
+      previous && facts({ ...signal, status: previous.signal.status }) === previous.fingerprint,
+    );
+    const actionObservation = await observeIssueActions(ops, connection.id, incidentId, signal, statusOnly);
     const stale = previous && Date.parse(signal.observedAt) < Date.parse(previous.signal.observedAt);
     const fingerprint = facts(signal);
     const authoritative =
       authoritativeBeforeRevision !== undefined && (previous?.ingressRevision || 0) <= authoritativeBeforeRevision;
     const ambiguous = Boolean(
       !authoritative &&
+      !actionObservation.confirmation &&
       previous &&
       Date.parse(signal.observedAt) === Date.parse(previous.signal.observedAt) &&
       fingerprint !== previous.fingerprint,
     );
-    const meaningful = !previous || (!stale && !ambiguous && fingerprint !== previous.fingerprint);
+    const meaningful =
+      !previous || (!stale && !ambiguous && !actionObservation.confirmation && fingerprint !== previous.fingerprint);
     const incident: Incident = previous
       ? { ...previous }
       : {
@@ -541,7 +552,14 @@ export class IntakeStorage {
     // old rows without this proof remain held during replay and recovery.
     incident.scope ||= { orgId: connection.orgId, installation: connection.installation };
     incident.ingressRevision = guard.revision;
-    await this.refresh(ops, connection, guard, incident, meaningful || ambiguous);
+    await this.refresh(
+      ops,
+      connection,
+      guard,
+      incident,
+      meaningful || ambiguous || actionObservation.recurrence,
+      actionObservation.confirmation,
+    );
     if (incident.eligibility === 'eligible' && incident.decision?.version !== incident.version) {
       const taskId = identity(incidentId, String(incident.version));
       if (!(await ops.findOne(tables.tasks, { id: taskId }))) {
@@ -813,8 +831,10 @@ export class IntakeStorage {
               count: incident.count,
               references: incident.signal.references,
               workItemId: (await ops.findOne<Row<Handoff>>(tables.handoffs, { id: incident.id }))?.data.workItemId,
-              investigationStarted: (await ops.findOne<Row<Handoff>>(tables.handoffs, { id: incident.id }))?.data
-                .investigationStarted,
+              investigationStarted:
+                (await ops.findOne<Row<Handoff>>(tables.handoffs, { id: incident.id }))?.data.version === task.version
+                  ? (await ops.findOne<Row<Handoff>>(tables.handoffs, { id: incident.id }))?.data.investigationStarted
+                  : false,
             },
           });
         await ops.updateMany(tables.incidents, { id: incident.id }, { data: incident });

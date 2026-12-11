@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { comparisonBase, mappedComparisonTarget, publishedPatch, type Run } from './review-diff.ts';
 import { preserveInputHistoryOrder } from './thread-history.ts';
 import { memoryDiagnostics, readOomKills, verificationCpu, verificationFailure } from './verification-failure.ts';
@@ -25,6 +26,8 @@ import { collectEvidence, evidenceKinds } from './evidence.ts';
 import { redact } from './contracts.ts';
 import { githubRequest, repositoryAccess, repositoryEvidence, scopedRepositoryPath } from './repository.ts';
 import { checkoutBoundaryScript, checkoutDiffScript, checkoutFileScript } from './checkout-boundary.ts';
+import { disposition, type DispositionMember, type FinalDisposition, type IssueAction } from './reconciliation.ts';
+import { tables, configurationIdentity } from './storage.ts';
 import { identity, sameApplication, IntakeStorage, type Incident, type Investigation } from './storage.ts';
 
 const classification = z.enum([
@@ -55,6 +58,7 @@ const commonTools = new Set([
   'observability_evidence',
   'observability_repository',
   'observability_record_investigation',
+  'observability_finalize_no_remediation',
 ]);
 const buildTools = new Set([
   'observability_checkout',
@@ -168,7 +172,8 @@ export class ObservabilityGovernance {
   }
   private async toolAllowed(bound: Bound, name: string): Promise<boolean> {
     const stage = bound.card.stages.length === 1 ? bound.card.stages[0] : '';
-    if (name === 'observability_record_investigation') return stage === 'investigating';
+    if (name === 'observability_record_investigation' || name === 'observability_finalize_no_remediation')
+      return stage === 'investigating';
     if (commonTools.has(name)) return stage === 'investigating' || stage === 'building' || stage === 'review';
     if (name === 'observability_file_issue')
       return (
@@ -207,6 +212,205 @@ export class ObservabilityGovernance {
     }
     return this.toolAllowed(bound, name);
   }
+  async requestDisposition(input: {
+    orgId: string;
+    factoryProjectId: string;
+    workItemId: string;
+    expectedRevision: number;
+    ingressId: string;
+    actor: Parameters<FactoryBoardEngine['requestMove']>[0]['actor'];
+    disposition: 'resolved' | 'no_remediation';
+    rationale: string;
+    members: DispositionMember[];
+  }) {
+    if (!this.engine || !this.context?.runtime) throw new Error('Factory runtime unavailable');
+    const schema = z.object({
+      orgId: z.string().min(1),
+      factoryProjectId: z.string().min(1),
+      workItemId: z.string().min(1),
+      expectedRevision: z.number().int().nonnegative(),
+      ingressId: z.string().min(1).max(200),
+      disposition: z.enum(['resolved', 'no_remediation']),
+      rationale: z.string().trim().min(1).max(1500),
+      members: z
+        .array(
+          z
+            .object({
+              incidentId: z.string().min(1),
+              cardId: z.string().min(1),
+              version: z.number().int().nonnegative(),
+            })
+            .strict(),
+        )
+        .min(1)
+        .max(100),
+    });
+    const value = schema.parse(input);
+    const card = await this.context.runtime.workItems.getForProject(
+      input.orgId,
+      input.factoryProjectId,
+      input.workItemId,
+    );
+    if (!card) throw new Error('Bound card unavailable');
+    const bound = await this.authorizeCard(card);
+    const id = identity(input.orgId, input.factoryProjectId, input.ingressId);
+    const previous = await disposition(this.store, id);
+    if (previous) {
+      if (
+        previous.cardId !== input.workItemId ||
+        previous.revision !== input.expectedRevision + 1 ||
+        previous.disposition !== input.disposition ||
+        previous.rationale !== redact(value.rationale) ||
+        !isDeepStrictEqual(
+          previous.members.toSorted((left, right) => left.incidentId.localeCompare(right.incidentId)),
+          value.members.toSorted((left, right) => left.incidentId.localeCompare(right.incidentId)),
+        ) ||
+        !isDeepStrictEqual(JSON.parse(previous.actor), input.actor)
+      )
+        throw new Error('Disposition ingress already identifies a different decision');
+    } else {
+      if (card.revision !== input.expectedRevision) throw new Error('Stale Factory revision');
+      const current = await this.store.investigation(bound.incident.id);
+      const reported =
+        current?.version === bound.incident.version && current.workItemId === card.id && Boolean(current.findings);
+      if (
+        !reported ||
+        !value.members.some(
+          member =>
+            member.incidentId === bound.incident.id &&
+            member.cardId === card.id &&
+            member.version === bound.incident.version,
+        )
+      )
+        throw new Error('Current source investigation and explicit source membership required');
+      if (input.disposition === 'resolved') {
+        if (
+          input.actor.type !== 'human' ||
+          !['human-review', 'closed'].includes(card.stages[0]!) ||
+          !actionable(current)
+        )
+          throw new Error('Human confirmation after reviewing the current repair required');
+      } else {
+        if (card.stages[0] !== 'investigating' || !['expected_behavior', 'duplicate'].includes(current!.classification))
+          throw new Error('Current final no-remediation finding required');
+        if (
+          input.actor.type !== 'human' &&
+          !(input.actor.type === 'agent' && input.actor.bindingId === current!.bindingId)
+        )
+          throw new Error('Current bound investigator required');
+        if (input.actor.type !== 'human' && value.members.length !== 1)
+          throw new Error('Only a person selects a repair group');
+      }
+      const members: { member: DispositionMember; incident: Incident; issueId: string }[] = [];
+      for (const member of value.members) {
+        const targetCard = await this.context.runtime.workItems.getForProject(
+          input.orgId,
+          input.factoryProjectId,
+          member.cardId,
+        );
+        if (!targetCard) throw new Error('Group card unavailable');
+        const target = await this.authorizeCard(targetCard);
+        if (
+          target.connection.id !== bound.connection.id ||
+          !sameApplication(target.incident.application!, bound.incident.application!) ||
+          target.incident.id !== member.incidentId ||
+          target.incident.version !== member.version ||
+          target.incident.reconcile
+        )
+          throw new Error('Group membership authority mismatch');
+        const report = await this.store.investigation(member.incidentId);
+        if (
+          !report ||
+          report.version !== member.version ||
+          report.workItemId !== member.cardId ||
+          !report.findings ||
+          (input.disposition === 'resolved'
+            ? !actionable(report)
+            : !['expected_behavior', 'duplicate'].includes(report.classification))
+        )
+          throw new Error('Current attributable group finding required');
+        const references = target.incident.signal.references.filter(ref => ref.kind === 'issue');
+        if (
+          references.length !== 1 ||
+          references[0]!.id !== target.incident.signal.incidentId ||
+          target.incident.signal.status !== 'open'
+        )
+          throw new Error('One authoritative open issue reference required per member');
+        members.push({ member, incident: target.incident, issueId: references[0]!.id });
+      }
+      if (new Set(members.map(target => target.member.incidentId)).size !== members.length)
+        throw new Error('Duplicate group member');
+      await this.store.transaction(bound.connection.id, async (ops, guard) => {
+        if (guard.paused || guard.configuration !== configurationIdentity(bound.connection))
+          throw new Error('Connection configuration changed');
+        const existing = await ops.findOne(tables.dispositions, { id });
+        if (existing) throw new Error('Disposition concurrently recorded; replay the ingress');
+        const decision: FinalDisposition = {
+          id,
+          ingressId: input.ingressId,
+          orgId: input.orgId,
+          factoryProjectId: input.factoryProjectId,
+          cardId: card.id,
+          revision: card.revision + 1,
+          disposition: input.disposition,
+          rationale: redact(value.rationale),
+          actor: JSON.stringify(input.actor),
+          createdAt: new Date().toISOString(),
+          members: value.members,
+        };
+        for (const target of members) {
+          const incident = (await ops.findOne(tables.incidents, { id: target.member.incidentId }))?.data as
+            | Incident
+            | undefined;
+          const binding = (await ops.findOne(tables.bindings, { id: target.member.incidentId }))?.data as
+            | { cardId?: string }
+            | undefined;
+          if (
+            !incident ||
+            incident.version !== target.member.version ||
+            incident.reconcile ||
+            binding?.cardId !== target.member.cardId
+          )
+            throw new Error('Incident changed while recording disposition');
+          const actionId = identity(id, target.member.incidentId, target.issueId);
+          const action: IssueAction = {
+            id: actionId,
+            decisionId: id,
+            incidentId: incident.id,
+            version: incident.version,
+            cardId: target.member.cardId,
+            issueId: target.issueId,
+            project: incident.signal.project,
+            requested: input.disposition === 'resolved' ? 'resolved' : 'ignored',
+            baseline: {
+              observedAt: incident.signal.observedAt,
+              count: incident.signal.count,
+              occurrenceId: incident.signal.occurrenceId,
+            },
+            status: 'pending',
+            reason: 'Awaiting durable Factory transition',
+            attempts: 0,
+            due: 0,
+            leaseUntil: 0,
+            history: [{ at: decision.createdAt, outcome: 'Decision and exact target recorded' }],
+          };
+          await ops.insertOne(tables.issueActions, { id: actionId, connection: bound.connection.id, data: action });
+        }
+        await ops.insertOne(tables.dispositions, { id, connection: bound.connection.id, data: decision });
+      });
+    }
+    return this.engine.requestMove({
+      orgId: input.orgId,
+      factoryProjectId: input.factoryProjectId,
+      workItemId: input.workItemId,
+      board: bound.incident.application!.board,
+      stage: input.disposition === 'resolved' ? 'resolved' : 'archived',
+      expectedRevision: input.expectedRevision,
+      actor: input.actor,
+      ingress: { type: input.actor.type === 'human' ? 'human' : 'agent', identity: input.ingressId },
+      cause: redact(value.rationale),
+    });
+  }
   readonly boardEngine: FactoryBoardEngineFactory = context => {
     const delegate = createDispatcherBoardEngine(context);
     const engine: FactoryBoardEngine = {
@@ -221,6 +425,12 @@ export class ObservabilityGovernance {
           code: 'approval_required' as const,
           reason,
         });
+        const recorded = await context.workItems.getTransitionResultByIngress?.(
+          request.orgId,
+          request.factoryProjectId,
+          request.ingress.identity,
+        );
+        if (recorded) return recorded as unknown as Awaited<ReturnType<FactoryBoardEngine['requestMove']>>;
         let bound: Omit<Bound, 'binding'>;
         try {
           bound = await this.authorizeCard(card);
@@ -241,9 +451,50 @@ export class ObservabilityGovernance {
         const report = await this.store.investigation(bound.incident.id);
         const reported =
           report?.workItemId === card.id && report.version === bound.incident.version && Boolean(report.findings);
-        if (request.stage === 'investigating') {
+        if (request.stage === 'resolved' || request.stage === 'archived') {
+          const final = await disposition(
+            this.store,
+            identity(request.orgId, request.factoryProjectId, request.ingress.identity),
+          );
+          if (
+            !final ||
+            final.cardId !== card.id ||
+            final.revision !== card.revision + 1 ||
+            final.actor !== JSON.stringify(request.actor) ||
+            final.disposition !== (request.stage === 'resolved' ? 'resolved' : 'no_remediation') ||
+            request.ingress.type !== (request.actor.type === 'human' ? 'human' : 'agent')
+          )
+            return reject('Explicit durable final disposition required');
+          for (const member of final.members) {
+            const incident = await this.store.incident(member.incidentId);
+            const finding = await this.store.investigation(member.incidentId);
+            if (
+              !finding ||
+              finding.version !== member.version ||
+              finding.workItemId !== member.cardId ||
+              (final.disposition === 'resolved'
+                ? !actionable(finding)
+                : !['expected_behavior', 'duplicate'].includes(finding.classification))
+            )
+              return reject('Final finding changed');
+            if (
+              !incident ||
+              incident.version !== member.version ||
+              incident.reconcile ||
+              (await this.store.cardBinding(member.incidentId))?.cardId !== member.cardId
+            )
+              return reject('Disposition membership changed');
+          }
+        } else if (request.stage === 'investigating') {
           const intake =
-            stage === 'received' && request.actor.type === 'system' && request.actor.id === 'observability';
+            (stage === 'received' ||
+              (['closed', 'resolved', 'archived'].includes(stage!) &&
+                bound.incident.signal.status === 'open' &&
+                bound.incident.decision?.version === bound.incident.version &&
+                bound.incident.decision.brief.disposition === 'forward' &&
+                report?.version !== bound.incident.version)) &&
+            request.actor.type === 'system' &&
+            request.actor.id === 'observability';
           const approval = await this.store.buildApproval(bound.incident.id);
           const recovery =
             ['building', 'review'].includes(stage!) &&
@@ -822,6 +1073,26 @@ export class ObservabilityGovernance {
                 ? 'await_approval'
                 : 'closed',
           };
+        },
+      }),
+      observability_finalize_no_remediation: createTool({
+        id: 'observability_finalize_no_remediation',
+        description:
+          'Finalize the current cited expected-behavior or duplicate finding with a reason and archive its bound provider issue. Insufficient evidence and external dependencies cannot authorize archival.',
+        inputSchema: z.object({ rationale: z.string().trim().min(1).max(1500) }).strict(),
+        execute: async ({ rationale }, execution) => {
+          const bound = await resolve(execution, 'observability_finalize_no_remediation');
+          return this.requestDisposition({
+            orgId: bound.card.orgId,
+            factoryProjectId: bound.card.factoryProjectId,
+            workItemId: bound.card.id,
+            expectedRevision: bound.card.revision,
+            ingressId: `no-remediation:${bound.binding.id}:${bound.incident.version}`,
+            actor: { type: 'agent', role: bound.binding.role, bindingId: bound.binding.id },
+            disposition: 'no_remediation',
+            rationale,
+            members: [{ incidentId: bound.incident.id, cardId: bound.card.id, version: bound.incident.version }],
+          });
         },
       }),
       observability_file_issue: createTool({

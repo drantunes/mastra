@@ -1,7 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { z } from 'zod';
 import { signalSchema, safeSignal, ProviderReadError } from '../contracts.ts';
-import type { ProviderAdapter, Signal } from '../contracts.ts';
+import type { ProviderAdapter, Signal, IssueRequest } from '../contracts.ts';
 import { equal } from './utils/signatures.ts';
 
 const short = z.union([z.string().min(1).max(200), z.number().int().nonnegative()]).transform(String);
@@ -80,7 +80,50 @@ const sentryEnvelope = z.object({
 
 export const sentryProvider: ProviderAdapter = {
   id: 'sentry',
-  capabilities: { webhook: true, polling: true, evidence: true },
+  capabilities: { webhook: true, polling: true, evidence: true, resolve: true, archive: true },
+  async readIssue(request) {
+    const url = new URL(
+      `/api/0/organizations/${encodeURIComponent(request.organization)}/issues/${encodeURIComponent(request.issueId)}/`,
+      request.origin,
+    );
+    const response = await issueRequest(url, request);
+    const value = await issueJSON(response);
+    const parsed = issueSchema.extend({ status: z.enum(['unresolved', 'resolved', 'ignored']) }).safeParse(value);
+    if (!parsed.success) throw new ProviderReadError('invalid');
+    const issue = parsed.data;
+    const projectId = typeof issue.project === 'object' ? issue.project.id : issue.project;
+    if (issue.id !== request.issueId || projectId !== request.project || !issue.lastSeen || !issue.count)
+      throw new ProviderReadError('invalid');
+    return {
+      status: issue.status === 'unresolved' ? 'open' : issue.status,
+      lastSeen: issue.lastSeen,
+      count: issue.count,
+      substatus: value.substatus,
+      ignoreDuration: value.statusDetails?.ignoreDuration,
+    };
+  },
+  async updateIssue(request, mutation) {
+    const url = new URL(
+      `/api/0/projects/${encodeURIComponent(request.organization)}/${encodeURIComponent(request.project)}/issues/`,
+      request.origin,
+    );
+    url.searchParams.set('id', request.issueId);
+    const response = await issueRequest(url, request, {
+      method: 'PUT',
+      body: JSON.stringify({
+        status: mutation.status,
+        ...(mutation.status === 'ignored'
+          ? mutation.archivePolicy?.kind === 'duration'
+            ? {
+                substatus: 'archived_until_condition_met',
+                statusDetails: { ignoreDuration: mutation.archivePolicy.minutes },
+              }
+            : { substatus: 'archived_forever' }
+          : {}),
+      }),
+    });
+    await response.body?.cancel();
+  },
   async healthCheck() {
     return { status: 'configured' };
   },
@@ -288,3 +331,58 @@ export const sentryProvider: ProviderAdapter = {
     };
   },
 };
+
+async function issueRequest(url: URL, request: IssueRequest, init: RequestInit = {}) {
+  if (
+    !['https://sentry.io', 'https://us.sentry.io', 'https://de.sentry.io'].includes(request.origin) ||
+    !/^[A-Za-z0-9_-]+$/.test(request.organization) ||
+    !/^[A-Za-z0-9_-]+$/.test(request.project) ||
+    !/^[A-Za-z0-9_-]+$/.test(request.issueId)
+  )
+    throw new ProviderReadError('invalid');
+  const response = await fetch(url, {
+    ...init,
+    headers: {
+      Authorization: `Bearer ${request.token}`,
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    },
+    redirect: 'error',
+    signal: request.signal,
+  });
+  if (response.status === 429) {
+    const raw = response.headers.get('retry-after') || '';
+    const until = /^\d+(?:\.\d+)?$/.test(raw) ? Date.now() + Number(raw) * 1000 : Date.parse(raw);
+    throw new ProviderReadError(
+      'throttled',
+      Math.max(Date.now() + 1000, Number.isFinite(until) ? until : Date.now() + 60000),
+    );
+  }
+  if ([401, 403, 404].includes(response.status)) throw new ProviderReadError('denied');
+  if (!response.ok) throw new ProviderReadError('unavailable');
+  return response;
+}
+
+async function issueJSON(response: Response): Promise<any> {
+  const reader = response.body?.getReader();
+  if (!reader) throw new ProviderReadError('invalid');
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > 1048576) {
+        await reader.cancel();
+        throw new ProviderReadError('invalid');
+      }
+      chunks.push(value);
+    }
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw new ProviderReadError('invalid');
+  } finally {
+    reader.releaseLock();
+  }
+}

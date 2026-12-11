@@ -51,7 +51,7 @@ If the hosted direct build stops during verification, keep that native status in
 
 After the reviewed repair is committed in the dedicated checkout, follow the monitored app's `scenario:restore` instructions. Preserve the fixed revision, restore only the selected fault region from the immutable faulty baseline, review the diff and deploy the replay revision through the authorized workflow. Invoke the original workload again.
 
-Confirm a distinct occurrence in Sentry after the repair. If Sentry groups it under the original issue, capture the same provider/connection/installation/project, incident and native work item. Read back the updated card and its earlier investigation ID and findings. Keep those findings in the capture. Recurrence does not grant another repair approval, and the template does not automatically start another investigation on a card already beyond Received. Use the governed board workflow when another investigation is needed. A new Sentry issue is useful diagnostic evidence but does not satisfy the same-issue recurrence journey.
+Confirm a distinct occurrence in Sentry after the repair. If Sentry groups it under the original issue, capture the same provider/connection/installation/project, incident and native work item. Read back the updated card and its earlier investigation ID and findings. Keep those findings in the capture. Recurrence does not grant another repair approval. After a fresh pre-triage forward, a terminal Closed, Confirmed resolution or No remediation required card returns through the governed board workflow to investigation. A card still in an implementation phase needs a person to refresh the superseded investigation. A new Sentry issue is useful diagnostic evidence but does not satisfy the same-issue recurrence journey.
 
 ## Validate the captured record
 
@@ -66,3 +66,31 @@ F6_EVIDENCE_PATH=/absolute/path/outside-the-checkout/capture.json npm run test:a
 The three tests read only that file, make no network requests and change no services or source files. Missing evidence fails. The verifier checks consistency of the supplied capture; it cannot authenticate the source, establish an unrecorded outcome or replace an independent review of those sources. An incomplete external scenario remains incomplete even when all unit tests pass.
 
 Run `npm run test:unit` for deterministic verifier behavior and configuration coverage. Run `npm run typecheck` and `npm run format:check` separately for static validation. Other functional commands and database requirements are documented in [storage and operation](storage.md).
+
+## Confirm provider resolution or final no-remediation
+
+Provider writes are disabled until the connection has an explicit reconciliation policy. For the default Sentry connection, set `SENTRY_WRITES_ENABLED=true`, `SENTRY_ORGANIZATION`, and the server-side `SENTRY_WRITE_TOKEN`, then restart. The token needs `event:read` and `event:write` in the configured Sentry organization/project. Keep this token out of the monitored application, browser and model context. Ordinary report closure, pre-triage dismissal, insufficient evidence, an external dependency diagnosis and a merged change request leave Sentry unchanged.
+
+An investigator can call `observability_finalize_no_remediation` after recording a current cited `expected_behavior` or `duplicate` finding. Its explicit rationale and bound issue become a durable final Factory decision. The native card enters **No remediation required**, and the worker archives that issue. An inconclusive investigation must use ordinary report closure. The default archive policy sends `ignored` with `archived_forever`; the adapter verifies both fields. In `src/configs/observability.ts`, a connection can instead use `archivePolicy: { kind: 'duration', minutes: 60 }`; readback must confirm the duration condition. Set `resolve` and `archive` independently on the connection's `reconciliation` policy.
+
+A person confirms recovery after reviewing the current actionable investigation or verified change. As an authenticated organization administrator, send `POST /observability/connections/<connectionId>/dispositions` with:
+
+```json
+{
+  "factoryProjectId": "<native Factory project>",
+  "workItemId": "<source card>",
+  "expectedRevision": 12,
+  "ingressId": "checkout-recovery-confirmation-2026-12-11",
+  "disposition": "resolved",
+  "rationale": "Reviewed the shared repair and confirmed recovery for these linked issues.",
+  "members": [{ "incidentId": "<scoped incident>", "cardId": "<its native card>", "version": 3 }]
+}
+```
+
+Use the current card revision and each current incident version from the connection audit. The source card must be in Human review or Closed with an actionable investigation. For a repair group, explicitly list every covered incident/card pair. Each member needs a current attributable actionable investigation under the same application and connection; similar titles never establish membership. The server derives organization and actor identity from the authenticated connection and user, and derives provider IDs from durable incident references. The request cannot supply provider IDs. The accepted native **Confirmed resolution** transition authorizes the worker. Repeating the same ingress with exactly the same decision is safe; changing its rationale or membership requires a new ingress and a fresh eligible decision.
+
+Read `GET /observability/connections/<connectionId>` for `dispositions` and `issueActions`. A disposition retains its rationale, revision, exact members, actor and ingress. Each issue action retains requested and observed states, attempts, history and a pending, confirmed, blocked or retired outcome. Missing capability, denied credentials or a scope mismatch remains blocked for operator investigation. A pending transient read or throttled write retries within provider limits. After an ambiguous mutation, recovery reads first: the requested state confirms the existing action; an open state after a prior write requires a fresh decision because a manual reopening can retain the same counters and timestamps. Never clear that evidence to force a retry.
+
+Each Sentry write uses the configured organization/project endpoint and one explicit issue ID. Readback validates organization routing, project and ID, and verifies the requested state. Provider calls run outside database transactions, so a slow provider does not hold receipt locks. A short transaction reserves each write only after checking its lease, current incident version, connection policy and accepted superseding decisions. A provider change concurrent with an already dispatched HTTP request cannot be made atomic with local storage; the following readback and authenticated intake retain the resulting state for reconciliation. Later recurrence retires stale work and enters the normal pre-triage path, returning a terminal card to investigation after a fresh forward. It never grants another build approval.
+
+Pause the connection to stop new work, inspect blocked records and correct configuration before restarting. A changed policy fences old workers. Preserve the durable database across restarts. Run `npm run test:reconciliation` for the three controlled provider journeys; set `F4_TEST_POSTGRES_URL` to include an isolated PostgreSQL database in the same suite. Keep live Sentry before/after evidence separate from those deterministic tests.

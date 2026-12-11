@@ -1,0 +1,342 @@
+import { randomUUID } from 'node:crypto';
+import { MastraWorker } from '@mastra/core/worker';
+import type { FactoryStorageOps } from '@mastra/core/storage';
+import type { IntegrationContext } from '@mastra/factory';
+import type { Connection, ObservabilityConfiguration } from '../../core/observability.ts';
+import { ProviderReadError, type ProviderAdapter, type IssueState } from './contracts.ts';
+import { identity, configurationIdentity, IntakeStorage, tables, type Incident } from './storage.ts';
+
+export type DispositionMember = { incidentId: string; cardId: string; version: number };
+export type FinalDisposition = {
+  id: string;
+  ingressId: string;
+  orgId: string;
+  factoryProjectId: string;
+  cardId: string;
+  revision: number;
+  disposition: 'resolved' | 'no_remediation';
+  rationale: string;
+  actor: string;
+  createdAt: string;
+  members: DispositionMember[];
+};
+export type IssueAction = {
+  id: string;
+  decisionId: string;
+  incidentId: string;
+  version: number;
+  cardId: string;
+  issueId: string;
+  project: string;
+  requested: 'resolved' | 'ignored';
+  baseline: { observedAt: string; count: number; occurrenceId: string };
+  status: 'pending' | 'confirmed' | 'blocked' | 'retired';
+  reason: string;
+  observed?: IssueState;
+  writeStartedAt?: string;
+  attempts: number;
+  due: number;
+  leaseUntil: number;
+  token?: string;
+  history: { at: string; outcome: string }[];
+};
+type Row<T> = Record<string, unknown> & { id: string; connection: string; data: T };
+export async function disposition(store: IntakeStorage, id: string) {
+  return (await store.storage.ops.findOne<Row<FinalDisposition>>(tables.dispositions, { id }))?.data;
+}
+export function actionCurrent(incident: Incident | undefined, action: IssueAction) {
+  return Boolean(
+    incident &&
+    !incident.reconcile &&
+    incident.version === action.version &&
+    incident.signal.references.some(ref => ref.kind === 'issue' && ref.id === action.issueId),
+  );
+}
+export async function observeIssueActions(
+  ops: FactoryStorageOps,
+  connection: string,
+  incidentId: string,
+  signal: Incident['signal'],
+  statusOnly: boolean,
+) {
+  const rows = await ops.findMany<Row<IssueAction>>(tables.issueActions, { connection });
+  let confirmation = false;
+  let recurrence = false;
+  for (const row of rows.filter(row => row.data.incidentId === incidentId)) {
+    const action = row.data;
+    if (['retired', 'blocked'].includes(action.status)) continue;
+    const later =
+      Date.parse(signal.observedAt) > Date.parse(action.baseline.observedAt) || signal.count > action.baseline.count;
+    if (
+      signal.status === 'open' &&
+      (later ||
+        (Date.parse(signal.observedAt) === Date.parse(action.baseline.observedAt) &&
+          signal.occurrenceId !== action.baseline.occurrenceId))
+    ) {
+      action.status = 'retired';
+      recurrence = true;
+      action.reason = 'Later recurrence or ambiguous reopening; fresh decision required';
+    } else if (
+      signal.status === action.requested &&
+      statusOnly &&
+      signal.count <= action.baseline.count &&
+      Date.parse(signal.observedAt) >= Date.parse(action.baseline.observedAt) &&
+      action.attempts > 0
+    ) {
+      // Status webhooks do not prove archive conditions. Keep pending archival
+      // eligible for policy-aware provider readback without changing its version.
+      confirmation = true;
+      if (action.status === 'confirmed') continue;
+      if (action.requested === 'ignored')
+        action.reason = 'Provider webhook received; archive policy verification pending';
+      else {
+        action.status = 'confirmed';
+        action.reason = 'Provider webhook acknowledged existing action';
+      }
+    } else continue;
+    action.history.push({ at: new Date().toISOString(), outcome: action.reason });
+    await ops.updateMany(tables.issueActions, { id: row.id }, { data: action });
+  }
+  return { confirmation, recurrence };
+}
+
+/** Durable per-issue reconciliation, serialized with intake and newer decisions. */
+export class ReconciliationWorker extends MastraWorker {
+  readonly name = 'observability-reconciliation';
+  private running = false;
+  private timer?: ReturnType<typeof setTimeout>;
+  private inFlight?: Promise<void>;
+  readonly store: IntakeStorage;
+  readonly config: ObservabilityConfiguration;
+  readonly registry: Map<string, ProviderAdapter>;
+  readonly env: NodeJS.ProcessEnv;
+  readonly context: IntegrationContext;
+  constructor(
+    store: IntakeStorage,
+    config: ObservabilityConfiguration,
+    registry: Map<string, ProviderAdapter>,
+    env: NodeJS.ProcessEnv,
+    context: IntegrationContext,
+  ) {
+    super();
+    this.store = store;
+    this.config = config;
+    this.registry = registry;
+    this.env = env;
+    this.context = context;
+  }
+  get isRunning() {
+    return this.running;
+  }
+  async start() {
+    if (this.running) return;
+    this.running = true;
+    this.schedule();
+  }
+  private schedule() {
+    this.timer = setTimeout(() => {
+      this.inFlight = this.tick()
+        .catch(() => {})
+        .finally(() => {
+          this.inFlight = undefined;
+          if (this.running) this.schedule();
+        });
+    }, 1000);
+    this.timer.unref();
+  }
+  async stop() {
+    this.running = false;
+    clearTimeout(this.timer);
+    await this.inFlight;
+  }
+  async tick() {
+    for (const connection of this.config.connections) {
+      if (!(await this.store.connectionActive(connection))) continue;
+      const rows = await this.store.storage.ops.findMany<Row<IssueAction>>(tables.issueActions, {
+        connection: connection.id,
+      });
+      for (const row of rows) {
+        if (row.data.status !== 'pending' || Math.max(row.data.due, row.data.leaseUntil) > Date.now()) continue;
+        const decision = await disposition(this.store, row.data.decisionId);
+        if (!decision) continue;
+        const accepted = await this.context.runtime?.workItems.getTransitionResultByIngress(
+          decision.orgId,
+          decision.factoryProjectId,
+          decision.ingressId,
+        );
+        if (!accepted) continue;
+        if (
+          accepted.status !== 'accepted' ||
+          accepted.itemId !== decision.cardId ||
+          accepted.revision !== decision.revision ||
+          accepted.stage !== (decision.disposition === 'resolved' ? 'resolved' : 'archived')
+        ) {
+          await this.store.transaction(connection.id, async ops => {
+            const current = (await ops.findOne<Row<IssueAction>>(tables.issueActions, { id: row.id }))?.data;
+            if (current?.status === 'pending')
+              await ops.updateMany(
+                tables.issueActions,
+                { id: row.id },
+                { data: { ...current, status: 'blocked', reason: 'Factory final transition was not accepted' } },
+              );
+          });
+          continue;
+        }
+        const token = randomUUID();
+        const claimed = await this.store.transaction(connection.id, async ops => {
+          const current = (await ops.findOne<Row<IssueAction>>(tables.issueActions, { id: row.id }))?.data;
+          if (!current || current.status !== 'pending' || Math.max(current.due, current.leaseUntil) > Date.now())
+            return false;
+          await ops.updateMany(
+            tables.issueActions,
+            { id: row.id },
+            { data: { ...current, token, leaseUntil: Date.now() + 60000, attempts: current.attempts + 1 } },
+          );
+          return true;
+        });
+        if (claimed) await this.reconcile(connection, row.id, token);
+      }
+    }
+  }
+  private async reconcile(connection: Connection, id: string, token: string) {
+    let action = (await this.store.storage.ops.findOne<Row<IssueAction>>(tables.issueActions, { id }))?.data;
+    if (!action || action.token !== token || action.status !== 'pending') return;
+    const policy = connection.reconciliation;
+    const adapter = this.registry.get(connection.provider);
+    const save = async (status: IssueAction['status'], reason: string, due = 0, clearWrite = false) => {
+      await this.store.transaction(connection.id, async ops => {
+        const current = (await ops.findOne<Row<IssueAction>>(tables.issueActions, { id }))?.data;
+        if (!current || current.token !== token || current.status !== 'pending') return;
+        await ops.updateMany(
+          tables.issueActions,
+          { id },
+          {
+            data: {
+              ...current,
+              status,
+              reason,
+              due,
+              leaseUntil: 0,
+              observed: action!.observed,
+              ...(clearWrite ? { writeStartedAt: undefined } : {}),
+              history: [...current.history, { at: new Date().toISOString(), outcome: reason }],
+            },
+          },
+        );
+      });
+    };
+    // Only a durable accepted newer transition can supersede an older decision.
+    const superseded = async () => {
+      const all = await this.store.storage.ops.findMany<Row<IssueAction>>(tables.issueActions, {
+        connection: connection.id,
+      });
+      for (const row of all) {
+        if (
+          row.id === id ||
+          row.data.incidentId !== action!.incidentId ||
+          row.data.history[0]!.at < action!.history[0]!.at
+        )
+          continue;
+        const newer = await disposition(this.store, row.data.decisionId);
+        if (!newer) continue;
+        const accepted = await this.context.runtime?.workItems.getTransitionResultByIngress(
+          newer.orgId,
+          newer.factoryProjectId,
+          newer.ingressId,
+        );
+        if (accepted?.status === 'accepted' && accepted.itemId === newer.cardId && accepted.revision === newer.revision)
+          return true;
+      }
+      return false;
+    };
+    const current = async (reserveWrite = false) => {
+      if (await superseded()) {
+        await save('retired', 'Superseding accepted decision');
+        return false;
+      }
+      return this.store.transaction(connection.id, async (ops, guard) => {
+        const latest = (await ops.findOne<Row<IssueAction>>(tables.issueActions, { id }))?.data;
+        if (!latest || latest.token !== token || latest.status !== 'pending') return false;
+        if (guard.paused || guard.configuration !== configurationIdentity(connection)) return false;
+        const incident = (await ops.findOne<Row<Incident>>(tables.incidents, { id: latest.incidentId }))?.data;
+        if (!actionCurrent(incident, latest)) {
+          await ops.updateMany(
+            tables.issueActions,
+            { id },
+            { data: { ...latest, status: 'retired', reason: 'Incident changed or ordering ambiguous', leaseUntil: 0 } },
+          );
+          return false;
+        }
+        if (reserveWrite) {
+          if (latest.writeStartedAt) return false;
+          latest.writeStartedAt = new Date().toISOString();
+          latest.history.push({ at: latest.writeStartedAt, outcome: 'Write reserved after current authority check' });
+          await ops.updateMany(tables.issueActions, { id }, { data: latest });
+        }
+        action = { ...latest, observed: action!.observed };
+        return true;
+      });
+    };
+    if (!(await current())) return;
+    if (
+      !policy ||
+      !adapter?.readIssue ||
+      !adapter.updateIssue ||
+      !adapter.capabilities[action.requested === 'resolved' ? 'resolve' : 'archive'] ||
+      !policy[action.requested === 'resolved' ? 'resolve' : 'archive']
+    )
+      return save('blocked', 'Provider write capability or connection policy unavailable');
+    const credential = this.env[policy.writeTokenEnv]?.trim();
+    if (!credential) return save('blocked', 'Server-side write credential unavailable');
+    const request = () => ({
+      origin: policy.origin,
+      organization: policy.organization,
+      project: action!.project,
+      issueId: action!.issueId,
+      token: credential,
+      signal: AbortSignal.timeout(15000),
+    });
+    const matches = (state: IssueState) =>
+      state.status === action!.requested &&
+      (action!.requested !== 'ignored' ||
+        (policy.archivePolicy.kind === 'forever'
+          ? state.substatus === 'archived_forever'
+          : state.substatus === 'archived_until_condition_met' &&
+            state.ignoreDuration === policy.archivePolicy.minutes));
+    let writing = false;
+    try {
+      action.observed = await adapter.readIssue(request());
+      if (matches(action.observed)) return save('confirmed', 'Requested provider state verified');
+      if (action.writeStartedAt)
+        return save('blocked', 'Prior write is ambiguous or issue reopened; fresh decision required');
+      if (
+        action.observed.status === 'open' &&
+        (Date.parse(action.observed.lastSeen) > Date.parse(action.baseline.observedAt) ||
+          action.observed.count > action.baseline.count)
+      )
+        return save('retired', 'Provider has a later recurrence');
+      if (action.observed.status !== 'open') return save('blocked', 'Provider state changed since decision');
+      if (!(await current(true))) return;
+      writing = true;
+      await adapter.updateIssue(request(), { status: action.requested, archivePolicy: policy.archivePolicy });
+      writing = false;
+      action.observed = await adapter.readIssue(request());
+      if (matches(action.observed)) return save('confirmed', 'Provider write and readback confirmed');
+      return save('blocked', 'Write did not confirm requested state or issue reopened; fresh decision required');
+    } catch (error) {
+      if (error instanceof ProviderReadError && ['denied', 'invalid'].includes(error.status))
+        return save('blocked', `Provider ${error.status}`);
+      const throttledWrite = writing && error instanceof ProviderReadError && error.status === 'throttled';
+      return save(
+        'pending',
+        error instanceof ProviderReadError && error.status === 'throttled'
+          ? 'Provider throttled'
+          : 'Ambiguous provider response; read before retry',
+        error instanceof ProviderReadError && error.retryAt
+          ? error.retryAt
+          : Date.now() + Math.min(300000, 1000 * 2 ** Math.min(action.attempts, 8)),
+        throttledWrite,
+      );
+    }
+  }
+}

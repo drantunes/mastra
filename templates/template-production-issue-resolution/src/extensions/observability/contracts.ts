@@ -87,9 +87,36 @@ export class ProviderReadError extends Error {
     this.retryAt = retryAt;
   }
 }
+export type IssueRequest = {
+  origin: string;
+  organization: string;
+  project: string;
+  issueId: string;
+  token: string;
+  signal: AbortSignal;
+};
+export type IssueState = {
+  status: 'open' | 'resolved' | 'ignored';
+  lastSeen: string;
+  count: number;
+  substatus?: string;
+  ignoreDuration?: number;
+};
+export type IssueMutation = {
+  status: 'resolved' | 'ignored';
+  archivePolicy?: { kind: 'forever' } | { kind: 'duration'; minutes: number };
+};
 export interface ProviderAdapter {
   readonly id: string;
-  readonly capabilities: { webhook: boolean; polling: boolean; evidence: boolean };
+  readonly capabilities: {
+    webhook: boolean;
+    polling: boolean;
+    evidence: boolean;
+    resolve?: boolean;
+    archive?: boolean;
+  };
+  readIssue?(request: IssueRequest): Promise<IssueState>;
+  updateIssue?(request: IssueRequest, mutation: IssueMutation): Promise<void>;
   poll?(request: PollRequest): Promise<PollPage>;
   healthCheck(): Promise<{ status: 'configured' }>;
   verifyWebhook(bytes: Buffer, headers: Headers, secret: string, now: number): string;

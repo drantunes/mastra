@@ -168,13 +168,68 @@ export class ObservabilityIntegration implements FactoryIntegration {
                 : null,
               workerFailures: this.store.workerHealth.forConnection(connection.id),
               capabilities: this.capabilities(connection),
-              ...(await this.store.snapshot(connection.id)),
+              ...(c.req.query('format') === 'legacy'
+                ? await this.store.snapshot(connection.id)
+                : await this.store.summary(connection.id)),
             });
           } catch {
             return c.json(
               { error: 'Storage unavailable', workerFailures: this.store.workerHealth.forConnection(connection.id) },
               503,
             );
+          }
+        },
+      }),
+      registerApiRoute('/observability/connections/:connectionId/collections/:collection', {
+        method: 'GET',
+        requiresAuth: true,
+        handler: async c => {
+          const connection = connections.get(c.req.param('connectionId'));
+          if (!connection) return c.json({ error: 'Unknown connection' }, 404);
+          await ctx.auth.ensureUser(c as never);
+          if (!(await ctx.auth.isOrganizationAdmin(c as never, connection.orgId)))
+            return c.json({ error: 'Forbidden' }, 403);
+          const query = z
+            .object({
+              limit: z.coerce.number().int().min(1).max(100).default(50),
+              cursor: z.string().max(2000).optional(),
+            })
+            .safeParse({ limit: c.req.query('limit'), cursor: c.req.query('cursor') });
+          const collection = c.req.param('collection');
+          if (!query.success) return c.json({ error: 'Invalid diagnostic page' }, 400);
+          try {
+            return c.json(await this.store.detail(connection.id, collection, query.data.limit, query.data.cursor));
+          } catch (error) {
+            if (error instanceof Error && /diagnostic|cursor/i.test(error.message))
+              return c.json({ error: 'Invalid diagnostic page' }, 400);
+            return c.json({ error: 'Storage unavailable' }, 503);
+          }
+        },
+      }),
+      registerApiRoute('/observability/connections/:connectionId/queue-index/:action', {
+        method: 'POST',
+        requiresAuth: true,
+        handler: async c => {
+          const connection = connections.get(c.req.param('connectionId'));
+          if (!connection) return c.json({ error: 'Unknown connection' }, 404);
+          await ctx.auth.ensureUser(c as never);
+          if (!(await ctx.auth.isOrganizationAdmin(c as never, connection.orgId)))
+            return c.json({ error: 'Forbidden' }, 403);
+          const action = z.enum(['backfill', 'reconcile', 'activate', 'rollback']).safeParse(c.req.param('action'));
+          if (!action.success) return c.json({ error: 'Unknown migration action' }, 404);
+          try {
+            const input = z
+              .object({
+                limit: z.number().int().min(1).max(250).default(100),
+                writersMaintained: z.boolean().default(false),
+              })
+              .strict()
+              .parse(JSON.parse((await readBounded(c.req.raw)).toString('utf8') || '{}'));
+            return c.json(
+              await this.store.queueMigration(connection.id, action.data, input.limit, input.writersMaintained),
+            );
+          } catch {
+            return c.json({ error: 'Migration rejected; reconcile after retiring old writers before activation' }, 409);
           }
         },
       }),

@@ -122,7 +122,7 @@ Example request body for a connection that maps the `checkout` service:
 
 ## Inspect and recover
 
-As an organization administrator, open `GET /observability/connections/<id>` to inspect receipts, incident history, tasks and pending handoffs. A `forward` decision queues a handoff. For `dismiss` or `await_evidence`, read the reason in the incident history. Sentry supports webhook, poll and hybrid connections; generic senders support webhooks. Detailed evidence is available only through the active incident-bound session tools described below.
+As an organization administrator, open `GET /observability/connections/<id>` for the bounded connection summary, polling state and capabilities. Read `GET /observability/connections/<id>/collections/<collection>?limit=50` for receipts, incidents, tasks or handoffs; follow `nextCursor` to continue. The [queue and diagnostic upgrade guide](queue-storage.md) describes migration and the explicit legacy response option. A `forward` decision queues a handoff. For `dismiss` or `await_evidence`, read the reason in the incident history. Sentry supports webhook, poll and hybrid connections; generic senders support webhooks. Detailed evidence is available only through the active incident-bound session tools described below.
 
 For maintenance, send these requests under `/observability/connections/<id>`. Local writes require the configured loopback `Origin` header.
 

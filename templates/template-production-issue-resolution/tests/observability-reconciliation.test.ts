@@ -279,7 +279,7 @@ test('recover_partial_group_without_stale_closure', { timeout: 120000 }, async t
         }
         if (((id === 'lost-ack' && lost) || (id === 'webhook-ack' && webhookLost)) && request.method === 'PUT') {
           if (id === 'webhook-ack') webhookLost = false;
-          lost = false;
+          else lost = false;
           f.issues.get(id)!.status = 'resolved';
           f.mutations.push(id);
           request.response.destroy();

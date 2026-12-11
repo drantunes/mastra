@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
 import { fixtureModel, runtime, signal, until } from './helpers/intake-runtime.ts';
@@ -105,6 +106,27 @@ for (const backend of ['libsql', 'postgres'] as const)
         model.requests.some(request => JSON.stringify(request).includes('generic-example')),
         'The actual Agent sends normalized facts to the HTTP model boundary',
       );
+    });
+    await t.test('operator_summary_and_capture_use_bounded_collection_pages', async () => {
+      const summary = await app.operator('/observability/connections/generic');
+      assert.equal(summary.format, 'summary-v2');
+      assert.equal(summary.incidents, undefined);
+      assert.ok(summary.collections.includes('incidents'));
+      const page = await app.operator('/observability/connections/generic/collections/incidents?limit=1');
+      assert.equal(page.rows.length, 1);
+      assert.equal(page.rows[0].data.provider, 'generic');
+      await assert.rejects(app.operator('/observability/connections/generic/collections/incidents?limit=101'), /400/);
+      await assert.rejects(
+        app.operator('/observability/connections/generic/collections/incidents?cursor=broken'),
+        /400/,
+      );
+      const legacy = await app.operator('/observability/connections/generic?format=legacy');
+      assert.equal(legacy.incidents[0].id, page.rows[0].id);
+      const address = app.base + summary.detail.split('/collections/')[0];
+      const capture = execFileSync(process.execPath, ['scripts/observability-diagnostics.mjs', address, 'incidents'], {
+        encoding: 'utf8',
+      });
+      assert.equal(JSON.parse(capture.trim()).id, page.rows[0].id);
     });
     await t.test('invalid_deliveries_leave_no_state', async () => {
       for (const [body, headers, status] of [

@@ -7,6 +7,15 @@ import { githubRepository } from '../../core/observability.ts';
 import type { Application, Connection } from '../../core/observability.ts';
 import { observeIssueActions } from './reconciliation.ts';
 import { safeSignal, type Decision, type Signal } from './contracts.ts';
+import {
+  bindingTable,
+  claimPageSize,
+  indexColumns,
+  indexTables,
+  maintainingOps,
+  queueTables,
+  type QueueIndex,
+} from './queue-index.ts';
 
 export const tables = {
   guards: 'observability_connections',
@@ -22,6 +31,7 @@ export const tables = {
   approvals: 'observability_build_approvals',
   dispositions: 'observability_dispositions',
   issueActions: 'observability_issue_actions',
+  queueIndex: 'observability_queue_index',
 };
 const schemas: CollectionSchema[] = Object.values(tables).map(name => ({
   name,
@@ -31,10 +41,22 @@ const schemas: CollectionSchema[] = Object.values(tables).map(name => ({
     ...([tables.occurrences, tables.tasks].includes(name)
       ? { incident: { type: 'text' as const, nullable: true } }
       : {}),
+    ...(queueTables.includes(name)
+      ? {
+          runnable: { type: 'boolean' as const, default: false },
+          readyAt: { type: 'bigint' as const, default: 0 },
+        }
+      : {}),
+    ...(name === bindingTable ? { cardId: { type: 'text' as const, nullable: true } } : {}),
     data: { type: 'json' },
   },
   indexes: [
     { name: `${name}_connection`, columns: ['connection'] },
+    { name: `${name}_connection_page`, columns: ['connection', 'id'] },
+    ...(queueTables.includes(name)
+      ? [{ name: `${name}_ready`, columns: ['connection', 'runnable', 'readyAt', 'id'] }]
+      : []),
+    ...(name === bindingTable ? [{ name: `${name}_card`, columns: ['cardId', 'id'] }] : []),
     ...([tables.occurrences, tables.tasks].includes(name) ? [{ name: `${name}_incident`, columns: ['incident'] }] : []),
   ],
 }));
@@ -315,6 +337,12 @@ export class IntakeStorage {
       if (guard?.data.orgId !== connection.orgId)
         throw new Error('Connection organization cannot change while durable records exist. Use a new connection ID.');
       await this.transaction(connection.id, async (ops, guard) => {
+        if (!(await ops.findOne(tables.queueIndex, { id: connection.id })))
+          await ops.insertOne(tables.queueIndex, {
+            id: connection.id,
+            connection: connection.id,
+            data: { mode: 'compatibility', table: 0, complete: false, checked: 0, repaired: 0 },
+          });
         // The active configuration fences workers from an older replica. A
         // connection's provider/installation identity stays pinned across reloads.
         const changed = guard.configuration !== configurationIdentity(connection);
@@ -410,7 +438,7 @@ export class IntakeStorage {
               data: { ...row.data, revision: row.data.revision + 1 },
             }));
             if (!row) throw new Error('Connection guard unavailable');
-            return fn(ops, row.data);
+            return fn(maintainingOps(ops), row.data);
           },
           { isolationLevel: 'serializable' },
         );
@@ -796,7 +824,7 @@ export class IntakeStorage {
   ): Promise<{ task: Task; incident: Incident } | undefined> {
     return this.transaction(connection.id, async (ops, guard) => {
       if (guard.paused || !connection.enabled || guard.configuration !== configurationIdentity(connection)) return;
-      const rows = await ops.findMany<Row<Task>>(tables.tasks, { connection: connection.id });
+      const rows = await this.candidates<Task>(ops, tables.tasks, connection.id);
       for (const row of rows) {
         const task = row.data;
         if (!['pending', 'running'].includes(task.status) || task.due > Date.now() || task.leaseUntil > Date.now())
@@ -935,9 +963,36 @@ export class IntakeStorage {
     });
   }
   async ownsCard(cardId: string): Promise<boolean> {
-    return (await this.storage.ops.findMany<Row<{ cardId?: string }>>(tables.bindings, {})).some(
-      row => row.data.cardId === cardId,
-    );
+    if (await this.storage.ops.findOne(tables.bindings, { cardId })) return true;
+    // Mixed-version writers may have produced a JSON-only binding. Compatibility
+    // scans are paged and disappear once every connection has switched readers.
+    let cursor: string | undefined;
+    do {
+      const states = await this.storage.ops.findMany<Row<QueueIndex>>(
+        tables.queueIndex,
+        {},
+        {
+          orderBy: [['id', 'asc']],
+          limit: 100,
+          ...(cursor ? { cursor: { values: [cursor] } } : {}),
+        },
+      );
+      for (const state of states) {
+        if (state.data.mode === 'indexed') continue;
+        let after: string | undefined;
+        do {
+          const rows = await this.storage.ops.findMany<Row<{ cardId?: string }>>(
+            tables.bindings,
+            { connection: state.connection },
+            { orderBy: [['id', 'asc']], limit: 100, ...(after ? { cursor: { values: [after] } } : {}) },
+          );
+          if (rows.some(row => row.data.cardId === cardId)) return true;
+          after = rows.length === 100 ? rows.at(-1)!.id : undefined;
+        } while (after);
+      }
+      cursor = states.length === 100 ? states.at(-1)!.id : undefined;
+    } while (cursor);
+    return false;
   }
   async bindCard(connection: Connection, incidentId: string, cardId: string, application: Application): Promise<void> {
     await this.transaction(connection.id, async (ops, guard) => {
@@ -972,7 +1027,7 @@ export class IntakeStorage {
   async claimHandoff(connection: Connection, leaseMs = 60000): Promise<Handoff | undefined> {
     return this.transaction(connection.id, async (ops, guard) => {
       if (!connection.enabled || guard.paused || guard.configuration !== configurationIdentity(connection)) return;
-      for (const row of await ops.findMany<Row<Handoff>>(tables.handoffs, { connection: connection.id })) {
+      for (const row of await this.candidates<Handoff>(ops, tables.handoffs, connection.id)) {
         const handoff = row.data;
         if (
           handoff.status === 'held' ||
@@ -982,7 +1037,11 @@ export class IntakeStorage {
         )
           continue;
         const incident = (await ops.findOne<Row<Incident>>(tables.incidents, { id: handoff.incidentId }))?.data;
-        if (!incident) continue;
+        if (!incident) {
+          handoff.status = 'held';
+          await ops.updateMany(tables.handoffs, { id: row.id }, { data: handoff });
+          continue;
+        }
         await this.reevaluateIncident(ops, connection, guard, incident);
         if (
           incident.version !== handoff.version ||
@@ -990,8 +1049,13 @@ export class IntakeStorage {
           incident.decision.brief.disposition !== 'forward' ||
           incident.eligibility !== 'eligible' ||
           !incident.application
-        )
+        ) {
+          handoff.status = 'held';
+          handoff.token = undefined;
+          handoff.leaseUntil = 0;
+          await ops.updateMany(tables.handoffs, { id: row.id }, { data: handoff });
           continue;
+        }
         handoff.application = incident.application;
         handoff.count = incident.count;
         handoff.references = incident.signal.references;
@@ -1089,13 +1153,142 @@ export class IntakeStorage {
       return result;
     });
   }
+  private async candidates<T>(ops: FactoryStorageOps, table: string, connection: string): Promise<Row<T>[]> {
+    const index = (await ops.findOne<Row<QueueIndex>>(tables.queueIndex, { id: connection }))?.data;
+    if (index?.mode !== 'indexed') return ops.findMany<Row<T>>(table, { connection }, { orderBy: [['id', 'asc']] });
+    const rows = await ops.findMany<Row<T> & { readyAt: number }>(
+      table,
+      { connection, runnable: true },
+      {
+        orderBy: [
+          ['readyAt', 'asc'],
+          ['id', 'asc'],
+        ],
+        limit: claimPageSize,
+      },
+    );
+    return rows.filter(row => row.readyAt <= Date.now());
+  }
+  /** Stop old writers before starting this final sweep. New writers may keep
+   * running: each page shares the connection guard and every write projects JSON. */
+  async queueMigration(
+    connection: string,
+    action: 'status' | 'backfill' | 'reconcile' | 'activate' | 'rollback',
+    limit = 100,
+    writersMaintained = false,
+  ) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 250) throw new Error('Invalid migration page size');
+    return this.transaction(connection, async ops => {
+      const state = (await ops.findOne<Row<QueueIndex>>(tables.queueIndex, { id: connection }))!.data;
+      if (action === 'status') return state;
+      if (action === 'reconcile' && !writersMaintained)
+        throw new Error('Confirm all active writers maintain the index');
+      if (action === 'rollback' || action === 'reconcile') {
+        Object.assign(state, {
+          mode: action === 'rollback' ? 'compatibility' : 'reconciling',
+          table: 0,
+          cursor: undefined,
+          complete: false,
+          checked: 0,
+          repaired: 0,
+        });
+      } else if (action === 'activate') {
+        if (state.mode === 'indexed') return state;
+        if (state.mode !== 'reconciling' || !state.complete) throw new Error('Final reconciliation required');
+        state.mode = 'indexed';
+      } else if (!state.complete && state.mode !== 'indexed') {
+        const table = indexTables[state.table];
+        const rows = await ops.findMany<Row<unknown>>(
+          table,
+          { connection },
+          {
+            orderBy: [['id', 'asc']],
+            limit,
+            ...(state.cursor ? { cursor: { values: [state.cursor] } } : {}),
+          },
+        );
+        for (const row of rows) {
+          const fields = indexColumns(table, row.data);
+          state.checked++;
+          if (Object.entries(fields).some(([key, value]) => row[key] !== value)) {
+            state.repaired++;
+            await ops.updateMany(table, { id: row.id }, fields);
+          }
+        }
+        state.cursor = rows.at(-1)?.id;
+        if (rows.length < limit) {
+          state.table++;
+          state.cursor = undefined;
+          state.complete = state.table === indexTables.length;
+        }
+      }
+      await ops.updateMany(tables.queueIndex, { id: connection }, { data: state });
+      return state;
+    });
+  }
+  async summary(connection: string) {
+    const ops = this.storage.ops;
+    const guard = (await ops.findOne<Row<Guard>>(tables.guards, { id: connection }))?.data;
+    return {
+      format: 'summary-v2',
+      paused: guard?.paused ?? false,
+      queueIndex: (await ops.findOne<Row<QueueIndex>>(tables.queueIndex, { id: connection }))?.data,
+      collections: Object.keys(tables),
+      detail: `/observability/connections/${encodeURIComponent(connection)}/collections/{collection}`,
+    };
+  }
+  async detail(connection: string, collection: string, limit = 50, cursor?: string) {
+    if (!Object.hasOwn(tables, collection) || !Number.isInteger(limit) || limit < 1 || limit > 100)
+      throw new Error('Invalid diagnostic page');
+    if (cursor && (cursor.length > 2000 || !/^[A-Za-z0-9_-]+$/.test(cursor)))
+      throw new Error('Invalid diagnostic cursor');
+    let position: { connection: string; collection: string; id: string } | undefined;
+    if (cursor) {
+      try {
+        const decoded = JSON.parse(Buffer.from(cursor, 'base64url').toString());
+        if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded) || typeof decoded.id !== 'string')
+          throw new Error();
+        position = decoded;
+      } catch {
+        throw new Error('Invalid diagnostic cursor');
+      }
+    }
+    if (
+      position &&
+      (position.connection !== connection || position.collection !== collection || typeof position.id !== 'string')
+    )
+      throw new Error('Diagnostic cursor scope mismatch');
+    const rows = await this.storage.ops.findMany<Row<unknown>>(
+      tables[collection as keyof typeof tables],
+      { connection },
+      {
+        orderBy: [['id', 'asc']],
+        limit: limit + 1,
+        ...(position ? { cursor: { values: [position.id] } } : {}),
+      },
+    );
+    const page = rows.slice(0, limit).map(row => ({ id: row.id, data: row.data }));
+    return {
+      rows: page,
+      nextCursor:
+        rows.length > limit
+          ? Buffer.from(JSON.stringify({ connection, collection, id: page.at(-1)!.id })).toString('base64url')
+          : null,
+    };
+  }
+  /** Deprecated in-process compatibility export. HTTP callers should page one
+   * collection; explicitly opting into legacy HTTP format preserves old clients. */
   async snapshot(connection: string) {
     const result: Record<string, unknown[]> = {};
-    for (const [name, table] of Object.entries(tables))
-      result[name] = (await this.storage.ops.findMany<Row<unknown>>(table, { connection })).map(row => ({
-        id: row.id,
-        data: row.data,
-      }));
+    for (const name of Object.keys(tables)) {
+      result[name] = [];
+      let cursor: string | undefined;
+      do {
+        const page = await this.detail(connection, name, 100, cursor);
+        result[name].push(...page.rows);
+        cursor = page.nextCursor ?? undefined;
+      } while (cursor);
+    }
     return result;
   }
   async pause(connection: Connection, paused: boolean) {

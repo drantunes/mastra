@@ -24,6 +24,7 @@
     "test:acceptance": "node --test tests/captured-journeys.acceptance.test.ts",
     "test:intake": "node --test tests/observability-intake.test.ts",
     "pretest:intake": "npm run build",
+    "test:queues": "node --experimental-transform-types --test tests/observability-queues.test.ts",
     "test:polling": "node --test tests/observability-polling.test.ts",
     "test:reconciliation": "node --experimental-transform-types --test tests/observability-reconciliation.test.ts",
     "test:investigation": "node --experimental-transform-types --test tests/observability-investigation.test.ts",

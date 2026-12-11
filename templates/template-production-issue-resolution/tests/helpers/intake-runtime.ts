@@ -462,7 +462,24 @@ export async function runtime(
     faultPersistence,
     crash: () => primary.stop('SIGKILL'),
     output: () => output,
-    snapshot: (id: string) => operator(`/observability/connections/${id}`) as Promise<Snapshot>,
+    // Preserve the existing aggregate test contract while exercising the normal
+    // bounded HTTP collection API. No test helper requests the legacy export.
+    async snapshot(id: string): Promise<Snapshot> {
+      const summary = (await operator(`/observability/connections/${id}`)) as { collections: string[] };
+      const result: Record<string, unknown[]> = {};
+      for (const collection of summary.collections) {
+        result[collection] = [];
+        let cursor: string | null = null;
+        do {
+          const page = (await operator(
+            `/observability/connections/${id}/collections/${collection}?limit=100${cursor ? `&cursor=${cursor}` : ''}`,
+          )) as { rows: unknown[]; nextCursor: string | null };
+          result[collection].push(...page.rows);
+          cursor = page.nextCursor;
+        } while (cursor);
+      }
+      return { ...summary, ...result } as unknown as Snapshot;
+    },
     async close() {
       await Promise.all([primary.stop(), ...replicas.map(replica => replica.stop())]);
       for (const secret of Object.values(keys))

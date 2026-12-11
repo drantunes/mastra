@@ -2,7 +2,7 @@ import './helpers/investigation-environment.ts';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { unlink, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join, posix } from 'node:path';
 import { validateCheckoutPaths } from '../src/extensions/observability/checkout-boundary.ts';
@@ -440,7 +440,9 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   git('config', 'user.name', 'Fixture reviewer');
   git('config', 'user.email', 'fixture@example.invalid');
   git('remote', 'add', 'origin', 'https://github.com/example/checkout.git');
-  await writeFile(join(checkout, 'checkout.cjs'), 'module.exports = quantity => quantity > 1;\n');
+  const padding = '/*' + '🛒'.repeat(1600) + '*/\n' + '// order\n'.repeat(520);
+  const oldSource = padding + 'module.exports = quantity => quantity > 1;\n';
+  await writeFile(join(checkout, 'checkout.cjs'), oldSource);
   await writeFile(
     join(checkout, 'regression.test.cjs'),
     "const assert=require('node:assert/strict'); assert.equal(require('./checkout.cjs')(1), true);\n",
@@ -454,11 +456,35 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   git('remote', 'set-url', '--push', 'origin', bare);
   const sandbox = new LocalSandbox({ workingDirectory: runtime.root, env: { PATH: process.env.PATH } });
   const execution = { workspace: { sandbox } };
+  const readPages = async (path: string) => {
+    let offset = 0;
+    let text = '';
+    for (;;) {
+      const page = await builder.call(
+        'observability_checkout',
+        { operation: 'read', path, ...(offset ? { offset } : {}) },
+        execution,
+      );
+      assert.equal(typeof page.result, 'string');
+      text += page.result;
+      if (page.nextOffset === null) return { text, redacted: page.redacted };
+      assert.ok(Number.isInteger(page.nextOffset) && page.nextOffset > offset, 'Expected a continuation offset');
+      offset = page.nextOffset;
+    }
+  };
+  const original = await readPages('checkout.cjs');
+  assert.equal(original.text, oldSource);
+  assert.equal(original.redacted, false);
+  await writeFile(join(checkout, 'sensitive.cjs'), padding + 'const token = "private-value";\n');
+  const sensitive = await readPages('sensitive.cjs');
+  assert.equal(sensitive.redacted, true);
+  assert.equal(sensitive.text, padding + 'const [redacted]');
+  await unlink(join(checkout, 'sensitive.cjs'));
   await assert.rejects(builder.call('observability_verify', {}, execution), /did not pass/);
   assert.equal((await runtime.move(direct.card.id, 'review')).status, 'rejected');
   await builder.call(
     'observability_checkout',
-    { operation: 'write', path: 'checkout.cjs', content: 'module.exports = quantity => quantity >= 1;\n' },
+    { operation: 'write', path: 'checkout.cjs', content: original.text.replace('quantity > 1', 'quantity >= 1') },
     execution,
   );
   await assert.rejects(builder.call('observability_verify', {}, execution), /Commit/);
@@ -534,7 +560,10 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
     (await runtime.integration.store.investigation(direct.incidentId))!.verification!.commit,
     verified.commit,
   );
-  assert.equal(await readFile(join(checkout, 'checkout.cjs'), 'utf8'), 'module.exports = quantity => quantity >= 1;\n');
+  assert.equal(
+    await readFile(join(checkout, 'checkout.cjs'), 'utf8'),
+    oldSource.replace('quantity > 1', 'quantity >= 1'),
+  );
   assert.equal(issuePosts, 1);
   assert.ok(
     (await runtime.integration.store.investigation(direct.incidentId))!.changeRequest,

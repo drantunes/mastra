@@ -644,10 +644,11 @@ export class ObservabilityGovernance {
       observability_checkout: createTool({
         id: 'observability_checkout',
         description:
-          'Human-authorized direct build only: read/write a scoped application file, inspect diff, or commit named scoped files. No general shell.',
+          'Read/write a scoped application file, inspect diff, or commit named files. For reads, append result and pass nextOffset as offset until null. Redacted output is not a whole-file replacement.',
         inputSchema: z
           .object({
             operation: z.enum(['read', 'write', 'diff', 'commit']),
+            offset: z.number().int().nonnegative().optional(),
             path: z.string().max(500).default(''),
             content: z.string().max(64000).optional(),
             files: z.array(z.string().min(1).max(500)).max(50).optional(),
@@ -674,24 +675,24 @@ export class ObservabilityGovernance {
           const path = scopedRepositoryPath(app, input.path);
           if (!path) throw new Error('File path required');
           await boundary([input.path]);
-          return {
-            result: redact(
-              await run(
-                'node',
-                [
-                  '-e',
-                  checkoutFileScript,
-                  (await boundary()).root,
-                  app.path,
-                  input.path,
-                  input.operation,
-                  input.content || '',
-                ],
-                false,
-                [input.path],
-              ),
-            ),
-          };
+          const output = await run(
+            'node',
+            [
+              '-e',
+              checkoutFileScript,
+              (await boundary()).root,
+              app.path,
+              input.path,
+              input.operation,
+              input.content || '',
+              String(input.offset ?? 0),
+            ],
+            false,
+            [input.path],
+          );
+          if (input.operation === 'read')
+            return JSON.parse(output) as { result: string; nextOffset: number | null; redacted: boolean };
+          return { result: redact(output) };
         },
       }),
       observability_verify: createTool({

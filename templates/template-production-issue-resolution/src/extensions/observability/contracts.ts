@@ -109,8 +109,8 @@ export const decisionSchema = z
   .strict();
 export type Decision = z.infer<typeof decisionSchema>;
 
-/** Only summaries and typed references cross the durable/model boundary. */
-export function redact(value: string): string {
+/** Scrub the entire input before taking any excerpt. */
+export function redactSensitiveText(value: string): string {
   // Credential text can be quoted, escaped, nested or truncated. Keep the
   // symptom prefix and discard the remainder of a credential assignment rather
   // than risk retaining a suffix after a misleading quote or delimiter.
@@ -123,9 +123,12 @@ export function redact(value: string): string {
     .replace(/-----BEGIN[^\n]*PRIVATE KEY-----[\s\S]*?(?:-----END[^\n]*PRIVATE KEY-----|$)/gi, '[redacted]')
     .replace(/\b(?:Bearer\s+|sk-)[A-Za-z0-9_.\-]+/gi, '[redacted]')
     .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[redacted-email]')
-    .replace(/https?:\/\/[^\s]+/gi, '[provider-link]')
-    .slice(0, 2000);
+    .replace(/https?:\/\/[^\s]+/gi, '[provider-link]');
 }
+export function redact(value: string): string {
+  return redactSensitiveText(value).slice(0, 2000);
+}
+
 export function safeSignal(signal: Signal): Signal {
   return signalSchema.parse({ ...signal, summary: redact(signal.summary) });
 }

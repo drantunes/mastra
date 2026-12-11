@@ -1,0 +1,55 @@
+import type { Card, FactoryBoardEngine } from '@mastra/factory';
+import type { Investigation } from './storage.ts';
+
+export const actionable = (report?: Investigation) =>
+  report && ['confirmed_defect', 'performance_regression'].includes(report.classification);
+export function mayRefreshDirectInvestigation({
+  stage,
+  direct,
+  human,
+  currentReport,
+  currentApproval,
+}: {
+  stage: string | undefined;
+  direct: boolean;
+  human: boolean;
+  currentReport: boolean;
+  currentApproval: boolean;
+}) {
+  if (!direct || !human) return false;
+  if (stage === 'awaiting-approval') return !currentReport;
+  return (stage === 'building' || stage === 'review') && (!currentReport || !currentApproval);
+}
+
+/** An initial approval establishes authority. Returning from review requires
+ * the existing build approval to remain effective for this incident version. */
+export function buildTransition(
+  card: Card,
+  request: Parameters<FactoryBoardEngine['requestMove']>[0],
+  report: Investigation | undefined,
+  eligibleForApproval: boolean,
+) {
+  if (!eligibleForApproval) return;
+  const stage = card.stages[0];
+  const human = request.actor.type === 'human' && request.ingress.type === 'human';
+  const outcome = card.metadata?.phaseOutcome as { bindingId?: string; outcome?: string; source?: string } | undefined;
+  const rework =
+    stage === 'review' &&
+    request.actor.type === 'agent' &&
+    request.actor.role === 'review' &&
+    request.ingress.type === 'agent' &&
+    outcome?.bindingId === request.actor.bindingId &&
+    outcome?.source === 'verdict' &&
+    outcome.outcome === 'request-changes' &&
+    card.metadata?.selfReviewVerdict === 'request changes' &&
+    !card.metadata.selfReviewNeedsHuman &&
+    report?.verification &&
+    card.metadata.selfReviewedHeadSha === report.verification.commit;
+  const humanRework =
+    stage === 'human-review' &&
+    human &&
+    report?.changeRequest &&
+    report.changeRequest.commit === report.verification?.commit;
+  if (stage === 'awaiting-approval' && human) return 'initial-approval';
+  if (rework || humanRework) return 'revision';
+}

@@ -1,3 +1,4 @@
+import { actionable, buildTransition, mayRefreshDirectInvestigation } from './approval-policy.ts';
 import { isDeepStrictEqual } from 'node:util';
 import { comparisonBase, mappedComparisonTarget, publishedPatch, type Run } from './review-diff.ts';
 import { preserveInputHistoryOrder } from './thread-history.ts';
@@ -48,19 +49,6 @@ const reportSchema = z
   })
   .strict();
 const empty = z.object({}).strict();
-const actionable = (report?: Investigation) =>
-  report && ['confirmed_defect', 'performance_regression'].includes(report.classification);
-function mayRefreshDirectInvestigation(
-  stage: string | undefined,
-  direct: boolean,
-  human: boolean,
-  currentReport: boolean,
-  currentApproval: boolean,
-) {
-  if (!direct || !human) return false;
-  if (stage === 'awaiting-approval') return !currentReport;
-  return (stage === 'building' || stage === 'review') && (!currentReport || !currentApproval);
-}
 const commonTools = new Set([
   'skill',
   'skill_read',
@@ -463,6 +451,7 @@ export class ObservabilityGovernance {
         const report = await this.store.investigation(bound.incident.id);
         const reported =
           report?.workItemId === card.id && report.version === bound.incident.version && Boolean(report.findings);
+        const eligibleForApproval = app.remediation === 'direct' && reported && Boolean(actionable(report));
         if (request.stage === 'resolved' || request.stage === 'archived') {
           const final = await disposition(
             this.store,
@@ -508,51 +497,23 @@ export class ObservabilityGovernance {
             request.actor.type === 'system' &&
             request.actor.id === 'observability';
           const approval = await this.store.buildApproval(bound.incident.id);
-          const recovery = mayRefreshDirectInvestigation(
+          const recovery = mayRefreshDirectInvestigation({
             stage,
-            app.remediation === 'direct',
-            request.actor.type === 'human' && request.ingress.type === 'human',
-            reported,
-            approval?.version === bound.incident.version,
-          );
+            direct: app.remediation === 'direct',
+            human: request.actor.type === 'human' && request.ingress.type === 'human',
+            currentReport: reported,
+            currentApproval: approval?.version === bound.incident.version,
+          });
           if (!intake && !recovery)
             return reject('Only intake or a human refreshing superseded direct evidence starts investigation');
         } else if (request.stage === 'building') {
-          const human = request.actor.type === 'human' && request.ingress.type === 'human';
-          const outcome = card.metadata?.phaseOutcome as
-            | { bindingId?: string; outcome?: string; source?: string }
-            | undefined;
-          const rework =
-            stage === 'review' &&
-            request.actor.type === 'agent' &&
-            request.actor.role === 'review' &&
-            request.ingress.type === 'agent' &&
-            outcome?.bindingId === request.actor.bindingId &&
-            outcome?.source === 'verdict' &&
-            outcome.outcome === 'request-changes' &&
-            card.metadata?.selfReviewVerdict === 'request changes' &&
-            !card.metadata.selfReviewNeedsHuman &&
-            report?.verification &&
-            card.metadata.selfReviewedHeadSha === report.verification.commit;
-          const humanRework =
-            stage === 'human-review' &&
-            human &&
-            report?.changeRequest &&
-            report.changeRequest.commit === report.verification?.commit;
-          if (
-            app.remediation !== 'direct' ||
-            !reported ||
-            !actionable(report) ||
-            !(
-              (stage === 'awaiting-approval' && human) ||
-              ((rework || humanRework) && (await this.buildAuthorized(bound)))
-            )
-          )
+          const transition = buildTransition(card, request, report, eligibleForApproval);
+          if (!transition || (transition === 'revision' && !(await this.buildAuthorized(bound))))
             return reject(
               'Direct implementation requires human approval for the current defect or a bound request for revision',
             );
         } else if (request.stage === 'awaiting-approval') {
-          if (stage !== 'investigating' || app.remediation !== 'direct' || !reported || !actionable(report))
+          if (stage !== 'investigating' || !eligibleForApproval)
             return reject('Approval is for a confirmed direct remediation only');
         } else if (request.stage === 'review') {
           if (

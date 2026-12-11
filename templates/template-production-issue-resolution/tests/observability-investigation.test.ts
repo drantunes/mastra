@@ -6,7 +6,8 @@ import { unlink, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join, posix } from 'node:path';
 import { validateCheckoutPaths } from '../src/extensions/observability/checkout-boundary.ts';
-import { signal } from './helpers/intake-runtime.ts';
+import { fixtureModel, signal } from './helpers/intake-runtime.ts';
+import { createPretriageAgent, PretriageWorker } from '../src/extensions/observability/pretriage.ts';
 import { setTimeout } from 'node:timers/promises';
 import { test } from 'node:test';
 import { LocalSandbox } from '@mastra/core/workspace';
@@ -1554,28 +1555,59 @@ test('a superseded approval recovers on the original card after poll and webhook
   assert.equal((await store.cardBinding(incidentId))!.cardId, id);
 });
 
-test('a connection claim failure leaves other handoffs operational and the failed connection can recover', async t => {
+test('a connection claim failure isolates both workers and the original items recover', async t => {
   const runtime = await investigationRuntime();
-  t.after(() => runtime.close());
-  const first = await runtime.admit('first-connection', 'report-only');
-  const second = await runtime.admit('second-connection', 'direct');
+  const model = await fixtureModel();
+  const settings = {
+    ...runtime.config.pretriage,
+    model: 'openai/gpt-5-mini',
+    endpoint: model.endpoint,
+    intervalMs: 50,
+  };
   const store = runtime.integration.store;
+  const triage = new PretriageWorker(
+    store,
+    { ...runtime.config, pretriage: settings },
+    createPretriageAgent(settings, 'fixture-key'),
+  );
+  t.after(async () => {
+    await triage.stop();
+    await model.close();
+    await runtime.close();
+  });
+  const [first, second] = runtime.config.connections;
+  const a = await store.receive(first, first.provider, 'first-receipt', signal('first-connection'));
+  const b = await store.receive(second, second.provider, 'second-receipt', signal('second-connection'));
   const { tables } = await import('../src/extensions/observability/storage.ts');
-  // Simulate a missing guard on just one connection, using the actual durable adapter.
-  const guard = (await runtime.storage.ops.findOne(tables.guards, { id: first.connection.id }))!;
-  await runtime.storage.ops.deleteMany(tables.guards, { id: first.connection.id });
-  const worker = runtime.worker();
-  await worker.tick();
-  await worker.tick();
-  assert.equal(store.workerHealth.forConnection(first.connection.id)[0]?.operation, 'claim');
-  assert.ok(await store.cardBinding(second.incidentId));
-  assert.equal(await store.cardBinding(first.incidentId), undefined);
+  const guard = (await runtime.storage.ops.findOne(tables.guards, { id: first.id }))!;
+  await runtime.storage.ops.deleteMany(tables.guards, { id: first.id });
+  const handoff = runtime.worker();
+  await triage.start();
+  const waitForCard = (id: string) =>
+    until(
+      async () => {
+        await handoff.tick();
+        return store.cardBinding(id);
+      },
+      Boolean,
+      'handoff after pre-triage',
+    );
+  await waitForCard(b.incidentId);
+  await until(
+    async () => {
+      await handoff.tick();
+      return store.workerHealth.forConnection(first.id);
+    },
+    failures =>
+      failures.length === 2 && failures.every(failure => failure.operation === 'claim' && failure.attempts >= 2),
+    'both workers retry the unavailable connection',
+  );
+  assert.equal(await store.cardBinding(a.incidentId), undefined);
   await runtime.storage.ops.insertOne(tables.guards, guard);
-  await setTimeout(1050);
-  await worker.tick();
-  assert.deepEqual(store.workerHealth.forConnection(first.connection.id), []);
-  assert.ok(await store.cardBinding(first.incidentId));
-  assert.equal((await store.snapshot(second.connection.id)).bindings.length, 1);
+  await waitForCard(a.incidentId);
+  assert.deepEqual(store.workerHealth.forConnection(first.id), []);
+  assert.equal(model.requests.length, 2);
+  assert.equal((await store.snapshot(second.id)).bindings.length, 1);
 });
 
 test('a registered provider polls its own origin and supplies scoped evidence to the session', async t => {

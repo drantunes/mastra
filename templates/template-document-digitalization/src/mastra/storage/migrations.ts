@@ -1,0 +1,67 @@
+import type { RegistryDatabase } from './sql.ts';
+
+const migrations = [
+  [
+    `CREATE TABLE document_revisions (
+      id TEXT PRIMARY KEY NOT NULL,
+      pipeline_id TEXT NOT NULL,
+      source_id TEXT NOT NULL,
+      file_id TEXT NOT NULL,
+      source_revision TEXT NOT NULL,
+      schema_version TEXT NOT NULL,
+      run_id TEXT NOT NULL UNIQUE,
+      owner_token TEXT NOT NULL,
+      lease_expires_at TEXT NOT NULL,
+      attempts INTEGER NOT NULL CHECK (attempts > 0),
+      status TEXT NOT NULL,
+      UNIQUE (pipeline_id, source_id, file_id, source_revision, schema_version)
+    )`,
+    `CREATE TABLE document_extraction_attempts (
+      revision_id TEXT NOT NULL REFERENCES document_revisions(id),
+      attempt INTEGER NOT NULL CHECK (attempt > 0),
+      provider_id TEXT NOT NULL,
+      provider_job_id TEXT,
+      status TEXT NOT NULL,
+      values_json TEXT,
+      evidence_json TEXT,
+      PRIMARY KEY (revision_id, attempt)
+    )`,
+    `CREATE TABLE document_review_decisions (
+      revision_id TEXT NOT NULL REFERENCES document_revisions(id),
+      review_version INTEGER NOT NULL,
+      reviewer_id TEXT NOT NULL,
+      action TEXT NOT NULL,
+      corrections_json TEXT,
+      decided_at TEXT NOT NULL,
+      PRIMARY KEY (revision_id, review_version)
+    )`,
+    `CREATE TABLE document_delivery_receipts (
+      revision_id TEXT NOT NULL REFERENCES document_revisions(id),
+      destination_id TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('pending', 'confirmed')),
+      attempts INTEGER NOT NULL CHECK (attempts > 0),
+      destination_reference TEXT,
+      PRIMARY KEY (revision_id, destination_id)
+    )`,
+  ],
+];
+
+export async function migrateRegistry(database: RegistryDatabase): Promise<void> {
+  await database.migrate(async tx => {
+    await tx.query(`CREATE TABLE IF NOT EXISTS document_registry_migrations (
+      version INTEGER PRIMARY KEY NOT NULL
+    )`);
+
+    const applied = await tx.query<{ version: number }>(
+      'SELECT version FROM document_registry_migrations ORDER BY version',
+    );
+    if (applied.length > migrations.length || applied.some(({ version }, index) => version !== index + 1)) {
+      throw new Error('Unsupported document registry migration history.');
+    }
+
+    for (let index = applied.length; index < migrations.length; index++) {
+      for (const statement of migrations[index]!) await tx.query(statement);
+      await tx.query('INSERT INTO document_registry_migrations (version) VALUES ($1)', [index + 1]);
+    }
+  });
+}

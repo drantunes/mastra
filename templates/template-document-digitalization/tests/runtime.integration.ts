@@ -1,0 +1,214 @@
+import assert from 'node:assert/strict';
+import { execFile as execFileCallback } from 'node:child_process';
+import { stat, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import type { DeliveryReceipt, RevisionClaim } from '../src/mastra/storage/registry.ts';
+
+const execFile = promisify(execFileCallback);
+const entry = fileURLToPath(new URL('./fixtures/start-runtime.ts', import.meta.url));
+
+async function scratch(test: TestContext, use: (directory: string) => Promise<void>) {
+  const directory = await mkdtemp(join(tmpdir(), 'document-storage-'));
+  test.after(() => rm(directory, { recursive: true, force: true }));
+  await use(directory);
+}
+
+async function start<T>(cwd: string, env: NodeJS.ProcessEnv, ...args: string[]): Promise<T> {
+  const { stdout } = await execFile(process.execPath, [entry, ...args], {
+    cwd,
+    env: { PATH: process.env.PATH, NODE_ENV: 'development', MASTRA_TELEMETRY_DISABLED: '1', ...env },
+    timeout: 60_000,
+  });
+  return JSON.parse(stdout.trim().split('\n').at(-1)!) as T;
+}
+
+function fileStorage(directory: string): NodeJS.ProcessEnv {
+  return { MASTRA_STORAGE_URL: pathToFileURL(join(directory, 'documents.db')).href };
+}
+
+async function startPostgres(directory: string) {
+  const data = join(directory, 'postgres');
+  const log = join(directory, 'postgres.log');
+  const commandEnv = { PATH: process.env.PATH, TMPDIR: directory, LC_ALL: 'C' };
+  const command = (name: string, args: string[]) => execFile(name, args, { env: commandEnv, timeout: 35_000 });
+
+  await command('initdb', ['-D', data, '--no-sync', '--auth=trust', '--username=document_test', '--encoding=UTF8']);
+  const quote = (path: string) => `'${path.replaceAll("'", "'\\''")}'`;
+  const serverOptions = [
+    '-D',
+    data,
+    '-l',
+    log,
+    '-w',
+    '-t',
+    '20',
+    '-o',
+    `-h '' -k ${quote(directory)} -c max_connections=24 -c shared_buffers=16MB`,
+  ];
+  await command('pg_ctl', [...serverOptions, 'start']);
+
+  const database = new URL('postgresql://document_test@localhost/postgres');
+  database.searchParams.set('host', directory);
+  return {
+    env: { DATABASE_PROVIDER: 'postgres', DATABASE_URL: database.href },
+    async restart() {
+      await command('pg_ctl', [...serverOptions, '-m', 'fast', 'restart']);
+    },
+    async stop() {
+      await command('pg_ctl', ['-D', data, '-w', '-m', 'fast', 'stop']);
+    },
+  };
+}
+
+test('registers_two_pipeline_profiles', async t => {
+  await scratch(t, async directory => {
+    const startResult = await start<{
+      pipelines: unknown[];
+      provider: string;
+      providerCalls: number;
+    }>(directory, fileStorage(directory), 'open');
+
+    assert.equal(startResult.provider, 'local');
+    assert.equal(startResult.providerCalls, 0);
+    assert.deepEqual(startResult.pipelines, [
+      {
+        id: 'maintenance',
+        enabled: true,
+        sourceId: 'service-desk',
+        version: '2026-10',
+        providerId: 'service-extraction',
+        destinationId: 'maintenance-archive',
+        acceptsMaintenance: true,
+        acceptsMeter: false,
+        extractionFields: ['ticket', 'equipment'],
+      },
+      {
+        id: 'metering',
+        enabled: false,
+        sourceId: 'field-reports',
+        version: '2026-11',
+        providerId: 'meter-extraction',
+        destinationId: 'meter-archive',
+        acceptsMaintenance: false,
+        acceptsMeter: true,
+        extractionFields: ['readings'],
+      },
+    ]);
+  });
+});
+
+test('reopens_runtime_and_registry_on_both_drivers', { timeout: 150_000 }, async t => {
+  for (const provider of ['local', 'postgres']) {
+    await t.test(provider, async driver => {
+      await scratch(driver, async directory => {
+        const postgres = provider === 'postgres' ? await startPostgres(directory) : undefined;
+        try {
+          const env = postgres?.env ?? fileStorage(directory);
+          type Claimed = { claim: RevisionClaim; acquired: boolean; receiptAcquired: boolean; status?: string };
+          const workers = await Promise.allSettled(
+            ['left', 'right'].map(worker => start<Claimed>(directory, env, 'claim', worker)),
+          );
+          const results = workers.map(result => {
+            if (result.status === 'rejected') throw result.reason;
+            return result.value;
+          });
+          const [winner] = results.filter(result => result.acquired);
+          assert.ok(winner);
+          assert.equal(results.filter(result => result.acquired).length, 1);
+          assert.equal(results.filter(result => result.receiptAcquired).length, 1);
+          for (const attempt of results) assert.deepEqual(attempt.claim, winner.claim);
+          assert.equal(winner.status, 'suspended');
+          assert.equal(winner.claim.attempts, 1);
+          assert.equal(winner.claim.sourceRevision, 'file-v1');
+          assert.equal(winner.claim.status, 'discovered');
+
+          await postgres?.restart();
+          const restarted = await start<{
+            claim: RevisionClaim;
+            receipt: DeliveryReceipt;
+            staleConfirmation?: DeliveryReceipt;
+            savedRun: { status: string; steps: { review: { suspendPayload: unknown } } };
+            resumed: { status: string; result: unknown };
+            versions: { version: number }[];
+            provider: string;
+          }>(directory, env, 'read');
+
+          assert.equal(restarted.provider, provider);
+          assert.deepEqual(restarted.claim, winner.claim);
+          assert.deepEqual(restarted.versions, [{ version: 1 }]);
+          assert.equal(restarted.savedRun.status, 'suspended');
+          assert.deepEqual(restarted.savedRun.steps.review.suspendPayload, { revisionId: winner.claim.id });
+          assert.equal(restarted.resumed.status, 'success');
+          assert.deepEqual(restarted.resumed.result, { revisionId: winner.claim.id });
+          assert.deepEqual(restarted.receipt, {
+            revisionId: winner.claim.id,
+            destinationId: 'maintenance-archive',
+            status: 'confirmed',
+            attempts: 1,
+            destinationReference: 'maintenance/repair-203.json',
+          });
+          assert.equal(restarted.staleConfirmation, undefined);
+        } finally {
+          await postgres?.stop();
+        }
+      });
+    });
+  }
+});
+
+test('rejects_ambiguous_storage_before_dispatch', async t => {
+  await scratch(t, async directory => {
+    const result = await start<{ error: string; providerCalls: number }>(
+      directory,
+      {
+        ...fileStorage(directory),
+        DATABASE_URL: 'postgres://document-test:local-password@db.invalid/document-test',
+        TURSO_DATABASE_URL: 'libsql://db.invalid',
+        TURSO_AUTH_TOKEN: 'local-turso-token',
+      },
+      'reject',
+    );
+
+    assert.deepEqual(result, {
+      error: 'Both Turso and PostgreSQL are configured. Set DATABASE_PROVIDER explicitly.',
+      providerCalls: 0,
+    });
+    await assert.rejects(stat(join(directory, 'documents.db')), { code: 'ENOENT' });
+  });
+});
+
+test('rejects_unsupported_extraction_schema', async t => {
+  const invalidSchemas = [
+    ['unsupported', /#\/properties\/equipment\/properties\/installedAt\/format uses an unsupported keyword/],
+    [
+      'invalid-pattern',
+      /#\/properties\/equipment\/properties\/serialNumber\/pattern has invalid regular expression syntax/,
+    ],
+    ['invalid-enum', /#\/properties\/equipment\/properties\/serialNumber\/enum\/0 conflicts with minLength/],
+  ] as const;
+
+  for (const [profile, diagnostic] of invalidSchemas) {
+    await t.test(profile, async caseTest => {
+      await scratch(caseTest, async directory => {
+        const result = await start<{ error: string | null; providerCalls: number }>(
+          directory,
+          {
+            ...fileStorage(directory),
+            TEST_PROFILE: profile,
+          },
+          'reject',
+        );
+
+        assert.equal(result.providerCalls, 0);
+        await assert.rejects(stat(join(directory, 'documents.db')), { code: 'ENOENT' });
+        assert.ok(result.error);
+        assert.match(result.error, /Pipeline "maintenance" is incompatible with provider "service-extraction"/);
+        assert.match(result.error, diagnostic);
+      });
+    });
+  }
+});

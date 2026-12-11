@@ -353,3 +353,65 @@ for (const backend of ['libsql', 'postgres'] as const) {
     assert.equal((statusState.incidents[0] as any).data.count, 5);
   });
 }
+
+test('daily polling covers missed hours and resumes the committed page with a new owner', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'daily-poll-'));
+  const url = 'file:' + join(root, 'poll.db');
+  let db = createFactoryStorage({ provider: 'local', url });
+  t.after(() => db.close());
+  let store = new IntakeStorage(db);
+  const connection = connectionSchema.parse({
+    id: 'daily',
+    orgId: 'local',
+    provider: 'sentry',
+    installation: 'installation',
+    mode: 'poll',
+    secretEnv: 'UNUSED',
+    projects: ['checkout'],
+    applications: [],
+    polling: { origin: 'https://de.sentry.io', organization: 'demo', tokenEnv: 'TOKEN', interval: 'day' },
+  });
+  await store.init([connection]);
+  await store.ensurePollQuota('daily');
+  const now = t.mock.method(Date, 'now', () => Date.parse('2026-01-01T00:00:00Z'));
+  const claim = async () => {
+    const value = await store.claimPoll(connection, 'worker', 'daily');
+    assert.ok(value);
+    return value;
+  };
+  const first = await claim();
+  await store.completePoll(first, []);
+  const target = Date.parse(first.state.windowEnd!) + 86400000;
+  now.mock.mockImplementation(() => target);
+  const occurrence = { ...signal('midday'), observedAt: new Date(target - 43200000).toISOString() };
+  let watermark = first.state.windowEnd!;
+  let restarted = false;
+  for (let windows = 0; Date.parse(watermark) < target; windows++) {
+    assert.ok(windows < 30);
+    let current = await claim();
+    const { windowStart, windowEnd } = current.state;
+    assert.ok(Date.parse(windowStart!) <= Date.parse(watermark), 'continuous coverage');
+    assert.ok(Date.parse(windowEnd!) - Date.parse(windowStart!) <= 3600000);
+    if (windowStart! <= occurrence.observedAt && occurrence.observedAt <= windowEnd! && !restarted) {
+      await store.completePoll(current, [occurrence], 'next');
+      const interrupted = await claim();
+      await store.pause(connection, true);
+      await store.pause(connection, false);
+      await db.close();
+      db = createFactoryStorage({ provider: 'local', url });
+      store = new IntakeStorage(db);
+      await store.init([connection]);
+      current = await claim();
+      assert.equal(current.state.cursor, 'next');
+      assert.equal(await store.completePoll(interrupted, [], 'obsolete'), false);
+      await store.failPoll(interrupted, 'unavailable');
+      await store.releasePoll(interrupted);
+      restarted = true;
+      assert.equal(await store.completePoll(current, [occurrence]), true);
+    } else assert.equal(await store.completePoll(current, []), true);
+    watermark = (await store.pollSchedule(connection))!.watermark!;
+  }
+  assert.ok(restarted);
+  assert.equal((await store.snapshot('daily')).occurrences.length, 1);
+  assert.equal(await store.claimPoll(connection, 'worker', 'daily'), undefined);
+});

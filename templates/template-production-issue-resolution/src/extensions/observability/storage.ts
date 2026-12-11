@@ -131,6 +131,8 @@ export type PollState = {
   windowStart?: string;
   windowEnd?: string;
   watermark?: string;
+  catchUpThrough?: string;
+  lastRetentionGap?: { start: string; end: string; reason: 'provider_retention' };
   pages: number;
   backlog: boolean;
   health: 'configured' | 'healthy' | 'throttled' | 'denied' | 'unavailable' | 'invalid' | 'expired';
@@ -658,9 +660,11 @@ export class IntakeStorage {
       state.token = randomUUID();
       state.leaseUntil = now + settings.leaseMs;
       if (!state.windowEnd) {
-        state.windowEnd = new Date(now).toISOString();
-        state.windowStart = new Date(
-          Math.max(now - settings.lookbackMs, state.watermark ? Date.parse(state.watermark) - settings.overlapMs : 0),
+        state.catchUpThrough ??= new Date(now).toISOString();
+        const start = state.watermark ? Date.parse(state.watermark) - settings.overlapMs : now - settings.lookbackMs;
+        state.windowStart = new Date(start).toISOString();
+        state.windowEnd = new Date(
+          Math.min(Date.parse(state.catchUpThrough), start + settings.lookbackMs),
         ).toISOString();
         state.pages = 0;
       }
@@ -674,7 +678,12 @@ export class IntakeStorage {
     if (!state || state.token !== claim.state.token || state.leaseUntil <= Date.now()) return;
     return state;
   }
-  async completePoll(claim: PollClaim, signals: Signal[], nextCursor?: string): Promise<boolean> {
+  async completePoll(
+    claim: PollClaim,
+    signals: Signal[],
+    nextCursor?: string,
+    retainedFrom?: string,
+  ): Promise<boolean> {
     return this.transaction(claim.connection.id, async (ops, guard) => {
       const state = await this.currentPoll(ops, guard, claim);
       if (!state) return false;
@@ -697,6 +706,20 @@ export class IntakeStorage {
         );
       }
       if (state.leaseUntil <= Date.now()) throw new Error('Poll lease expired before page commit');
+      if (retainedFrom) {
+        const cutoff = Date.parse(retainedFrom);
+        if (!Number.isFinite(cutoff)) throw new Error('Invalid provider retention boundary');
+        const start = state.windowStart!;
+        const end = new Date(Math.min(cutoff, Date.parse(state.windowEnd!))).toISOString();
+        if (end > start) {
+          const previous = state.lastRetentionGap;
+          state.lastRetentionGap = {
+            start: previous && previous.end >= start ? previous.start : start,
+            end: previous && previous.end > end ? previous.end : end,
+            reason: 'provider_retention',
+          };
+        }
+      }
       state.pages++;
       state.cursor = nextCursor;
       state.backlog = Boolean(nextCursor);
@@ -708,10 +731,12 @@ export class IntakeStorage {
       state.token = undefined;
       if (!nextCursor) {
         state.watermark = state.windowEnd;
+        state.backlog = Boolean(state.catchUpThrough && state.watermark! < state.catchUpThrough);
+        if (!state.backlog) state.catchUpThrough = undefined;
         state.windowStart = undefined;
         state.windowEnd = undefined;
       }
-      state.nextDue = nextCursor ? Date.now() : Date.now() + claim.connection.polling!.interval;
+      state.nextDue = state.backlog ? Date.now() : Date.now() + claim.connection.polling!.interval;
       await ops.updateMany(tables.polls, { id: claim.connection.id }, { data: state });
       return true;
     });
@@ -1057,6 +1082,17 @@ export class IntakeStorage {
     await this.transaction(connection.id, async (ops, guard) => {
       if (guard.configuration !== configurationIdentity(connection))
         throw new Error('Connection configuration changed');
+      if (paused && connection.mode !== 'webhook') {
+        const poll = await ops.findOne<Row<PollState>>(tables.polls, { id: connection.id });
+        if (poll)
+          await ops.updateMany(
+            tables.polls,
+            { id: connection.id },
+            {
+              data: { ...poll.data, token: undefined, owner: undefined, leaseUntil: 0 },
+            },
+          );
+      }
       guard.paused = paused;
       await ops.updateMany(tables.guards, { id: connection.id }, { data: guard });
       for (const row of await ops.findMany<Row<Incident>>(tables.incidents, { connection: connection.id })) {

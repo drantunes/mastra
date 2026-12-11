@@ -77,7 +77,7 @@ export type PollRequest = {
   limit: number;
   signal: AbortSignal;
 };
-export type PollPage = { signals: Signal[]; nextCursor?: string };
+export type PollPage = { signals: Signal[]; nextCursor?: string; retainedFrom?: string };
 export class ProviderReadError extends Error {
   readonly status: 'denied' | 'unavailable' | 'throttled' | 'invalid' | 'expired';
   readonly retryAt?: number;

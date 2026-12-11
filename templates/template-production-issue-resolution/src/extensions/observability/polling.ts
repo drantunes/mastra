@@ -105,7 +105,7 @@ export class PollingWorker extends MastraWorker {
           signal: this.abort.signal,
         });
         if (!this.abort.signal.aborted && this.running)
-          await this.store.completePoll(claim, page.signals, page.nextCursor);
+          await this.store.completePoll(claim, page.signals, page.nextCursor, page.retainedFrom);
         else if (this.running) await this.store.failPoll(claim, 'unavailable');
       } catch (error) {
         if (this.running)

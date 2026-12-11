@@ -1444,6 +1444,13 @@ test('metric periods and delayed reads preserve the current investigation', { ti
   });
   const incident = await runtime.deliver('measurement', 'sentry', {
     references: [{ kind: 'issue', id: 'measurement' }],
+    metric: {
+      measure: 'count()',
+      current: 10,
+      baseline: 3,
+      windowStart: '2026-01-01T00:00:00Z',
+      windowEnd: '2026-01-01T00:05:00Z',
+    },
   });
   const session = await runtime.bind(incident.card);
   for (const [current, baseline, expected] of [
@@ -1451,17 +1458,26 @@ test('metric periods and delayed reads preserve the current investigation', { ti
     [8, null, 'available'],
     [null, 3, 'available'],
     [8, 3, 'available'],
+    [8, 'count', 'available'],
     [8, 'denied', 'denied'],
   ] as const) {
     let reads = 0;
     wire.handle(request => {
       const value = reads++ === 0 ? current : baseline;
       if (value === 'denied') return json(request.response, {}, {}, 403);
-      json(request.response, { data: value === null ? [] : [{ 'p95(span.duration)': value }] });
+      const row = value === 'count' ? { 'count()': 7 } : { 'p95(span.duration)': value };
+      json(request.response, { data: value === null ? [] : [row] });
     });
     const metric = await session.call('observability_evidence', { kind: 'metrics' });
     assert.equal(metric.status, expected);
-    assert.equal(metric.findings.length, Number(current !== null) + Number(typeof baseline === 'number'));
+    assert.equal(
+      metric.findings.length,
+      Number(current !== null) + Number(typeof baseline === 'number' || baseline === 'count'),
+    );
+    assert.equal(
+      metric.uncertainty.includes('Comparable aggregates'),
+      current !== null && typeof baseline === 'number',
+    );
     assert.equal(reads, 2);
   }
   const held = new Promise<WireRequest>(resolve => wire.handle(request => resolve(request)));

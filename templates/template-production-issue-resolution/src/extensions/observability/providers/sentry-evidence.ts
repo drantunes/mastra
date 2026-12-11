@@ -47,7 +47,7 @@ function readStatus(code: number): Evidence['status'] {
   if (code === 404 || code === 410) return 'expired';
   return code === 400 ? 'unsupported' : 'unavailable';
 }
-function metricValues(value: unknown, period: string) {
+function metricValues(value: unknown) {
   const rows = object(value).data;
   if (!Array.isArray(rows)) return [];
   return rows.slice(0, 10).flatMap(row =>
@@ -55,7 +55,7 @@ function metricValues(value: unknown, period: string) {
       const measure = object(row)[field];
       return (typeof measure === 'number' || (typeof measure === 'string' && measure.trim())) &&
         Number.isFinite(Number(measure))
-        ? [period + ' window ' + field + ': ' + Number(measure)]
+        ? [{ field, value: Number(measure) }]
         : [];
     }),
   );
@@ -241,20 +241,26 @@ export async function readSentryEvidence({
       baseline.set('end', new Date(start).toISOString());
       const url = new URL(path, settings.origin);
       url.search = baseline.toString();
-      const prior = await readJson(url, settings.token, signal);
-      const current = metricValues(response.value, 'current');
-      const previous = metricValues(prior.value, 'baseline');
-      const findings = [...current, ...previous];
+      const current = metricValues(response.value);
+      const findings = current.map(item => 'current window ' + item.field + ': ' + item.value);
+      let prior;
+      try {
+        prior = await readJson(url, settings.token, signal);
+      } catch {
+        return result('unavailable', 'Baseline read failed. No measured comparison.', findings);
+      }
       if (prior.status !== 200)
         return result(readStatus(prior.status), 'Baseline read failed. No measured comparison.', findings);
-      const metric = incident.signal.metric;
-      if (metric?.current !== undefined) findings.push('Normalized current: ' + metric.current);
-      if (metric?.baseline !== undefined) findings.push('Normalized baseline: ' + metric.baseline);
+      const previous = metricValues(prior.value);
+      findings.push(...previous.map(item => 'baseline window ' + item.field + ': ' + item.value));
+      const matching = [
+        ...new Set(current.filter(item => previous.some(other => other.field === item.field)).map(item => item.field)),
+      ];
       return result(
         findings.length ? 'available' : 'empty',
-        current.length && previous.length
-          ? 'Compare matching aggregates across the two periods, accounting for sampling.'
-          : 'Current or baseline observations are missing. No measured comparison.',
+        matching.length
+          ? 'Comparable aggregates across both periods: ' + matching.join(', ') + '. Account for sampling.'
+          : 'No matching observations across the two periods. No measured comparison.',
         findings,
       );
     }

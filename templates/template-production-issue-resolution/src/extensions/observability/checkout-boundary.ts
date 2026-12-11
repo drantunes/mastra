@@ -94,22 +94,19 @@ if (operation === 'write') {
 
 /** Page after redaction, inside the sandbox, so retained stdout cannot lose part of a hunk or secret. */
 export const checkoutDiffScript = `${pageSource}
-const [app, base, file, offset, operation] = process.argv.slice(1);
-const { execFileSync } = require('node:child_process');
+const [app, base, head, file, offset, operation] = process.argv.slice(1);
+const { execFileSync, spawnSync } = require('node:child_process');
 const prefix = app === '.' ? '' : app.replace(/^\\.\\//, '').replace(/\\/$/, '') + '/';
 const target = prefix + file;
 const args = ['--no-pager', 'diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--no-color',
-  ...(operation === 'changes' ? ['--name-status'] : []), base ? base + '...HEAD' : 'HEAD', '--', ':(top,literal)' + target];
+  ...(operation === 'changes' ? ['--name-status'] : []), ...(base ? [base, head] : ['HEAD']), '--', ':(top,literal)' + target];
 // Use the same exclusions as scoped file reads, including paths newly added by a repair.
 for (const pattern of ['**/.*','**/.*/**','**/node_modules','**/node_modules/**','**/credentials','**/credentials/**','**/secrets','**/secrets/**']) {
   args.push(':(top,exclude,glob,icase)' + pattern);
 }
-if (base) {
-  const ancestor = require('node:child_process').spawnSync('git', ['merge-base',base,'HEAD'],{encoding:'utf8'});
-  if (ancestor.status !== 0) {
-    process.stdout.write(JSON.stringify({unavailable:'history'}));
-    process.exit(0);
-  }
+if (base && spawnSync('git', ['merge-base', '--is-ancestor', base, head]).status !== 0) {
+  process.stdout.write(JSON.stringify({unavailable:'history'}));
+  process.exit(0);
 }
 let diff;
 try { diff = execFileSync('git', args, { encoding: 'utf8', maxBuffer: 1024*1024, stdio: ['ignore','pipe','pipe'] }); }

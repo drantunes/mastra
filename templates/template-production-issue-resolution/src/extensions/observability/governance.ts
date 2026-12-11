@@ -1,4 +1,4 @@
-import { comparisonBase, publishedPatch } from './review-diff.ts';
+import { comparisonBase, mappedComparisonTarget, publishedPatch, type Run } from './review-diff.ts';
 import { preserveInputHistoryOrder } from './thread-history.ts';
 import { memoryDiagnostics, readOomKills, verificationCpu, verificationFailure } from './verification-failure.ts';
 import { z } from 'zod';
@@ -433,6 +433,7 @@ export class ObservabilityGovernance {
                         input.reviewedHeadSha?.toLowerCase() !== report.verification.commit.toLowerCase()
                       )
                         throw new Error('Review must cover the verified commit');
+                      if (input.verdict === 'approve') await this.verifyHead(current, execution, true);
                     }
                     if (name.startsWith('source_control_')) {
                       if (
@@ -441,7 +442,7 @@ export class ObservabilityGovernance {
                         input.workItem
                       )
                         throw new Error('Source-control target denied');
-                      await this.verifyHead(current, execution);
+                      await this.verifyHead(current, execution, name === 'source_control_create_change_request');
                       if (
                         name === 'source_control_create_change_request' &&
                         (await this.report(current)).reviewApproval?.bindingId !== current.binding.id
@@ -669,7 +670,7 @@ export class ObservabilityGovernance {
       throw new Error('The open change request must match the verified branch, base and commit');
     return { url, headSha: head, existing: true };
   }
-  private async verifyHead(bound: Bound, execution: ToolExecutionContext) {
+  private async verifyHead(bound: Bound, execution: ToolExecutionContext, requireComparison = false) {
     if (!(await this.buildAuthorized(bound))) throw new Error('Human build authorization required');
     const report = await this.report(bound);
     const { run } = await this.sandbox(bound, execution);
@@ -677,7 +678,52 @@ export class ObservabilityGovernance {
     const dirty = await run('git', ['status', '--porcelain']);
     if (!report.verification || report.verification.commit !== head || dirty)
       throw new Error('Verify the final clean commit before publishing');
+    if (requireComparison) {
+      await this.comparisonFor(bound, head, run, 'review');
+      if (head !== (await run('git', ['rev-parse', 'HEAD'])) || (await run('git', ['status', '--porcelain'])))
+        throw new Error('Reviewed commit changed');
+    }
     return head;
+  }
+  private async comparisonFor(bound: Bound, head: string, run: Run, mode: 'patch' | 'building' | 'review') {
+    const app = bound.incident.application!;
+    const access = () => repositoryAccess(this.context!, this.github, app);
+    const currentReport = (current: Investigation | undefined) => {
+      if (
+        !current ||
+        current.version !== bound.incident.version ||
+        current.workItemId !== bound.card.id ||
+        (bound.card.stages[0] === 'review' && current.verification?.commit !== head)
+      )
+        throw new Error('Current bound investigation required');
+      return current;
+    };
+    let report = currentReport(await this.store.investigation(bound.incident.id));
+    if (!report.comparisonBase && !report.comparisonTarget) {
+      // Older verification receipts may have retained an unchecked provider release.
+      const target = await mappedComparisonTarget(app, run, access);
+      report = await this.store.updateInvestigation(bound.connection, bound.incident.id, current => {
+        const latest = currentReport(current);
+        const value = { ...latest, comparisonTarget: latest.comparisonTarget ?? target };
+        return { value, result: value };
+      });
+    }
+    const pinned = report.comparisonBase;
+    if (pinned && mode === 'patch') return pinned;
+    // A successful Building check permits push even when the work SHA is still private.
+    // Review can resolve the divergence against the same target after publication.
+    const allowPending = mode === 'building';
+    const reference = { commit: pinned ?? report.comparisonTarget!, pinned: Boolean(pinned) };
+    const base = await comparisonBase(app, head, reference, run, access, allowPending);
+    if (!base || pinned) return base;
+    const savedBase = await this.store.updateInvestigation(bound.connection, bound.incident.id, current => {
+      const latest = currentReport(current);
+      const selected = latest.comparisonBase ?? base;
+      return { value: { ...latest, comparisonBase: selected }, result: selected };
+    });
+    if (mode !== 'patch' && savedBase !== base)
+      return comparisonBase(app, head, { commit: savedBase, pinned: true }, run, access, allowPending);
+    return savedBase;
   }
   tools(requestContext: RequestContext): IntegrationTools {
     const resolve = async (execution: ToolExecutionContext | undefined, name: string) => {
@@ -810,50 +856,33 @@ export class ObservabilityGovernance {
           if (input.operation === 'diff' || input.operation === 'changes') {
             const review = bound.card.stages[0] === 'review';
             const committed = review || input.range === 'committed';
-            if (review) await this.verifyHead(bound, execution);
+            if (!committed) await this.report(bound);
             scopedRepositoryPath(app, input.path);
             const access = () => repositoryAccess(this.context!, this.github, app);
-            const report = await this.report(bound);
-            let base = committed
-              ? await comparisonBase(app, report.verification?.base, bound.incident.signal.release, run, access)
-              : '';
-            if (review && report.verification && !report.verification.base) {
-              base = await this.store.updateInvestigation(bound.connection, bound.incident.id, current => {
-                if (
-                  !current?.verification ||
-                  current.version !== bound.incident.version ||
-                  current.verification.commit !== report.verification?.commit
-                )
-                  throw new Error('Verified report changed');
-                const pinned = current.verification.base ?? base;
-                return {
-                  value: { ...current, verification: { ...current.verification, base: pinned } },
-                  result: pinned,
-                };
-              });
-            }
+            const head = review
+              ? await this.verifyHead(bound, execution)
+              : committed
+                ? await run('git', ['rev-parse', 'HEAD'])
+                : '';
+            const base = committed ? ((await this.comparisonFor(bound, head, run, 'patch')) ?? '') : '';
+            if (committed && !base) throw new Error('Comparison base history is unavailable');
             const patch = JSON.parse(
               await run('node', [
                 '-e',
                 checkoutDiffScript,
                 app.path,
                 base,
+                head,
                 input.path,
                 String(input.offset ?? 0),
                 input.operation,
               ]),
             );
             if (!patch.unavailable) return patch;
-            if (patch.unavailable === 'history' && review) {
-              const head = await this.verifyHead(bound, execution);
-              return publishedPatch(app, base, head, await access(), input.operation, input.path, input.offset ?? 0);
-            }
+            if (patch.unavailable === 'history')
+              return publishedPatch(app, base, head, access, input.operation, input.path, input.offset ?? 0);
             if (patch.unavailable === 'size') throw new Error('Scoped patch exceeds the size limit; select a file');
-            throw new Error(
-              patch.unavailable === 'history'
-                ? 'Comparison base history is unavailable in this checkout'
-                : 'Git could not read the scoped patch',
-            );
+            throw new Error('Git could not read the scoped patch');
           }
           if (input.operation === 'commit') {
             if (!input.files?.length || !input.message)
@@ -907,25 +936,18 @@ export class ObservabilityGovernance {
           for (const command of commands) await run(command.command, command.args, true, [], true);
           if (head !== (await run('git', ['rev-parse', 'HEAD'])) || (await run('git', ['status', '--porcelain'])))
             throw new Error('Verification changed the tested checkout');
+          await this.comparisonFor(bound, head, run, review ? 'review' : 'building');
           if (review) {
             if (head !== (await this.verifyHead(bound, execution))) throw new Error('Reviewed commit changed');
             return { verified: true, commit: head, next: 'Review this commit and record the native verdict.' };
           }
-          const app = bound.incident.application!;
-          const base = await comparisonBase(
-            app,
-            (await this.report(bound)).verification?.base,
-            bound.incident.signal.release,
-            run,
-            () => repositoryAccess(this.context!, this.github, app),
-          );
           await this.store.updateInvestigation(bound.connection, bound.incident.id, current => {
-            if (!current || current.version !== bound.incident.version) throw new Error('Current report required');
+            if (!current || current.version !== bound.incident.version || current.workItemId !== bound.card.id)
+              throw new Error('Current bound investigation required');
             return {
               value: {
                 ...current,
                 verification: {
-                  base: current.verification?.base ?? base,
                   bindingId: bound.binding.id,
                   commit: head,
                   commands: commands.map(command => [command.command, ...command.args].join(' ')),

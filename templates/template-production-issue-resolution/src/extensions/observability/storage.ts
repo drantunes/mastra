@@ -110,7 +110,9 @@ export type Investigation = {
   evidence?: { bindingId: string; citations: string[]; statuses: string[] };
   capabilityStatuses?: Record<string, string>;
   issue?: { status: 'intent' | 'ambiguous' | 'complete'; marker: string; url?: string; number?: number };
-  verification?: { bindingId: string; commit: string; commands: string[]; base?: string };
+  comparisonTarget?: string;
+  comparisonBase?: string;
+  verification?: { bindingId: string; commit: string; commands: string[] };
   reviewApproval?: { bindingId: string; commit: string };
   changeRequest?: { url: string; commit: string; reviewBindingId?: string };
 };

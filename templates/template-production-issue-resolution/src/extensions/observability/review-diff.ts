@@ -4,23 +4,19 @@ import { redactSensitiveText } from './contracts.ts';
 import { githubRequest, scopedRepositoryPath } from './repository.ts';
 
 const sha = /^[a-f0-9]{40}$/i;
-type Run = (command: string, args: string[]) => Promise<string>;
+export type Run = (command: string, args: string[]) => Promise<string>;
+type Access = () => Promise<string>;
+const commitId = (value: unknown) => (typeof value === 'string' && sha.test(value) ? value.toLowerCase() : undefined);
 
-/** Keep the incident release when it identifies a commit. Older verified repairs
- * may predate storage of the comparison base. Branch names resolve only once. */
-export async function comparisonBase(
-  app: Application,
-  stored: string | undefined,
-  release: string | undefined,
-  run: Run,
-  access: () => Promise<string>,
-) {
-  if (stored && sha.test(stored)) return stored.toLowerCase();
-  if (release && sha.test(release)) return release.toLowerCase();
-  let base: string;
+export async function mappedComparisonTarget(app: Application, run: Run, access: Access) {
+  const targetRef = 'refs/heads/' + app.branch;
+  let target: string | undefined;
   try {
-    base = await run('git', ['rev-parse', '--verify', 'refs/remotes/origin/' + app.branch + '^{commit}']);
+    target = commitId(await run('git', ['show-ref', '--verify', '--hash', 'refs/remotes/origin/' + app.branch]));
   } catch {
+    // A single-branch clone may have no remote-tracking ref for the target.
+  }
+  if (!target) {
     const data = await githubRequest(
       await access(),
       '/repos/' +
@@ -28,12 +24,69 @@ export async function comparisonBase(
         '/git/ref/heads/' +
         app.branch.split('/').map(encodeURIComponent).join('/'),
     );
-    if (data?.ref !== 'refs/heads/' + app.branch || data?.object?.type !== 'commit')
-      throw new Error('Mapped base branch unavailable');
-    base = data.object.sha;
+    if (data?.ref !== targetRef || data?.object?.type !== 'commit') throw new Error('Mapped base branch unavailable');
+    target = commitId(data.object.sha);
   }
-  if (!sha.test(base)) throw new Error('Mapped base commit unavailable');
-  return base.toLowerCase();
+  if (!target) throw new Error('Mapped base commit unavailable');
+  return target;
+}
+
+async function localMergeBase(reference: string, head: string, run: Run) {
+  let ancestors: string[] = [];
+  try {
+    ancestors = (await run('git', ['merge-base', '--all', reference, head])).split('\n');
+  } catch {
+    // Local history may be absent or disjoint. Check for complete history below.
+  }
+  if (ancestors.length > 1) throw new Error('Mapped target branch has more than one merge base');
+  const base = commitId(ancestors[0]);
+  // An endpoint known to be an ancestor is conclusive even in a shallow clone.
+  if (base === reference || base === head) return base;
+  if ((await run('git', ['rev-parse', '--is-shallow-repository'])) !== 'false') return undefined;
+  if (base) return base;
+  try {
+    await run('git', ['cat-file', '-e', reference + '^{commit}']);
+  } catch {
+    return undefined;
+  }
+  return null; // Both commits are present in complete, disjoint histories.
+}
+
+async function publishedComparison(app: Application, base: string, head: string, access: Access, allowPending = false) {
+  let data;
+  try {
+    data = await githubRequest(
+      await access(),
+      '/repos/' + githubRepository(app.repository) + '/compare/' + base + '...' + head + '?page=1&per_page=1',
+    );
+  } catch {
+    if (allowPending) return undefined;
+    throw new Error('Comparison base history is unavailable in this checkout or the mapped repository');
+  }
+  const mergeBase = commitId(data?.merge_base_commit?.sha);
+  if (commitId(data?.base_commit?.sha) !== base || !mergeBase)
+    throw new Error('Published comparison history unavailable');
+  return { mergeBase, files: data.files };
+}
+
+/** Resolve the divergence from the mapped target, or validate an already pinned base. */
+export async function comparisonBase(
+  app: Application,
+  head: string,
+  reference: { commit: string; pinned: boolean },
+  run: Run,
+  access: Access,
+  allowPending: boolean,
+) {
+  if (!commitId(reference.commit) || !commitId(head)) throw new Error('Comparison requires commit identifiers');
+  let base = await localMergeBase(reference.commit, head, run);
+  if (base === undefined)
+    base = (await publishedComparison(app, reference.commit, head, access, allowPending))?.mergeBase;
+  if (base === undefined) return undefined;
+  if (reference.pinned && base !== reference.commit)
+    throw new Error('The work commit does not descend from the pinned comparison base');
+  if (base === null) throw new Error('Mapped target and work commit have no common ancestor');
+  return base;
 }
 
 function visible(app: Application, name: string) {
@@ -54,23 +107,21 @@ export async function publishedPatch(
   app: Application,
   base: string,
   head: string,
-  token: string,
+  access: Access,
   operation: 'changes' | 'diff',
   path: string,
   offset: number,
 ) {
-  if (!sha.test(base) || !sha.test(head)) throw new Error('Comparison requires commit identifiers');
-  const data = await githubRequest(
-    token,
-    '/repos/' + githubRepository(app.repository) + '/compare/' + base + '...' + head + '?page=1&per_page=1',
-  );
-  if (data.base_commit?.sha !== base || !sha.test(data.merge_base_commit?.sha || '') || !Array.isArray(data.files))
+  if (!commitId(base) || !commitId(head)) throw new Error('Comparison requires commit identifiers');
+  const comparison = await publishedComparison(app, base, head, access);
+  if (!comparison || comparison.mergeBase !== base || !Array.isArray(comparison.files))
     throw new Error('Published comparison history unavailable');
+  const files = comparison.files;
   // The compare endpoint returns at most 300 files, even when paginating commits.
-  if (data.files.length >= 300) throw new Error('Published comparison reaches the provider file limit');
+  if (files.length >= 300) throw new Error('Published comparison reaches the provider file limit');
   const selected = path && scopedRepositoryPath(app, path);
   const parts: string[] = [];
-  for (const file of data.files) {
+  for (const file of files) {
     const current = typeof file.filename === 'string' && visible(app, file.filename);
     const previous = typeof file.previous_filename === 'string' && visible(app, file.previous_filename);
     if (!current && !previous) continue;

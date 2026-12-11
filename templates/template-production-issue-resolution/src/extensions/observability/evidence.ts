@@ -62,6 +62,24 @@ function object(value: unknown): Record<string, any> {
 function quote(value: string) {
   return `"${value.replace(/[\\"\r\n]/g, '')}"`;
 }
+function readStatus(code: number): Evidence['status'] {
+  if (code === 401 || code === 403) return 'denied';
+  if (code === 404 || code === 410) return 'expired';
+  return code === 400 ? 'unsupported' : 'unavailable';
+}
+function metricValues(value: unknown, period: string) {
+  const rows = object(value).data;
+  if (!Array.isArray(rows)) return [];
+  return rows.slice(0, 10).flatMap(row =>
+    ['count()', 'p95(span.duration)'].flatMap(field => {
+      const measure = object(row)[field];
+      return (typeof measure === 'number' || (typeof measure === 'string' && measure.trim())) &&
+        Number.isFinite(Number(measure))
+        ? [period + ' window ' + field + ': ' + Number(measure)]
+        : [];
+    }),
+  );
+}
 function selected(value: unknown, kind: EvidenceKind): string[] {
   const data = object(value);
   const rows = Array.isArray(value) ? value : Array.isArray(data.data) ? data.data : [value];
@@ -246,32 +264,35 @@ export async function collectEvidence(
       // Require a matching trace identity even if a provider ignores its query.
       response.value = rows.filter((row: any) => String(row.trace || row['trace.id'] || row.trace_id || '') === trace);
     }
-    const findings = selected(response.value, kind);
     if (kind === 'metrics' && query) {
-      const start = Date.parse(query.get('start')!);
       const end = Date.parse(query.get('end')!);
+      const start = Date.parse(query.get('start')!);
       const baseline = new URLSearchParams(query);
       baseline.set('start', new Date(start - (end - start)).toISOString());
       baseline.set('end', new Date(start).toISOString());
       const url = new URL(path, settings.origin);
       url.search = baseline.toString();
       const prior = await readJson(url, env[settings.tokenEnv]!);
-      const previous = prior.status === 200 ? selected(prior.value, kind) : [];
-      findings.push(...previous.map(finding => `baseline window: ${finding}`));
-      if (!previous.length)
-        findings.push('Baseline provider observations unavailable or empty; no measured regression conclusion.');
-    }
-    if (kind === 'metrics' && incident.signal.metric) {
+      const current = metricValues(response.value, 'current');
+      const previous = metricValues(prior.value, 'baseline');
+      const findings = [...current, ...previous];
+      if (prior.status !== 200)
+        return result(readStatus(prior.status), 'Baseline read failed. No measured comparison.', findings);
       const metric = incident.signal.metric;
-      findings.push(
-        `normalized current: ${metric.current ?? 'unknown'}; baseline: ${metric.baseline ?? 'unknown'}; samples: ${metric.sampleCount ?? 'unknown'}`,
+      if (metric?.current !== undefined) findings.push('Normalized current: ' + metric.current);
+      if (metric?.baseline !== undefined) findings.push('Normalized baseline: ' + metric.baseline);
+      return result(
+        findings.length ? 'available' : 'empty',
+        current.length && previous.length
+          ? 'Compare matching aggregates across the two periods, accounting for sampling.'
+          : 'Current or baseline observations are missing. No measured comparison.',
+        findings,
       );
     }
+    const findings = selected(response.value, kind);
     return result(
       findings.length ? 'available' : 'empty',
-      kind === 'metrics'
-        ? 'Sampling, baseline window, provider plan and small sample size limit comparisons. The retained baseline is a provider observation.'
-        : 'Evidence is bounded to retained references and time windows; missing observations do not prove absence.',
+      'Evidence is bounded to retained references and time windows; missing observations do not prove absence.',
       findings,
     );
   } catch {

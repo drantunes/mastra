@@ -555,11 +555,16 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
     'review',
   );
   // Simulate a receipt saved before comparison bases were verified against the target.
-  await runtime.integration.store.updateInvestigation(direct.connection, direct.incidentId, current => {
-    const { comparisonBase: _base, comparisonTarget: _target, ...legacy } = current!;
-    const verification = { ...legacy.verification!, base: olderRelease };
-    return { value: { ...legacy, verification }, result: undefined };
-  });
+  await runtime.integration.store.updateInvestigation(
+    direct.connection,
+    direct.incidentId,
+    (await runtime.integration.store.incident(direct.incidentId))!.version,
+    current => {
+      const { comparisonBase: _base, comparisonTarget: _target, ...legacy } = current!;
+      const verification = { ...legacy.verification!, base: olderRelease };
+      return { value: { ...legacy, verification }, result: undefined };
+    },
+  );
   const reviewChanges = await reviewer.call('observability_checkout', { operation: 'changes' }, execution);
   assert.equal(reviewChanges.diff, 'M\tcheckout.cjs\n');
   let patch = '';
@@ -1427,4 +1432,57 @@ test('failed verification reports diagnostics without including assertion values
     verificationFailure({ exitCode: 1, stderr: 'TypeError: dependency.method is not a function' }),
     /inspect runtime exports/,
   );
+});
+
+test('metric periods and delayed reads preserve the current investigation', { timeout: 30000 }, async t => {
+  const wire = await investigationWire();
+  const runtime = await investigationRuntime();
+  t.after(async () => {
+    await runtime.close();
+    await wire.close();
+  });
+  const incident = await runtime.deliver('measurement', 'sentry', {
+    references: [{ kind: 'issue', id: 'measurement' }],
+  });
+  const session = await runtime.bind(incident.card);
+  for (const [current, baseline, expected] of [
+    [null, null, 'empty'],
+    [8, null, 'available'],
+    [null, 3, 'available'],
+    [8, 3, 'available'],
+    [8, 'denied', 'denied'],
+  ] as const) {
+    let reads = 0;
+    wire.handle(request => {
+      const value = reads++ === 0 ? current : baseline;
+      if (value === 'denied') return json(request.response, {}, {}, 403);
+      json(request.response, { data: value === null ? [] : [{ 'p95(span.duration)': value }] });
+    });
+    const metric = await session.call('observability_evidence', { kind: 'metrics' });
+    assert.equal(metric.status, expected);
+    assert.equal(metric.findings.length, Number(current !== null) + Number(typeof baseline === 'number'));
+    assert.equal(reads, 2);
+  }
+  const held = new Promise<WireRequest>(resolve => wire.handle(request => resolve(request)));
+  const delayed = session.call('observability_evidence', { kind: 'issue' });
+  const providerRequest = await held;
+  const store = runtime.integration.store;
+  const old = (await store.incident(incident.incidentId))!;
+  await store.receive(incident.connection, 'sentry', 'changed-release', {
+    ...old.signal,
+    release: 'new',
+    occurrenceId: 'new',
+    observedAt: new Date(Date.parse(old.signal.observedAt) + 1000).toISOString(),
+  });
+  const summary = await session.call('observability_evidence', { kind: 'summary' });
+  await session.call('observability_record_investigation', {
+    classification: 'expected_behavior',
+    findings: 'Updated findings',
+    uncertainty: 'Await traffic',
+    citations: [summary.citation],
+  });
+  const saved = await store.investigation(incident.incidentId);
+  json(providerRequest.response, { id: 'measurement', title: 'Earlier facts' });
+  await assert.rejects(delayed, /version changed/);
+  assert.deepEqual(await store.investigation(incident.incidentId), saved);
 });

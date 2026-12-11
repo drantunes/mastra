@@ -1051,6 +1051,7 @@ export class IntakeStorage {
   async updateInvestigation<T>(
     connection: Connection,
     incidentId: string,
+    expectedVersion: number | 'incident-lifetime',
     update: (
       current: Investigation | undefined,
     ) => Promise<{ value: Investigation; result: T }> | { value: Investigation; result: T },
@@ -1058,6 +1059,14 @@ export class IntakeStorage {
     return this.transaction(connection.id, async (ops, guard) => {
       if (guard.paused || guard.configuration !== configurationIdentity(connection))
         throw new Error('Investigation configuration unavailable');
+      if (expectedVersion !== 'incident-lifetime') {
+        const incident = await ops.findOne<Row<Incident>>(tables.incidents, {
+          id: incidentId,
+          connection: connection.id,
+        });
+        if (incident?.data.version !== expectedVersion)
+          throw new Error('Incident version changed. Read the current evidence and retry.');
+      }
       const current = (await ops.findOne<Row<Investigation>>(tables.investigations, { id: incidentId }))?.data;
       const { value, result } = await update(current);
       // External creation belongs to the incident lifetime, not an evidence

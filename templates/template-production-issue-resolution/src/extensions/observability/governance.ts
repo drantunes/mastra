@@ -133,7 +133,7 @@ export class ObservabilityGovernance {
     return report;
   }
   private async evidence(bound: Bound, citation: string, status: string) {
-    await this.store.updateInvestigation(bound.connection, bound.incident.id, current => ({
+    await this.store.updateInvestigation(bound.connection, bound.incident.id, bound.incident.version, current => ({
       value: {
         incidentId: bound.incident.id,
         workItemId: bound.card.id,
@@ -720,24 +720,29 @@ export class ObservabilityGovernance {
                           execution,
                         );
                     if (name === 'factory_record_review_verdict') {
-                      await this.store.updateInvestigation(current.connection, current.incident.id, report => {
-                        if (
-                          !report?.verification ||
-                          report.version !== current.incident.version ||
-                          report.verification.commit !== input.reviewedHeadSha?.toLowerCase()
-                        )
-                          throw new Error('Verified report changed');
-                        return {
-                          value: {
-                            ...report,
-                            reviewApproval:
-                              input.verdict === 'approve'
-                                ? { bindingId: current.binding.id, commit: report.verification.commit }
-                                : undefined,
-                          },
-                          result: undefined,
-                        };
-                      });
+                      await this.store.updateInvestigation(
+                        current.connection,
+                        current.incident.id,
+                        current.incident.version,
+                        report => {
+                          if (
+                            !report?.verification ||
+                            report.version !== current.incident.version ||
+                            report.verification.commit !== input.reviewedHeadSha?.toLowerCase()
+                          )
+                            throw new Error('Verified report changed');
+                          return {
+                            value: {
+                              ...report,
+                              reviewApproval:
+                                input.verdict === 'approve'
+                                  ? { bindingId: current.binding.id, commit: report.verification.commit }
+                                  : undefined,
+                            },
+                            result: undefined,
+                          };
+                        },
+                      );
                     }
                     if (name === 'source_control_create_change_request') {
                       const head = await this.verifyHead(current, execution);
@@ -749,21 +754,26 @@ export class ObservabilityGovernance {
                         )
                       )
                         throw new Error('Change request scope mismatch');
-                      await this.store.updateInvestigation(current.connection, current.incident.id, report => {
-                        if (
-                          !report?.verification ||
-                          report.verification.commit !== head ||
-                          report.reviewApproval?.bindingId !== current.binding.id
-                        )
-                          throw new Error('Verified report changed');
-                        return {
-                          value: {
-                            ...report,
-                            changeRequest: { url, commit: head, reviewBindingId: current.binding.id },
-                          },
-                          result: undefined,
-                        };
-                      });
+                      await this.store.updateInvestigation(
+                        current.connection,
+                        current.incident.id,
+                        current.incident.version,
+                        report => {
+                          if (
+                            !report?.verification ||
+                            report.verification.commit !== head ||
+                            report.reviewApproval?.bindingId !== current.binding.id
+                          )
+                            throw new Error('Verified report changed');
+                          return {
+                            value: {
+                              ...report,
+                              changeRequest: { url, commit: head, reviewBindingId: current.binding.id },
+                            },
+                            result: undefined,
+                          };
+                        },
+                      );
                     }
                     return result;
                   },
@@ -953,11 +963,16 @@ export class ObservabilityGovernance {
     if (!report.comparisonBase && !report.comparisonTarget) {
       // Older verification receipts may have retained an unchecked provider release.
       const target = await mappedComparisonTarget(app, run, access);
-      report = await this.store.updateInvestigation(bound.connection, bound.incident.id, current => {
-        const latest = currentReport(current);
-        const value = { ...latest, comparisonTarget: latest.comparisonTarget ?? target };
-        return { value, result: value };
-      });
+      report = await this.store.updateInvestigation(
+        bound.connection,
+        bound.incident.id,
+        bound.incident.version,
+        current => {
+          const latest = currentReport(current);
+          const value = { ...latest, comparisonTarget: latest.comparisonTarget ?? target };
+          return { value, result: value };
+        },
+      );
     }
     const pinned = report.comparisonBase;
     if (pinned && mode === 'patch') return pinned;
@@ -967,11 +982,16 @@ export class ObservabilityGovernance {
     const reference = { commit: pinned ?? report.comparisonTarget!, pinned: Boolean(pinned) };
     const base = await comparisonBase(app, head, reference, run, access, allowPending);
     if (!base || pinned) return base;
-    const savedBase = await this.store.updateInvestigation(bound.connection, bound.incident.id, current => {
-      const latest = currentReport(current);
-      const selected = latest.comparisonBase ?? base;
-      return { value: { ...latest, comparisonBase: selected }, result: selected };
-    });
+    const savedBase = await this.store.updateInvestigation(
+      bound.connection,
+      bound.incident.id,
+      bound.incident.version,
+      current => {
+        const latest = currentReport(current);
+        const selected = latest.comparisonBase ?? base;
+        return { value: { ...latest, comparisonBase: selected }, result: selected };
+      },
+    );
     if (mode !== 'patch' && savedBase !== base)
       return comparisonBase(app, head, { commit: savedBase, pinned: true }, run, access, allowPending);
     return savedBase;
@@ -1031,7 +1051,7 @@ export class ObservabilityGovernance {
         inputSchema: reportSchema,
         execute: async (input, execution) => {
           const bound = await resolve(execution, 'observability_record_investigation');
-          await this.store.updateInvestigation(bound.connection, bound.incident.id, current => {
+          await this.store.updateInvestigation(bound.connection, bound.incident.id, bound.incident.version, current => {
             if (
               !current?.evidence ||
               current.version !== bound.incident.version ||
@@ -1212,7 +1232,7 @@ export class ObservabilityGovernance {
             if (head !== (await this.verifyHead(bound, execution))) throw new Error('Reviewed commit changed');
             return { verified: true, commit: head, next: 'Review this commit and record the native verdict.' };
           }
-          await this.store.updateInvestigation(bound.connection, bound.incident.id, current => {
+          await this.store.updateInvestigation(bound.connection, bound.incident.id, bound.incident.version, current => {
             if (!current || current.version !== bound.incident.version || current.workItemId !== bound.card.id)
               throw new Error('Current bound investigation required');
             return {
@@ -1251,12 +1271,17 @@ export class ObservabilityGovernance {
       throw new Error('Current confirmed defect required');
     const token = await repositoryAccess(this.context, this.github, app);
     const marker = `<!-- observability-incident:${identity(app.orgId, app.factoryProjectId, bound.incident.id)} -->`;
-    const intent = await this.store.updateInvestigation(bound.connection, bound.incident.id, current => {
-      if (!current || current.version !== report.version) throw new Error('Investigation changed');
-      if (current.issue) return { value: current, result: { create: false, issue: current.issue } };
-      const issue = { status: 'intent' as const, marker };
-      return { value: { ...current, issue }, result: { create: true, issue } };
-    });
+    const intent = await this.store.updateInvestigation(
+      bound.connection,
+      bound.incident.id,
+      bound.incident.version,
+      current => {
+        if (!current || current.version !== report.version) throw new Error('Investigation changed');
+        if (current.issue) return { value: current, result: { create: false, issue: current.issue } };
+        const issue = { status: 'intent' as const, marker };
+        return { value: { ...current, issue }, result: { create: true, issue } };
+      },
+    );
     if (intent.issue.status === 'complete') return intent.issue;
     if (!intent.create) {
       // A lost response or restart might have created the issue. Positive
@@ -1285,7 +1310,7 @@ export class ObservabilityGovernance {
       });
       return await this.completeIssue(bound, issue);
     } catch {
-      await this.store.updateInvestigation(bound.connection, bound.incident.id, current => {
+      await this.store.updateInvestigation(bound.connection, bound.incident.id, 'incident-lifetime', current => {
         if (!current?.issue) throw new Error('Issue intent unavailable');
         return { value: { ...current, issue: { ...current.issue, status: 'ambiguous' } }, result: undefined };
       });
@@ -1301,7 +1326,7 @@ export class ObservabilityGovernance {
       issue.html_url !== `https://github.com/${repository}/issues/${issue.number}`
     )
       throw new Error('Issue reference scope mismatch');
-    return this.store.updateInvestigation(bound.connection, bound.incident.id, current => {
+    return this.store.updateInvestigation(bound.connection, bound.incident.id, 'incident-lifetime', current => {
       if (!current?.issue) throw new Error('Issue intent unavailable');
       const value = {
         ...current.issue,

@@ -1,3 +1,4 @@
+import type { IncidentEvidenceRequest, ProviderEvidence } from './evidence.ts';
 import { z } from 'zod';
 import { createHash } from 'node:crypto';
 
@@ -115,6 +116,8 @@ export interface ProviderAdapter {
     resolve?: boolean;
     archive?: boolean;
   };
+  readonly pollingOrigins?: readonly string[];
+  readEvidence?(request: IncidentEvidenceRequest): Promise<ProviderEvidence>;
   readIssue?(request: IssueRequest): Promise<IssueState>;
   updateIssue?(request: IssueRequest, mutation: IssueMutation): Promise<void>;
   poll?(request: PollRequest): Promise<PollPage>;

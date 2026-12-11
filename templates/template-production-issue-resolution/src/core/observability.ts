@@ -55,7 +55,9 @@ const policySchema = z
   .strict();
 const pollingSchema = z
   .object({
-    origin: z.enum(['https://sentry.io', 'https://us.sentry.io', 'https://de.sentry.io']),
+    origin: z
+      .url({ protocol: /^https$/ })
+      .refine(value => URL.canParse(value) && new URL(value).origin === value, 'Expected a HTTPS origin'),
     organization: identifier.regex(/^[A-Za-z0-9_-]+$/),
     quotaIdentity: identifier.optional(),
     tokenEnv: z.string().regex(/^[A-Z][A-Z0-9_]*$/),
@@ -150,7 +152,7 @@ const configurationSchema = z
     if (config.pretriage.leaseMs <= config.pretriage.timeoutMs)
       context.addIssue({ code: 'custom', message: 'Pre-triage lease must exceed its model timeout' });
   });
-export type PollingOrigin = z.input<typeof pollingSchema>['origin'];
+export type PollingOrigin = z.input<typeof reconciliationSchema>['origin'];
 export type ConnectionInput = z.input<typeof connectionSchema>;
 export type Connection = z.infer<typeof connectionSchema>;
 export type Application = z.infer<typeof applicationSchema>;

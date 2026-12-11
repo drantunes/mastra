@@ -1577,3 +1577,72 @@ test('a connection claim failure leaves other handoffs operational and the faile
   assert.ok(await store.cardBinding(first.incidentId));
   assert.equal((await store.snapshot(second.connection.id)).bindings.length, 1);
 });
+
+test('a registered provider polls its own origin and supplies scoped evidence to the session', async t => {
+  const { genericProvider } = await import('../src/extensions/observability/providers/generic.ts');
+  const wire = await investigationWire();
+  const origin = 'https://monitor.example.test';
+  wire.handle(request => {
+    assert.equal(request.url.origin, origin);
+    assert.equal(request.authorization, 'Bearer fixture-scoped-token');
+    if (request.url.pathname === '/issues') return json(request.response, [signal('fixture-exception')]);
+    assert.equal(request.url.pathname, '/issues/fixture-exception');
+    json(request.response, { title: 'Inventory unavailable' });
+  });
+  const runtime = await investigationRuntime({
+    hybridSentry: true,
+    monitor: {
+      ...genericProvider,
+      id: 'inventory-monitor',
+      pollingOrigins: [origin],
+      capabilities: { polling: true, evidence: true, webhook: true },
+      async poll(request) {
+        const response = await fetch(new URL('/issues', request.origin), {
+          signal: request.signal,
+          redirect: 'error',
+          headers: { authorization: 'Bearer ' + request.token },
+        });
+        return { signals: await response.json() };
+      },
+      async readEvidence({ kind, incident, settings, signal }) {
+        assert.equal(kind, 'issue');
+        const url = new URL('/issues/' + encodeURIComponent(incident.signal.incidentId), settings!.origin);
+        const response = await fetch(url, {
+          signal,
+          redirect: 'error',
+          headers: { authorization: 'Bearer ' + settings!.token },
+        });
+        return {
+          status: 'available',
+          findings: [(await response.json()).title],
+          uncertainty: 'Current provider observation',
+        };
+      },
+    },
+  });
+  t.after(async () => {
+    await runtime.close();
+    await wire.close();
+  });
+  const connection = runtime.config.connections.find(c => c.provider === 'inventory-monitor')!;
+  const poll = runtime.polling();
+  await poll.start();
+  try {
+    await until(
+      () => runtime.integration.store.pollSchedule(connection),
+      state => Boolean(state?.watermark),
+      'custom poll',
+    );
+  } finally {
+    await poll.stop();
+  }
+  const { incidentId } = await runtime.forward(connection);
+  await runtime.worker().tick();
+  const id = (await runtime.integration.store.cardBinding(incidentId))!.cardId;
+  const card = (await runtime.ctx.runtime!.workItems.get({ orgId: 'local', id }))!;
+  const session = await runtime.bind(card);
+  const evidence = await session.call('observability_evidence', { kind: 'issue' });
+  assert.equal(evidence.status, 'available');
+  assert.deepEqual(evidence.findings, ['Inventory unavailable']);
+  assert.equal(evidence.citation, `observability:${incidentId}:v1:issue`);
+});

@@ -30,6 +30,7 @@ import { registerObservabilityBoard } from '../../src/configs/observability-boar
 import { ObservabilityIntegration } from '../../src/extensions/observability/integration.ts';
 import { HandoffWorker } from '../../src/extensions/observability/handoff.ts';
 import { PollingWorker } from '../../src/extensions/observability/polling.ts';
+import type { ProviderAdapter } from '../../src/extensions/observability/contracts.ts';
 import { providerRegistry } from '../../src/extensions/observability/providers/index.ts';
 import { observabilityInvestigation } from '../../src/extensions/observability/skill.ts';
 import { githubRequest } from '../../src/extensions/observability/repository.ts';
@@ -162,7 +163,10 @@ export async function investigationWire(options: { modelOnly?: boolean } = {}) {
     dispatch(options: any, handler: any) {
       const origin = new URL(String(options.origin));
       if (origin.origin === `http://127.0.0.1:${modelAddress.port}`) return previous.dispatch(options, handler);
-      if (!modelOnly && ['https://de.sentry.io', 'https://api.github.com'].includes(origin.origin))
+      if (
+        !modelOnly &&
+        ['https://de.sentry.io', 'https://api.github.com', 'https://monitor.example.test'].includes(origin.origin)
+      )
         return agent.dispatch(options, handler);
       handler.onError(new Error(`Network destination outside local fixtures: ${origin.origin}`));
       return false;
@@ -192,6 +196,7 @@ export async function investigationWire(options: { modelOnly?: boolean } = {}) {
 export async function investigationRuntime(
   options: {
     backend?: 'libsql' | 'postgres';
+    monitor?: ProviderAdapter;
     repository?: string;
     hybridSentry?: boolean;
     sentryRemediation?: 'report-only' | 'direct';
@@ -234,7 +239,8 @@ export async function investigationRuntime(
     } as unknown as FactoryIntegration['versionControl'],
   };
   const config = await loadObservabilityConfiguration(env, { connections: [] });
-  const integration = new ObservabilityIntegration(config, storage, env, undefined, github);
+  const adapters = [...providerRegistry().values(), ...(options.monitor ? [options.monitor] : [])];
+  const integration = new ObservabilityIntegration(config, storage, env, adapters, github);
   await integration.prepare();
   const factory = new MastraFactory({
     storage,
@@ -291,14 +297,18 @@ export async function investigationRuntime(
       {
         id: `${project.id}-sentry`,
         orgId: 'local',
-        provider: 'sentry',
+        provider: options.monitor?.id ?? 'sentry',
         mode: options.hybridSentry ? 'both' : 'webhook',
         installation: 'installation',
         projects: ['checkout'],
         secretEnv: 'SENTRY_SIGNING',
         applications: [{ ...base, remediation: options.sentryRemediation ?? 'report-only' }],
         policy: { cooldownMs: 0, budget: 100 },
-        polling: { origin: 'https://de.sentry.io', organization: 'checkout', tokenEnv: 'SENTRY_READ' },
+        polling: {
+          origin: options.monitor?.pollingOrigins?.[0] ?? 'https://de.sentry.io',
+          organization: 'checkout',
+          tokenEnv: 'SENTRY_READ',
+        },
         ...(options.reconciliation
           ? {
               reconciliation: {
@@ -417,7 +427,7 @@ export async function investigationRuntime(
       },
     };
   }
-  const polling = () => new PollingWorker(integration.store, config, providerRegistry(), env);
+  const polling = () => new PollingWorker(integration.store, config, providerRegistry(adapters), env);
   async function admit(label: string, policy = 'report-only', overrides: Parameters<typeof signal>[1] = {}) {
     const connection = config.connections.find(value => value.id === `${project.id}-${policy}`)!;
     const received = await integration.store.receive(

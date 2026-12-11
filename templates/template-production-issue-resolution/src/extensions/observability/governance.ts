@@ -23,7 +23,7 @@ import { resolveSessionWorkdir } from '@mastra/factory/sandbox/session-sandbox';
 import { githubRepository } from '../../core/observability.ts';
 import type { ObservabilityConfiguration } from '../../core/observability.ts';
 import { collectEvidence, evidenceKinds } from './evidence.ts';
-import { redact } from './contracts.ts';
+import { redact, type ProviderAdapter } from './contracts.ts';
 import { githubRequest, repositoryAccess, repositoryEvidence, scopedRepositoryPath } from './repository.ts';
 import { checkoutBoundaryScript, checkoutDiffScript, checkoutFileScript } from './checkout-boundary.ts';
 import { disposition, type DispositionMember, type FinalDisposition, type IssueAction } from './reconciliation.ts';
@@ -93,6 +93,7 @@ export class ObservabilityGovernance {
     readonly store: IntakeStorage,
     readonly config: ObservabilityConfiguration,
     readonly env: NodeJS.ProcessEnv,
+    readonly registry: Map<string, ProviderAdapter>,
     readonly github?: FactoryIntegration,
   ) {}
   async bound(requestContext?: RequestContext): Promise<Bound> {
@@ -1022,7 +1023,13 @@ export class ObservabilityGovernance {
         inputSchema: z.object({ kind: z.enum(evidenceKinds) }).strict(),
         execute: async ({ kind }, execution) => {
           const bound = await resolve(execution, 'observability_evidence');
-          const evidence = await collectEvidence(bound.connection, bound.incident, kind, this.env);
+          const evidence = await collectEvidence(
+            this.registry.get(bound.connection.provider)!,
+            bound.connection,
+            bound.incident,
+            kind,
+            this.env,
+          );
           await this.evidence(bound, evidence.citation, evidence.status);
           const report = kind === 'summary' ? await this.store.investigation(bound.incident.id) : undefined;
           return {

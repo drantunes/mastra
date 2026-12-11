@@ -54,13 +54,13 @@ Create a cohesive module under `src/extensions/observability/providers/`, implem
 - Installation, provider project and application mapping are separate identities. The receiver enforces installation/project scope; the server configuration supplies repository, branch, application path and Factory destination. Provider payloads cannot choose those destinations or authorize a repair.
 - Keep schemas and shared configuration defaults in `src/core/observability.ts`; an ordinary webhook adapter and connection should not need core changes. Global dotted overrides fill omitted settings, while explicit per-connection values take precedence. Add provider-specific identities to the editable mapping instead of copying Sentry defaults.
 
-The current investigation evidence collector retrieves scoped Sentry evidence and reports other providers as unsupported. Declaring an adapter capability alone does not add investigation retrieval. Adding full evidence support needs a separate implementation and verification of that boundary; do not imply it is available for a new adapter.
+Set `capabilities.evidence` and implement `readEvidence({ kind, incident, settings, signal })` to return `{ status, findings, uncertainty }`. The session supplies the bound normalized signal and read credential and assigns the citation. Use the abort signal for provider requests. The [fixture adapter and session test](../tests/observability-investigation.test.ts) exercise the contract end to end.
 
 ## Polling adapters
 
 Declare `capabilities.polling: true` and implement `poll(request): Promise<PollPage>`. The request supplies trusted projects, environments, a fixed window, opaque cursor, page limit and abort signal. Return validated, redacted `signals` and an optional `nextCursor`. Never return raw payloads or let a provider link override server scope or credential destination. Distinguish denied, expired, throttled and unavailable reads with `ProviderReadError`; throttling may supply an absolute `retryAt` deadline. Honor cancellation.
 
-The worker owns scheduling, leases and page commits. Use stable occurrence IDs and distinguish individual events from cumulative snapshots. A snapshot ID describes its version/status independently of transport action names. Share the provider normalizer across webhook and polling. The current polling settings describe Sentry's organization issues API; another API can require a separately validated configuration schema. That broader core change belongs outside the no-core-change webhook extension journey.
+The worker owns scheduling, leases and page commits. Use stable occurrence IDs and distinguish individual events from cumulative snapshots. A snapshot ID describes its version/status independently of transport action names. Share the provider normalizer across webhook and polling. Declare the adapter's trusted HTTPS origins in `pollingOrigins`. Startup validates the configured origin against that list. Existing adapters that omit the list retain the original Sentry-region restriction.
 
 ## Verify the boundary
 

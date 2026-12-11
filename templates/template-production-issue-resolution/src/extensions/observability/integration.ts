@@ -1,3 +1,4 @@
+import { sentryOrigins } from './providers/sentry-origins.ts';
 import { registerApiRoute } from '@mastra/core/server';
 import type { FactoryStorage } from '@mastra/core/storage';
 import type { FactoryIntegration, IntegrationContext } from '@mastra/factory';
@@ -63,20 +64,21 @@ export class ObservabilityIntegration implements FactoryIntegration {
     github?: FactoryIntegration,
   ) {
     this.store = new IntakeStorage(storage);
-    this.governance = new ObservabilityGovernance(this.store, config, env, github);
-    this.agent = createPretriageAgent(config.pretriage, env.OPENAI_API_KEY);
     this.registry = providerRegistry(adapters);
-    for (const connection of config.connections) {
+    this.governance = new ObservabilityGovernance(this.store, config, env, this.registry, github);
+    this.agent = createPretriageAgent(config.pretriage, env.OPENAI_API_KEY);
+  }
+  async prepare() {
+    for (const connection of this.config.connections) {
       const adapter = this.registry.get(connection.provider);
       if (
         !adapter ||
+        (connection.polling && !(adapter.pollingOrigins ?? sentryOrigins).includes(connection.polling.origin)) ||
         (connection.mode !== 'poll' && !adapter.capabilities.webhook) ||
         (connection.mode !== 'webhook' && (!adapter.capabilities.polling || !adapter.poll))
       )
         throw new Error('Configured observability mode is unsupported by its adapter.');
     }
-  }
-  async prepare() {
     await this.store.init(this.config.connections);
   }
   private capabilities(connection: ObservabilityConfiguration['connections'][number]) {

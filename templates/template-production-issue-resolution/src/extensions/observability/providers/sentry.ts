@@ -1,3 +1,5 @@
+import { sentryOrigins } from './sentry-origins.ts';
+import { readSentryEvidence } from './sentry-evidence.ts';
 import { createHmac } from 'node:crypto';
 import { z } from 'zod';
 import { signalSchema, safeSignal, ProviderReadError } from '../contracts.ts';
@@ -80,6 +82,8 @@ const sentryEnvelope = z.object({
 
 export const sentryProvider: ProviderAdapter = {
   id: 'sentry',
+  pollingOrigins: sentryOrigins,
+  readEvidence: readSentryEvidence,
   capabilities: { webhook: true, polling: true, evidence: true, resolve: true, archive: true },
   async readIssue(request) {
     const url = new URL(
@@ -230,6 +234,7 @@ export const sentryProvider: ProviderAdapter = {
     return { installation: parsed.installation.uuid, signal: safeSignal(signal) };
   },
   async poll(request) {
+    if (!sentryOrigins.includes(request.origin)) throw new ProviderReadError('denied');
     // Rebuild every request from server configuration. Provider links never choose
     // an outbound credential destination, path, project, environment or query.
     const url = new URL(`/api/0/organizations/${encodeURIComponent(request.organization)}/issues/`, request.origin);
@@ -334,7 +339,7 @@ export const sentryProvider: ProviderAdapter = {
 
 async function issueRequest(url: URL, request: IssueRequest, init: RequestInit = {}) {
   if (
-    !['https://sentry.io', 'https://us.sentry.io', 'https://de.sentry.io'].includes(request.origin) ||
+    !sentryOrigins.includes(request.origin) ||
     !/^[A-Za-z0-9_-]+$/.test(request.organization) ||
     !/^[A-Za-z0-9_-]+$/.test(request.project) ||
     !/^[A-Za-z0-9_-]+$/.test(request.issueId)

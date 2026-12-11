@@ -197,7 +197,8 @@ function getSignal(capture: Capture, role: Capture['signals'][number]['role']) {
 function validateSignal(capture: Capture, value: Omit<Capture['signals'][number], 'role'>) {
   for (const key of ['factoryOrgId', 'factoryProjectId', 'repository'] as const)
     assert.equal(value[key], capture.destinations[key], `Signal ${key} must match its trusted destination`);
-  if (value.provider === 'sentry') assert.equal(value.project, capture.destinations.sentryProject);
+  if (value.provider === 'sentry')
+    assert.equal(value.project, capture.destinations.sentryProject, 'Sentry project must match the destination');
   assert.equal(value.decision.incidentId, value.incidentId, 'Forward decision must belong to the incident');
   assert.equal(value.investigation.incidentId, value.incidentId, 'Investigation must belong to the incident');
   assert.equal(value.investigation.workItemId, value.workItemId, 'Investigation must belong to the native work item');
@@ -263,7 +264,7 @@ export function verifyReview(capture: Capture) {
     observation.citation.startsWith(`observability:${performance.incidentId}:`),
     'Observed duration citation must belong to this incident',
   );
-  assert.match(observation.citation, /:(summary|metrics)$/);
+  assert.match(observation.citation, /:(summary|metrics)$/, 'Observed duration must cite summary or metrics');
   assert.ok(
     performance.investigation.findings.includes(diagnosis.finding),
     'Repository diagnosis must be retained in the actual report',
@@ -290,8 +291,12 @@ export function verifyReview(capture: Capture) {
   }
   assert.equal(repair.signalId, error.id);
   assert.equal(repair.workItemId, error.workItemId);
-  assert.equal(repair.approval.workItemId, error.workItemId);
-  assert.equal(repair.approval.investigationId, error.investigation.id);
+  assert.equal(repair.approval.workItemId, error.workItemId, 'Repair approval must identify the investigated card');
+  assert.equal(
+    repair.approval.investigationId,
+    error.investigation.id,
+    'Repair approval must identify the investigated report',
+  );
   assert.ok(Date.parse(repair.approval.approvedAt) >= Date.parse(error.observedAt), 'Approval must follow the signal');
   assert.notEqual(repair.regression.before.revision, repair.regression.after.revision);
   const revision = repair.regression.after.revision;
@@ -305,7 +310,11 @@ export function verifyReview(capture: Capture) {
   const url = new URL(repair.pullRequest.url);
   assert.equal(url.origin, 'https://github.com');
   assert.match(url.pathname, /^\/[^/]+\/[^/]+\/pull\/\d+$/);
-  assert.equal(url.pathname.split('/').slice(1, 3).join('/'), capture.destinations.repository);
+  assert.equal(
+    url.pathname.split('/').slice(1, 3).join('/'),
+    capture.destinations.repository,
+    'PR URL must identify the destination repository',
+  );
   assert.equal(repair.pullRequest.workItemId, error.workItemId);
   assert.equal(repair.pullRequest.issueId, error.issueId);
   const performanceRepair = capture.performanceRepair;
@@ -329,7 +338,11 @@ export function verifyReview(capture: Capture) {
     Date.parse(repair.verification.verifiedAt) >= Date.parse(performanceRepair.approval.approvedAt),
     'Reviewed performance verification must follow approval',
   );
-  assert.equal(performanceRepair.regression.before.revision, repair.regression.before.revision);
+  assert.equal(
+    performanceRepair.regression.before.revision,
+    repair.regression.before.revision,
+    'Performance regression must start on the same baseline',
+  );
   assert.equal(
     performanceRepair.regression.after.revision,
     revision,
@@ -384,10 +397,11 @@ export function verifyReview(capture: Capture) {
 
 export function verifyProviderExtension(capture: Capture) {
   const duplicate = getDuplicateSignal(capture);
-  assert.deepEqual([...new Set(capture.duplicate.deliveries.map(value => value.transport))].sort(), [
-    'poll',
-    'webhook',
-  ]);
+  assert.deepEqual(
+    [...new Set(capture.duplicate.deliveries.map(value => value.transport))].sort(),
+    ['poll', 'webhook'],
+    'Duplicate proof requires both poll and webhook',
+  );
   for (const value of capture.duplicate.deliveries)
     for (const key of [
       'provider',
@@ -405,7 +419,7 @@ export function verifyProviderExtension(capture: Capture) {
     'Both transports must leave exactly one scoped card',
   );
   const extension = getSignal(capture, 'extension');
-  assert.notEqual(extension.provider, 'sentry');
+  assert.notEqual(extension.provider, 'sentry', 'Extension must use a second provider');
   assert.equal(capture.extension.signalId, extension.id);
   assert.ok(
     capture.extension.changedPaths.every(
@@ -419,13 +433,21 @@ export function verifyProviderExtension(capture: Capture) {
   const dependency = getSignal(capture, 'dependency');
   assert.equal(dependency.investigation.classification, 'external_dependency');
   assert.equal(capture.dependency.signalId, dependency.id);
-  assert.equal(capture.dependency.reportId, dependency.investigation.id);
+  assert.equal(
+    capture.dependency.reportId,
+    dependency.investigation.id,
+    'Outage report must identify the investigation',
+  );
   assert.deepEqual(
     capture.dependency.changedPaths,
     [],
     'External dependency investigation must make zero source changes',
   );
-  assert.equal(capture.dependency.beforeRevision, capture.dependency.afterRevision);
+  assert.equal(
+    capture.dependency.beforeRevision,
+    capture.dependency.afterRevision,
+    'Outage must preserve the source revision',
+  );
 }
 
 export function verifyReplay(capture: Capture) {
@@ -434,9 +456,12 @@ export function verifyReplay(capture: Capture) {
   assert.equal(replay.signalId, error.id);
   assert.equal(replay.restoredFromRevision, capture.destinations.appBaselineRevision);
   assert.equal(replay.repairedRevision, capture.repair.regression.after.revision);
-  assert.notEqual(replay.replayRevision, replay.repairedRevision);
+  assert.notEqual(replay.replayRevision, replay.repairedRevision, 'Replay must restore the faulty revision');
   assert.notEqual(replay.occurrenceId, error.occurrenceId, 'Replay requires a distinct provider occurrence');
-  assert.ok(Date.parse(replay.observedAt) > Date.parse(capture.repair.verification.verifiedAt));
+  assert.ok(
+    Date.parse(replay.observedAt) > Date.parse(capture.repair.verification.verifiedAt),
+    'Replay observation must follow verified repair',
+  );
   assert.ok(Date.parse(replay.observedAt) > Date.parse(error.observedAt));
   for (const key of [
     'provider',

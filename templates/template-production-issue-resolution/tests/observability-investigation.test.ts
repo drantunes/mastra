@@ -1486,3 +1486,70 @@ test('metric periods and delayed reads preserve the current investigation', { ti
   await assert.rejects(delayed, /version changed/);
   assert.deepEqual(await store.investigation(incident.incidentId), saved);
 });
+
+test('a superseded approval recovers on the original card after poll and webhook delivery', async t => {
+  const wire = await investigationWire();
+  const runtime = await investigationRuntime({ hybridSentry: true, sentryRemediation: 'direct' });
+  t.after(async () => {
+    await runtime.close();
+    await wire.close();
+  });
+  const snapshot = issue('waiting-incident');
+  wire.handle(request => {
+    if (request.url.hostname === 'de.sentry.io') return json(request.response, [snapshot]);
+    repositoryResponse(request);
+  });
+  const receiver = await runtime.sentryReceiver();
+  const store = runtime.integration.store;
+  const poll = runtime.polling();
+  await poll.start();
+  try {
+    await until(
+      () => store.pollSchedule(receiver.connection),
+      value => Boolean(value?.watermark),
+      'first poll',
+    );
+  } finally {
+    await poll.stop();
+  }
+  const payload = { installation: { uuid: 'installation' }, action: 'updated', data: { issue: snapshot } };
+  assert.equal((await receiver.send(payload, 'webhook')).status, 202);
+  assert.equal((await receiver.send(payload, 'webhook')).body.duplicate, true);
+  const { incidentId } = await runtime.forward(receiver.connection);
+  await runtime.worker().tick();
+  const id = (await store.cardBinding(incidentId))!.cardId;
+  const card = () => runtime.ctx.runtime!.workItems.get({ orgId: 'local', id });
+  const investigator = await runtime.bind((await card())!);
+  await report(investigator);
+  assert.equal((await runtime.move(id, 'awaiting-approval')).status, 'accepted');
+  assert.equal((await runtime.move(id, 'investigating')).status, 'rejected');
+  await runtime.ctx.runtime!.workItems.revokeRunBinding({
+    orgId: 'local',
+    factoryProjectId: runtime.project.id,
+    bindingId: investigator.binding.id,
+    revokedAt: new Date(),
+  });
+  await runtime.completeInvokedPhase();
+  await receiver.send(
+    { ...payload, data: { issue: { ...snapshot, title: 'New observed symptom', lastSeen: new Date().toISOString() } } },
+    'changed',
+  );
+  await runtime.forward(receiver.connection);
+  await runtime.worker().tick();
+  assert.equal((await runtime.move(id, 'building')).status, 'rejected');
+  assert.equal(
+    (await runtime.move(id, 'investigating', { type: 'agent', bindingId: investigator.binding.id })).status,
+    'rejected',
+  );
+  assert.equal((await runtime.move(id, 'investigating')).status, 'accepted');
+  const fresh = await runtime.bind((await card())!);
+  await report(fresh);
+  assert.equal((await runtime.move(id, 'awaiting-approval')).status, 'accepted');
+  await runtime.completeInvokedPhase();
+  assert.equal((await runtime.move(id, 'building')).status, 'accepted');
+  assert.equal((await store.buildApproval(incidentId))?.version, (await store.incident(incidentId))!.version);
+  const state = await store.snapshot(receiver.connection.id);
+  assert.equal(state.incidents.length, 1);
+  assert.equal(state.bindings.length, 1);
+  assert.equal((await store.cardBinding(incidentId))!.cardId, id);
+});

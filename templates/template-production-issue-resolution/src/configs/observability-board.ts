@@ -24,7 +24,12 @@ export const observabilityBoard: StoredBoardInput = {
         { key: 'closed', label: 'Investigation reported', to: 'closed' },
       ],
     },
-    { key: 'awaiting-approval', name: 'Authorize implementation', kind: 'resting', nextPhases: ['building', 'closed'] },
+    {
+      key: 'awaiting-approval',
+      name: 'Authorize implementation',
+      kind: 'resting',
+      nextPhases: ['building', 'investigating', 'closed'],
+    },
     {
       key: 'building',
       name: 'Building',

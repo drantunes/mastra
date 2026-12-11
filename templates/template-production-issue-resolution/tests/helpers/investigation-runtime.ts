@@ -194,6 +194,7 @@ export async function investigationRuntime(
     backend?: 'libsql' | 'postgres';
     repository?: string;
     hybridSentry?: boolean;
+    sentryRemediation?: 'report-only' | 'direct';
     reconciliation?: boolean;
   } = {},
 ) {
@@ -295,7 +296,7 @@ export async function investigationRuntime(
         installation: 'installation',
         projects: ['checkout'],
         secretEnv: 'SENTRY_SIGNING',
-        applications: [{ ...base, remediation: 'report-only' }],
+        applications: [{ ...base, remediation: options.sentryRemediation ?? 'report-only' }],
         policy: { cooldownMs: 0, budget: 100 },
         polling: { origin: 'https://de.sentry.io', organization: 'checkout', tokenEnv: 'SENTRY_READ' },
         ...(options.reconciliation

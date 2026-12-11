@@ -50,6 +50,17 @@ const reportSchema = z
 const empty = z.object({}).strict();
 const actionable = (report?: Investigation) =>
   report && ['confirmed_defect', 'performance_regression'].includes(report.classification);
+function mayRefreshDirectInvestigation(
+  stage: string | undefined,
+  direct: boolean,
+  human: boolean,
+  currentReport: boolean,
+  currentApproval: boolean,
+) {
+  if (!direct || !human) return false;
+  if (stage === 'awaiting-approval') return !currentReport;
+  return (stage === 'building' || stage === 'review') && (!currentReport || !currentApproval);
+}
 const commonTools = new Set([
   'skill',
   'skill_read',
@@ -183,8 +194,8 @@ export class ObservabilityGovernance {
       );
     return false;
   }
-  // stageHistory does not retain actors on every version. Human authorization
-  // is recorded by our engine only after a governed human move commits.
+  // The intent is stored before delegation. Only the accepted native transition
+  // for the same card makes that version-specific intent effective.
   private async buildAuthorized(bound: Pick<Bound, 'incident' | 'card'>) {
     const approved = await this.store.buildApproval(bound.incident.id);
     if (
@@ -496,12 +507,13 @@ export class ObservabilityGovernance {
             request.actor.type === 'system' &&
             request.actor.id === 'observability';
           const approval = await this.store.buildApproval(bound.incident.id);
-          const recovery =
-            ['building', 'review'].includes(stage!) &&
-            app.remediation === 'direct' &&
-            request.actor.type === 'human' &&
-            request.ingress.type === 'human' &&
-            (!reported || approval?.version !== bound.incident.version);
+          const recovery = mayRefreshDirectInvestigation(
+            stage,
+            app.remediation === 'direct',
+            request.actor.type === 'human' && request.ingress.type === 'human',
+            reported,
+            approval?.version === bound.incident.version,
+          );
           if (!intake && !recovery)
             return reject('Only intake or a human refreshing superseded direct evidence starts investigation');
         } else if (request.stage === 'building') {

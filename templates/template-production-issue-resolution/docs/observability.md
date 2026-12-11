@@ -181,3 +181,13 @@ Issue filing persists an intent marker before the provider request. A response l
 No deterministic local transport fixture establishes autonomous model behavior, paid provider behavior or hosted deployment behavior. Those require separately authorized evidence.
 
 For example, two webhook receipts for the same exception with distinct event and trace IDs count as two occurrences. A poll snapshot covering both keeps that count and the same triage task. The task identity combines incident ID and evidence version. A new trace alone preserves the version. A changed release triggers reevaluation. The incident retains the latest event reference with its scope and time. A reference from an earlier release remains historical and cannot supply the current stack.
+
+### Human recovery from superseded evidence
+
+| Source phase             | Actor | Version requirement                         | Destination   |
+| ------------------------ | ----- | ------------------------------------------- | ------------- |
+| Authorize implementation | Human | Investigation report is superseded          | Investigating |
+| Building or review       | Human | Report or build approval is superseded      | Investigating |
+| Authorize implementation | Human | Current actionable report for the same card | Building      |
+
+The managed board receives the recovery edge on startup. On a custom direct-remediation board, add `investigating` to the next phases for `awaiting-approval`. The stored approval intent becomes effective when Factory accepts the matching move. The new investigation must establish its own findings and approval.

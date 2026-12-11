@@ -1,3 +1,4 @@
+import { sentryOrigins } from '../extensions/observability/providers/sentry-origins.ts';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { z } from 'zod';
@@ -112,6 +113,8 @@ export const connectionSchema = z
   })
   .strict()
   .superRefine((connection, context) => {
+    if (connection.provider === 'sentry' && connection.polling && !sentryOrigins.includes(connection.polling.origin))
+      context.addIssue({ code: 'custom', message: 'Unsupported Sentry region' });
     if (connection.mode !== 'webhook' && (!connection.polling || !connection.policy.environments.length))
       context.addIssue({ code: 'custom', message: 'Polling requires scoped provider settings and environments' });
     if (connection.mode !== 'webhook' && connection.projects.includes('-1'))

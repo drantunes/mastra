@@ -59,7 +59,7 @@ export const telemetry = {
           }
           const durationMs = performance.now() - started;
           span.setAttribute('demo.duration_ms', durationMs);
-          if (context.scenario === 'latency') {
+          if (context.scenario === 'latency' && status === 'ok') {
             eventId = Sentry.captureMessage('Shopping summary latency observation', {
               level: 'warning',
               fingerprint: ['monitored-shopping-list', context.scenario],

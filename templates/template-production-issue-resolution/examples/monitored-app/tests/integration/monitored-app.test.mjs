@@ -127,6 +127,7 @@ test('demo_scenarios_emit_distinguishable_observations', { timeout: 240000 }, as
   assert.equal(JSON.stringify(supplier.requests).includes(operatorToken), false);
   await assertList(app, item);
   await app.stop();
+  await replaceFault(root, 'latency', "  throw new Error('Timing operation failed');");
   supplier.recover();
   const recovered = await startApp(t, root, {
     SENTRY_DSN: receiver.dsn,
@@ -137,6 +138,10 @@ test('demo_scenarios_emit_distinguishable_observations', { timeout: 240000 }, as
     (await request(recovered, '/api/demo-supplier', { headers: { authorization: `Bearer ${supplierToken}` } })).status,
     200,
   );
+  const failedLatency = await observe(recovered, 'latency');
+  assert.equal(failedLatency.status, 'application-error');
+  const failedSignals = await scopedSignals(receiver, failedLatency);
+  assert.equal(failedSignals.event.exception.values[0].value, 'Timing operation failed');
   const recovery = await observe(recovered, 'external-dependency');
   assert.equal(recovery.status, 'ok');
   assert.equal(supplier.requests.length, 2);

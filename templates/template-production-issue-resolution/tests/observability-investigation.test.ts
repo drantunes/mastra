@@ -359,12 +359,39 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   let visible = false;
   let issuePosts = 0;
   let publishedHead = '';
+  let comparisonBase = '';
+  let comparisons = 0;
+  let publishedBranch = '';
   let pullRequests = 0;
   wire.handle(request => {
     if (request.url.pathname.includes('/contents/')) return repositoryResponse(request);
+    if (request.url.pathname.startsWith('/repos/example/checkout/compare/')) {
+      comparisons++;
+      assert.equal(request.url.pathname, '/repos/example/checkout/compare/' + comparisonBase + '...' + publishedHead);
+      return json(request.response, {
+        base_commit: { sha: comparisonBase },
+        merge_base_commit: { sha: comparisonBase },
+        files: [
+          { filename: 'checkout.cjs', status: 'modified', patch: '@@ -1 +1 @@\n-old\n+new' },
+          ...['secrets', 'credentials', 'node_modules', 'lib/SECRETS', 'lib/Credentials', 'lib/node_modules'].map(
+            filename => ({ filename, status: 'modified', patch: 'protected-value' }),
+          ),
+        ],
+      });
+    }
+    if (request.url.pathname === '/repos/example/checkout/pulls/23') {
+      return json(request.response, {
+        state: 'open',
+        merged: false,
+        html_url: 'https://github.com/example/checkout/pull/23',
+        head: { sha: publishedHead, ref: publishedBranch, repo: { full_name: 'example/checkout' } },
+        base: { ref: 'main', repo: { full_name: 'example/checkout' } },
+      });
+    }
     if (request.url.pathname === '/repos/example/checkout/pulls') {
       assert.equal(request.method, 'POST');
       pullRequests++;
+      publishedBranch = request.body.headBranch;
       return json(request.response, {
         id: '23',
         url: 'https://github.com/example/checkout/pull/23',
@@ -449,6 +476,13 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   );
   git('add', '.');
   git('commit', '-m', 'Add checkout regression fixture');
+  comparisonBase = git('rev-parse', 'HEAD');
+  git('update-ref', 'refs/remotes/origin/main', comparisonBase);
+  await mkdir(join(checkout, 'lib'));
+  for (const file of ['secrets', 'credentials', 'node_modules', 'lib/SECRETS', 'lib/Credentials', 'lib/node_modules'])
+    await writeFile(join(checkout, file), 'protected-value');
+  git('add', '.');
+  git('commit', '-m', 'Record existing private configuration');
   const bare = join(runtime.root, 'remote.git');
   execFileSync('git', ['init', '--bare', bare], { stdio: 'ignore' });
   // A real Git push goes to the disposable bare fixture. The fetch origin
@@ -507,10 +541,39 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
     builder.binding.id,
   );
   assert.equal(reviewMove.status, 'accepted', JSON.stringify(reviewMove));
-  const reviewer = await runtime.bind(
+  let reviewer = await runtime.bind(
     (await runtime.ctx.runtime!.workItems.get({ orgId: 'local', id: direct.card.id }))!,
     'review',
   );
+  const reviewChanges = await reviewer.call('observability_checkout', { operation: 'changes' }, execution);
+  assert.match(reviewChanges.diff, /checkout\.cjs/);
+  let patch = '';
+  let offset = 0;
+  do {
+    const page = await reviewer.call('observability_checkout', { operation: 'diff', offset }, execution);
+    patch += page.diff;
+    offset = page.nextOffset;
+  } while (offset !== null);
+  assert.match(patch, /\+module.exports = quantity => quantity >= 1/);
+  assert.doesNotMatch(reviewChanges.diff + patch, /credentials|secrets|node_modules|protected-value/i);
+  // An advanced remote ref and a shallow boundary must not change which two commits the reviewer compares.
+  git('update-ref', 'refs/remotes/origin/main', verified.commit);
+  await writeFile(join(checkout, '.git/shallow'), verified.commit + '\n');
+  const shallowList = await reviewer.call('observability_checkout', { operation: 'changes' }, execution);
+  const shallowPatch = await reviewer.call('observability_checkout', { operation: 'diff' }, execution);
+  assert.match(shallowList.diff, /checkout\.cjs/);
+  assert.match(shallowPatch.diff, /\+new/);
+  assert.doesNotMatch(shallowList.diff + shallowPatch.diff, /credentials|secrets|node_modules|protected-value/i);
+  assert.equal(comparisons, 2);
+  await unlink(join(checkout, '.git/shallow'));
+  assert.equal((await reviewer.call('observability_verify', {}, execution)).commit, verified.commit);
+  assert.equal(
+    (await runtime.integration.store.investigation(direct.incidentId))?.verification?.bindingId,
+    builder.binding.id,
+  );
+  await writeFile(join(checkout, 'uncommitted'), 'pending work');
+  await assert.rejects(reviewer.call('observability_verify', {}, execution), /clean commit/);
+  await unlink(join(checkout, 'uncommitted'));
   await assert.rejects(
     reviewer.call('observability_checkout', { operation: 'write', path: 'checkout.cjs', content: 'bad' }, execution),
     /Review cannot/,
@@ -528,6 +591,44 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
     ),
     /verified commit/,
   );
+  await reviewer.call(
+    'factory_record_review_verdict',
+    {
+      verdict: 'request changes',
+      reviewedHeadSha: verified.commit,
+      findings: 'Check the boundary regression in the independent suite.',
+    },
+    execution,
+  );
+  const wrongActor = await runtime.move(direct.card.id, 'building', {
+    type: 'agent',
+    role: 'work',
+    bindingId: builder.binding.id,
+  });
+  assert.equal(wrongActor.status, 'rejected');
+  // The native verdict applies on run end, after the review lease is released.
+  await runtime.completeInvokedPhase();
+  const needsRevision = await runtime.move(direct.card.id, 'building', {
+    type: 'agent',
+    role: 'review',
+    bindingId: reviewer.binding.id,
+  });
+  assert.equal(needsRevision.status, 'accepted', JSON.stringify(needsRevision));
+  const reread = async () => (await runtime.ctx.runtime!.workItems.get({ orgId: 'local', id: direct.card.id }))!;
+  const revision = await runtime.bind(await reread(), 'work');
+  await revision.call('observability_verify', {}, execution);
+  assert.equal(
+    (
+      await runtime.move(
+        direct.card.id,
+        'review',
+        { type: 'agent', bindingId: revision.binding.id },
+        revision.binding.id,
+      )
+    ).status,
+    'accepted',
+  );
+  reviewer = await runtime.bind(await reread(), 'review');
   await reviewer.call(
     'factory_record_review_verdict',
     {
@@ -555,10 +656,122 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
     (await runtime.move(direct.card.id, 'closed', { type: 'agent', bindingId: reviewer.binding.id })).status,
     'rejected',
   );
+  const approved = await runtime.integration.store.buildApproval(direct.incidentId);
+  assert.equal(
+    (await runtime.move(direct.card.id, 'building', { type: 'agent', bindingId: reviewer.binding.id })).status,
+    'rejected',
+  );
+  await runtime.completeInvokedPhase();
+  const returned = await runtime.move(direct.card.id, 'building');
+  assert.equal(returned.status, 'accepted', JSON.stringify(returned));
+  assert.deepEqual(await runtime.integration.store.buildApproval(direct.incidentId), approved);
+  const card = async () => (await runtime.ctx.runtime!.workItems.get({ orgId: 'local', id: direct.card.id }))!;
+  const rework = await runtime.bind(await card(), 'work');
+  await rework.call(
+    'observability_checkout',
+    {
+      operation: 'write',
+      path: 'quantity.test.cjs',
+      content: "require('node:assert/strict').equal(require('./checkout.cjs')(0), false);\n",
+    },
+    execution,
+  );
+  await rework.call(
+    'observability_checkout',
+    { operation: 'commit', files: ['quantity.test.cjs'], message: 'Cover lower boundary' },
+    execution,
+  );
+  const revised = await rework.call('observability_verify', {}, execution);
+  assert.notEqual(revised.commit, verified.commit);
+  const repushed = await rework.call('source_control_push_branch', {}, execution);
+  assert.equal(repushed.branch, publishedBranch);
+  assert.equal(
+    (await runtime.move(direct.card.id, 'review', { type: 'agent', bindingId: rework.binding.id }, rework.binding.id))
+      .status,
+    'accepted',
+  );
+  const nextReview = await runtime.bind(await card(), 'review');
+  await nextReview.call(
+    'factory_record_review_verdict',
+    { verdict: 'approve', reviewedHeadSha: revised.commit, findings: 'Inspected the updated checkout.' },
+    execution,
+  );
+  await assert.rejects(
+    nextReview.call('source_control_create_change_request', { title: 'Verified existing change' }, execution),
+    /must match the verified branch/,
+  );
+  publishedHead = execFileSync('git', ['--git-dir', bare, 'rev-parse', `refs/heads/${repushed.branch}`], {
+    encoding: 'utf8',
+  }).trim();
+  const updated = await nextReview.call(
+    'source_control_create_change_request',
+    { title: 'Verified existing change' },
+    execution,
+  );
+  assert.equal(updated.url, change.url);
+  assert.equal(updated.existing, true);
+  assert.equal(pullRequests, 1);
+  const back = await runtime.move(
+    direct.card.id,
+    'human-review',
+    { type: 'agent', bindingId: nextReview.binding.id },
+    nextReview.binding.id,
+  );
+  assert.equal(back.status, 'accepted', JSON.stringify(back));
+  await runtime.completeInvokedPhase();
+  assert.equal((await runtime.move(direct.card.id, 'building')).status, 'accepted');
+  const sameBuilder = await runtime.bind(await card(), 'work');
+  assert.equal((await sameBuilder.call('observability_verify', {}, execution)).commit, revised.commit);
+  assert.equal(
+    (
+      await runtime.move(
+        direct.card.id,
+        'review',
+        { type: 'agent', bindingId: sameBuilder.binding.id },
+        sameBuilder.binding.id,
+      )
+    ).status,
+    'accepted',
+  );
+  const sameReviewer = await runtime.bind(await card(), 'review');
+  const handoff = () =>
+    runtime.move(
+      direct.card.id,
+      'human-review',
+      { type: 'agent', bindingId: sameReviewer.binding.id },
+      sameReviewer.binding.id,
+    );
+  assert.equal(
+    (await handoff()).status,
+    'rejected',
+    'A previous revision on an identical SHA cannot approve this visit',
+  );
+  await assert.rejects(
+    sameReviewer.call('source_control_create_change_request', { title: 'Existing change' }, execution),
+    /Current review/,
+  );
+  await sameReviewer.call(
+    'factory_record_review_verdict',
+    { verdict: 'request changes', reviewedHeadSha: revised.commit, findings: 'Coverage under review.' },
+    execution,
+  );
+  assert.equal((await handoff()).status, 'rejected');
+  await sameReviewer.call(
+    'factory_record_review_verdict',
+    { verdict: 'approve', reviewedHeadSha: revised.commit, findings: 'Confirmed the relevant coverage.' },
+    execution,
+  );
+  assert.equal((await handoff()).status, 'rejected', 'The open PR must be reconciled during this visit');
+  assert.equal(
+    (await sameReviewer.call('source_control_create_change_request', { title: 'Existing change' }, execution)).url,
+    change.url,
+  );
+  assert.equal((await handoff()).status, 'accepted');
+  assert.equal(pullRequests, 1);
   assert.equal((await runtime.move(direct.card.id, 'closed')).status, 'accepted');
   assert.equal(
     (await runtime.integration.store.investigation(direct.incidentId))!.verification!.commit,
-    verified.commit,
+    revised.commit,
   );
   assert.equal(
     await readFile(join(checkout, 'checkout.cjs'), 'utf8'),
@@ -860,6 +1073,7 @@ test('superseded_direct_build_and_review_require_human_reinvestigation', { timeo
   );
   git('add', '.');
   git('commit', '-m', 'Add passing checkout regression');
+  git('update-ref', 'refs/remotes/origin/main', git('rev-parse', 'HEAD'));
   const sandbox = new LocalSandbox({ workingDirectory: runtime.root, env: { PATH: process.env.PATH } });
   const execution = { workspace: { sandbox } };
   let investigator = await runtime.bind(direct.card);
@@ -1023,4 +1237,14 @@ test('failed verification reports diagnostics without including assertion values
   });
   assert.match(located, /property access on a missing value.*tests\/unit\/cart.test.mjs:13/);
   assert.doesNotMatch(located, /private-value|workspace/);
+  const compiler = verificationFailure({
+    exitCode: 1,
+    stderr: 'Error: bindings not loaded yet. private-request-body at tests/unit/component.test.mjs:10:36',
+  });
+  assert.match(compiler, /asynchronous initialization.*tests\/unit\/component.test.mjs:10/);
+  assert.doesNotMatch(compiler, /private-request-body/);
+  assert.match(
+    verificationFailure({ exitCode: 1, stderr: 'TypeError: dependency.method is not a function' }),
+    /inspect runtime exports/,
+  );
 });

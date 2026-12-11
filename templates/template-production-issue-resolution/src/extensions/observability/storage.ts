@@ -110,8 +110,9 @@ export type Investigation = {
   evidence?: { bindingId: string; citations: string[]; statuses: string[] };
   capabilityStatuses?: Record<string, string>;
   issue?: { status: 'intent' | 'ambiguous' | 'complete'; marker: string; url?: string; number?: number };
-  verification?: { bindingId: string; commit: string; commands: string[] };
-  changeRequest?: { url: string; commit: string };
+  verification?: { bindingId: string; commit: string; commands: string[]; base?: string };
+  reviewApproval?: { bindingId: string; commit: string };
+  changeRequest?: { url: string; commit: string; reviewBindingId?: string };
 };
 type Row<T> = Record<string, unknown> & { id: string; connection: string; data: T };
 export type PollState = {

@@ -9,6 +9,24 @@ const kib = read('/proc/meminfo').match(/^MemTotal:\s+(\d+) kB$/m)?.[1];
 process.stdout.write([cg ?? '-', vm ?? '-', kib ?? '-'].join(' '));
 `;
 
+/** In a small Linux VM the Node test runner and its child builds share one memory limit.
+ * Bound their inherited CPU affinity while preserving the operator's command and package hooks.
+ */
+export const verificationCpu = String.raw`
+const fs = require('node:fs');
+const os = require('node:os');
+if (process.platform === 'linux' && os.availableParallelism() > 1) {
+  const read = p => { try { return fs.readFileSync(p,'utf8').trim(); } catch { return ''; } };
+  const cap = Number(read('/sys/fs/cgroup/memory.max'));
+  const memory = Math.min(os.totalmem(), cap > 0 ? cap : Infinity);
+  const cpu = read('/proc/self/status').match(/^Cpus_allowed_list:\s*(\d+)/m)?.[1];
+  if (memory <= 3 * 1024 ** 3 && cpu && fs.existsSync('/usr/bin/taskset')) {
+    const result = require('node:child_process').spawnSync('/usr/bin/taskset', ['-c',cpu,'/bin/true']);
+    if (result.status === 0) process.stdout.write(cpu);
+  }
+}
+`;
+
 export function memoryDiagnostics(before: string, after: string): string[] {
   const parse = (s: string) => /^(\d+|-) (\d+|-) (\d+|-)$/.exec(s.trim());
   const start = parse(before);
@@ -57,6 +75,19 @@ export function verificationFailure(
     [/Next exited|Next did not serve the list/i, 'application startup failed'],
     [/EAGAIN|pthread_create/i, 'process or thread limit'],
     [/TypeError: Cannot read properties of (?:undefined|null)/, 'property access on a missing value'],
+    [
+      /TypeError: [^\n]{1,160} is not a function/,
+      'called value is not a function; inspect runtime exports and the call site',
+    ],
+    [
+      /bindings not loaded yet|loadBindings.*(?:load|wait)|bindings? (?:is|are) not initialized/i,
+      'native compiler bindings require asynchronous initialization before synchronous compilation',
+    ],
+    [
+      /ERR_REQUIRE_ESM|require is not defined in ES module|does not provide an export named/i,
+      'incompatible CommonJS or ESM imports',
+    ],
+    [/ReferenceError: [^\n]{1,90} is not defined/, 'referenced value is unavailable in this runtime'],
     [/SyntaxError:/, 'syntax error'],
     [/SIGTERM/, 'child process received SIGTERM'],
   ];

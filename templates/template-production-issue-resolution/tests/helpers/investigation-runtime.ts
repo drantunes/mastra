@@ -429,8 +429,8 @@ export async function investigationRuntime(
     return { ...admitted, card };
   }
   async function bind(card: Card, role = 'triage') {
-    const sessionId = randomUUID();
-    const threadId = randomUUID();
+    const sessionId = card.sessions[role]?.sessionId ?? randomUUID();
+    const threadId = card.sessions[role]?.threadId ?? randomUUID();
     const resourceId = randomUUID();
     const userId = role === 'review' ? 'reviewer' : 'local';
     const branch = card.sessions.work?.branch || `fix/${sessionId}`;
@@ -454,15 +454,16 @@ export async function investigationRuntime(
       resourceId,
       getState: () => ({ factoryProjectId: project.id, factoryOrgId: 'local' }),
     });
-    await source.sessions.create({
-      sessionId,
-      projectRepositoryId: link.id,
-      factoryProjectId: project.id,
-      orgId: 'local',
-      userId,
-      branch,
-      baseBranch: 'main',
-    });
+    if (!(await source.sessions.getBySessionId(sessionId)))
+      await source.sessions.create({
+        sessionId,
+        projectRepositoryId: link.id,
+        factoryProjectId: project.id,
+        orgId: 'local',
+        userId,
+        branch,
+        baseBranch: 'main',
+      });
     const audit = new AuditDomain({
       auth: ctx.auth,
       audit: storage.getDomain<AuditStorage>('audit'),

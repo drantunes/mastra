@@ -48,13 +48,13 @@ export const observabilityBoard: StoredBoardInput = {
         context: 'review',
         skill: 'factory-review',
         instructions:
-          'Load observability-investigation. Independently review the verified implementation using observability_checkout read/diff. Record the native factory_record_review_verdict on exactly the tested SHA. On approval use native source_control_create_change_request from that approved head and report human_review. Request changes leaves the card waiting for a person. Never merge.',
+          'Load observability-investigation. Use observability_checkout changes, diff and read on the verified head. Run observability_verify to repeat the configured checks and evaluate the behavioral guarantees against the incident evidence. Record the native factory_record_review_verdict on exactly the tested SHA. On approval use native source_control_create_change_request from that approved head and report human_review. A request for changes returns the authorized work to Building. Reuse the existing open change request for an updated commit. Never merge.',
       },
       tools: ['factory_record_review_verdict'],
-      nextPhases: ['human-review', 'investigating'],
+      nextPhases: ['human-review', 'building', 'investigating'],
       outcomes: [{ key: 'human_review', label: 'Verified change request needs a person', to: 'human-review' }],
     },
-    { key: 'human-review', name: 'Human review', kind: 'resting', nextPhases: ['closed'] },
+    { key: 'human-review', name: 'Human review', kind: 'resting', nextPhases: ['building', 'closed'] },
     { key: 'closed', name: 'Closed', kind: 'terminal', nextPhases: [] },
   ],
 };

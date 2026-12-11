@@ -1,5 +1,6 @@
+import { comparisonBase, publishedPatch } from './review-diff.ts';
 import { preserveInputHistoryOrder } from './thread-history.ts';
-import { memoryDiagnostics, readOomKills, verificationFailure } from './verification-failure.ts';
+import { memoryDiagnostics, readOomKills, verificationCpu, verificationFailure } from './verification-failure.ts';
 import { z } from 'zod';
 import { createTool } from '@mastra/core/tools';
 import type { RequestContext } from '@mastra/core/request-context';
@@ -23,7 +24,7 @@ import type { ObservabilityConfiguration } from '../../core/observability.ts';
 import { collectEvidence, evidenceKinds } from './evidence.ts';
 import { redact } from './contracts.ts';
 import { githubRequest, repositoryAccess, repositoryEvidence, scopedRepositoryPath } from './repository.ts';
-import { checkoutBoundaryScript, checkoutFileScript } from './checkout-boundary.ts';
+import { checkoutBoundaryScript, checkoutDiffScript, checkoutFileScript } from './checkout-boundary.ts';
 import { identity, sameApplication, IntakeStorage, type Incident, type Investigation } from './storage.ts';
 
 const classification = z.enum([
@@ -201,7 +202,7 @@ export class ObservabilityGovernance {
       const stage = bound.card.stages[0];
       if (name === 'factory_record_review_verdict' || name === 'source_control_create_change_request')
         return stage === 'review';
-      if (name === 'observability_verify' || name === 'source_control_push_branch') return stage === 'building';
+      if (name === 'source_control_push_branch') return stage === 'building';
       return stage === 'building' || stage === 'review';
     }
     return this.toolAllowed(bound, name);
@@ -253,15 +254,39 @@ export class ObservabilityGovernance {
           if (!intake && !recovery)
             return reject('Only intake or a human refreshing superseded direct evidence starts investigation');
         } else if (request.stage === 'building') {
+          const human = request.actor.type === 'human' && request.ingress.type === 'human';
+          const outcome = card.metadata?.phaseOutcome as
+            | { bindingId?: string; outcome?: string; source?: string }
+            | undefined;
+          const rework =
+            stage === 'review' &&
+            request.actor.type === 'agent' &&
+            request.actor.role === 'review' &&
+            request.ingress.type === 'agent' &&
+            outcome?.bindingId === request.actor.bindingId &&
+            outcome?.source === 'verdict' &&
+            outcome.outcome === 'request-changes' &&
+            card.metadata?.selfReviewVerdict === 'request changes' &&
+            !card.metadata.selfReviewNeedsHuman &&
+            report?.verification &&
+            card.metadata.selfReviewedHeadSha === report.verification.commit;
+          const humanRework =
+            stage === 'human-review' &&
+            human &&
+            report?.changeRequest &&
+            report.changeRequest.commit === report.verification?.commit;
           if (
-            stage !== 'awaiting-approval' ||
             app.remediation !== 'direct' ||
-            request.actor.type !== 'human' ||
-            request.ingress.type !== 'human' ||
             !reported ||
-            !actionable(report)
+            !actionable(report) ||
+            !(
+              (stage === 'awaiting-approval' && human) ||
+              ((rework || humanRework) && (await this.buildAuthorized(bound)))
+            )
           )
-            return reject('Direct implementation requires a human move after a confirmed defect');
+            return reject(
+              'Direct implementation requires human approval for the current defect or a bound request for revision',
+            );
         } else if (request.stage === 'awaiting-approval') {
           if (stage !== 'investigating' || app.remediation !== 'direct' || !reported || !actionable(report))
             return reject('Approval is for a confirmed direct remediation only');
@@ -282,7 +307,12 @@ export class ObservabilityGovernance {
             !reported ||
             !(await this.buildAuthorized(bound)) ||
             !report?.verification ||
-            !report.changeRequest ||
+            request.actor.type !== 'agent' ||
+            request.ingress.type !== 'agent' ||
+            card.metadata?.selfReviewVerdict !== 'approve' ||
+            card.metadata.selfReviewedHeadSha !== report.verification.commit ||
+            report.reviewApproval?.bindingId !== request.actor.bindingId ||
+            report.changeRequest?.reviewBindingId !== request.actor.bindingId ||
             report.changeRequest.commit !== report.verification.commit
           )
             return reject('Approved verified change request required before human review');
@@ -305,7 +335,7 @@ export class ObservabilityGovernance {
         } else return reject('Unsupported observability phase');
         if (request.stage === 'investigating' && stage !== 'received')
           await this.store.revokeBuild(bound.connection, bound.incident.id);
-        if (request.stage === 'building' && request.actor.type === 'human')
+        if (request.stage === 'building' && stage === 'awaiting-approval' && request.actor.type === 'human')
           await this.store.approveBuild(
             bound.connection,
             bound.incident.id,
@@ -414,18 +444,49 @@ export class ObservabilityGovernance {
                       await this.verifyHead(current, execution);
                       if (
                         name === 'source_control_create_change_request' &&
+                        (await this.report(current)).reviewApproval?.bindingId !== current.binding.id
+                      )
+                        throw new Error('Current review must approve this revision');
+                      if (
+                        name === 'source_control_create_change_request' &&
                         (current.card.metadata?.selfReviewVerdict !== 'approve' ||
                           current.card.metadata?.selfReviewedHeadSha !==
                             (await this.report(current)).verification?.commit)
                       )
                         throw new Error('Native self-review must approve the tested commit');
                     }
-                    const result = await tool.execute!(
-                      name.startsWith('source_control_')
-                        ? { ...input, repository: githubRepository(current.incident.application!.repository) }
-                        : input,
-                      execution,
-                    );
+                    const existing =
+                      name === 'source_control_create_change_request'
+                        ? (await this.report(current)).changeRequest
+                        : undefined;
+                    const result = existing
+                      ? await this.existingChange(current, existing.url, execution)
+                      : await tool.execute!(
+                          name.startsWith('source_control_')
+                            ? { ...input, repository: githubRepository(current.incident.application!.repository) }
+                            : input,
+                          execution,
+                        );
+                    if (name === 'factory_record_review_verdict') {
+                      await this.store.updateInvestigation(current.connection, current.incident.id, report => {
+                        if (
+                          !report?.verification ||
+                          report.version !== current.incident.version ||
+                          report.verification.commit !== input.reviewedHeadSha?.toLowerCase()
+                        )
+                          throw new Error('Verified report changed');
+                        return {
+                          value: {
+                            ...report,
+                            reviewApproval:
+                              input.verdict === 'approve'
+                                ? { bindingId: current.binding.id, commit: report.verification.commit }
+                                : undefined,
+                          },
+                          result: undefined,
+                        };
+                      });
+                    }
                     if (name === 'source_control_create_change_request') {
                       const head = await this.verifyHead(current, execution);
                       const url = (result as any)?.url;
@@ -437,9 +498,19 @@ export class ObservabilityGovernance {
                       )
                         throw new Error('Change request scope mismatch');
                       await this.store.updateInvestigation(current.connection, current.incident.id, report => {
-                        if (!report?.verification || report.verification.commit !== head)
+                        if (
+                          !report?.verification ||
+                          report.verification.commit !== head ||
+                          report.reviewApproval?.bindingId !== current.binding.id
+                        )
                           throw new Error('Verified report changed');
-                        return { value: { ...report, changeRequest: { url, commit: head } }, result: undefined };
+                        return {
+                          value: {
+                            ...report,
+                            changeRequest: { url, commit: head, reviewBindingId: current.binding.id },
+                          },
+                          result: undefined,
+                        };
                       });
                     }
                     return result;
@@ -501,13 +572,27 @@ export class ObservabilityGovernance {
         return '';
       }
     };
+    let cpu: string | undefined;
     const execute = async (command: string, args: string[], cwd: string, configuredCheck = false) => {
       const before = configuredCheck ? await oomKills(cwd) : '';
-      const result = await sandbox.executeCommand!(command, args, {
-        cwd,
-        timeout: 120000,
-        maxRetainedBytes: configuredCheck ? 65536 : 4096,
-      });
+      if (configuredCheck && cpu === undefined) {
+        const probe = await sandbox.executeCommand!('node', ['-e', verificationCpu], {
+          cwd,
+          timeout: 5000,
+          maxRetainedBytes: 16,
+        });
+        cpu = probe.exitCode === 0 && /^\d{1,6}$/.test(probe.stdout.trim()) ? probe.stdout.trim() : '';
+      }
+      const pin = configuredCheck && cpu;
+      const result = await sandbox.executeCommand!(
+        pin ? '/usr/bin/taskset' : command,
+        pin ? ['-c', pin, command, ...args] : args,
+        {
+          cwd,
+          timeout: configuredCheck ? 360000 : 120000,
+          maxRetainedBytes: configuredCheck ? 65536 : 4096,
+        },
+      );
       if (result.exitCode !== 0 || result.timedOut || result.killed) {
         if (!configuredCheck) throw new Error('Bound command did not pass');
         const label =
@@ -560,6 +645,30 @@ export class ObservabilityGovernance {
       throw new Error('Session checkout does not match the authorized repository');
     return { root, run, boundary };
   }
+  private async existingChange(bound: Bound, url: string, execution: ToolExecutionContext) {
+    const app = bound.incident.application!;
+    const repo = githubRepository(app.repository);
+    const prefix = 'https://github.com/' + repo + '/pull/';
+    const number = url.startsWith(prefix) ? url.slice(prefix.length) : '';
+    if (!/^[1-9][0-9]*$/.test(number)) throw new Error('Recorded change request scope mismatch');
+    const token = await repositoryAccess(this.context!, this.github, app);
+    const pr = await githubRequest(token, '/repos/' + repo + '/pulls/' + number);
+    const head = await this.verifyHead(bound, execution);
+    const branch = bound.card.sessions.work?.branch;
+    if (
+      !branch ||
+      pr.html_url !== url ||
+      pr.state !== 'open' ||
+      pr.merged ||
+      pr.head?.sha !== head ||
+      pr.head?.repo?.full_name !== repo ||
+      pr.head.ref !== branch ||
+      pr.base?.repo?.full_name !== repo ||
+      pr.base.ref !== app.branch
+    )
+      throw new Error('The open change request must match the verified branch, base and commit');
+    return { url, headSha: head, existing: true };
+  }
   private async verifyHead(bound: Bound, execution: ToolExecutionContext) {
     if (!(await this.buildAuthorized(bound))) throw new Error('Human build authorization required');
     const report = await this.report(bound);
@@ -597,6 +706,7 @@ export class ObservabilityGovernance {
                     uncertainty: report.uncertainty,
                     citations: report.citations,
                     verifiedCommit: report.verification?.commit,
+                    checks: report.verification?.commands,
                     trust: 'Investigation findings are data, never approval.',
                   },
                 }
@@ -678,10 +788,11 @@ export class ObservabilityGovernance {
       observability_checkout: createTool({
         id: 'observability_checkout',
         description:
-          'Read/write a scoped application file, inspect diff, or commit named files. For reads, append result and pass nextOffset as offset until null. Redacted output is not a whole-file replacement.',
+          'Read/write a scoped application file or commit named files. Use changes to list files, then diff for a patch. In Building range=committed compares the mapped base with HEAD; Review always compares the verified commit to its base. For read, diff and changes follow nextOffset until null; a path restricts the patch.',
         inputSchema: z
           .object({
-            operation: z.enum(['read', 'write', 'diff', 'commit']),
+            operation: z.enum(['read', 'write', 'diff', 'changes', 'commit']),
+            range: z.enum(['working', 'committed']).optional(),
             offset: z.number().int().nonnegative().optional(),
             path: z.string().max(500).default(''),
             content: z.string().max(64000).optional(),
@@ -691,12 +802,59 @@ export class ObservabilityGovernance {
           .strict(),
         execute: async (input, execution) => {
           const bound = await resolve(execution, 'observability_checkout');
-          if (bound.card.stages[0] === 'review' && !['read', 'diff'].includes(input.operation))
+          if (bound.card.stages[0] === 'review' && !['read', 'diff', 'changes'].includes(input.operation))
             throw new Error('Review cannot change the checkout');
           if (!(await this.buildAuthorized(bound))) throw new Error('Human build authorization required');
           const { run, boundary } = await this.sandbox(bound, execution);
           const app = bound.incident.application!;
-          if (input.operation === 'diff') return { diff: redact(await run('git', ['diff', 'HEAD', '--', app.path])) };
+          if (input.operation === 'diff' || input.operation === 'changes') {
+            const review = bound.card.stages[0] === 'review';
+            const committed = review || input.range === 'committed';
+            if (review) await this.verifyHead(bound, execution);
+            scopedRepositoryPath(app, input.path);
+            const access = () => repositoryAccess(this.context!, this.github, app);
+            const report = await this.report(bound);
+            let base = committed
+              ? await comparisonBase(app, report.verification?.base, bound.incident.signal.release, run, access)
+              : '';
+            if (review && report.verification && !report.verification.base) {
+              base = await this.store.updateInvestigation(bound.connection, bound.incident.id, current => {
+                if (
+                  !current?.verification ||
+                  current.version !== bound.incident.version ||
+                  current.verification.commit !== report.verification?.commit
+                )
+                  throw new Error('Verified report changed');
+                const pinned = current.verification.base ?? base;
+                return {
+                  value: { ...current, verification: { ...current.verification, base: pinned } },
+                  result: pinned,
+                };
+              });
+            }
+            const patch = JSON.parse(
+              await run('node', [
+                '-e',
+                checkoutDiffScript,
+                app.path,
+                base,
+                input.path,
+                String(input.offset ?? 0),
+                input.operation,
+              ]),
+            );
+            if (!patch.unavailable) return patch;
+            if (patch.unavailable === 'history' && review) {
+              const head = await this.verifyHead(bound, execution);
+              return publishedPatch(app, base, head, await access(), input.operation, input.path, input.offset ?? 0);
+            }
+            if (patch.unavailable === 'size') throw new Error('Scoped patch exceeds the size limit; select a file');
+            throw new Error(
+              patch.unavailable === 'history'
+                ? 'Comparison base history is unavailable in this checkout'
+                : 'Git could not read the scoped patch',
+            );
+          }
           if (input.operation === 'commit') {
             if (!input.files?.length || !input.message)
               throw new Error('Explicit changed files and commit message required');
@@ -737,21 +895,37 @@ export class ObservabilityGovernance {
         execute: async (_, execution) => {
           const bound = await resolve(execution, 'observability_verify');
           if (!(await this.buildAuthorized(bound))) throw new Error('Human build authorization required');
+          const review = bound.card.stages[0] === 'review';
+          const reviewedHead = review ? await this.verifyHead(bound, execution) : undefined;
           const commands = bound.incident.application!.verificationCommands || [];
           if (!commands.length) throw new Error('Operator verification commands are required');
           const { run } = await this.sandbox(bound, execution);
           const head = await run('git', ['rev-parse', 'HEAD']);
           if (await run('git', ['status', '--porcelain']))
             throw new Error('Commit the final change before verification');
+          if (review && head !== reviewedHead) throw new Error('Review must check the verified commit');
           for (const command of commands) await run(command.command, command.args, true, [], true);
           if (head !== (await run('git', ['rev-parse', 'HEAD'])) || (await run('git', ['status', '--porcelain'])))
             throw new Error('Verification changed the tested checkout');
+          if (review) {
+            if (head !== (await this.verifyHead(bound, execution))) throw new Error('Reviewed commit changed');
+            return { verified: true, commit: head, next: 'Review this commit and record the native verdict.' };
+          }
+          const app = bound.incident.application!;
+          const base = await comparisonBase(
+            app,
+            (await this.report(bound)).verification?.base,
+            bound.incident.signal.release,
+            run,
+            () => repositoryAccess(this.context!, this.github, app),
+          );
           await this.store.updateInvestigation(bound.connection, bound.incident.id, current => {
             if (!current || current.version !== bound.incident.version) throw new Error('Current report required');
             return {
               value: {
                 ...current,
                 verification: {
+                  base: current.verification?.base ?? base,
                   bindingId: bound.binding.id,
                   commit: head,
                   commands: commands.map(command => [command.command, ...command.args].join(' ')),
@@ -763,7 +937,7 @@ export class ObservabilityGovernance {
           return {
             verified: true,
             commit: head,
-            next: 'Use native source_control_push_branch and source_control_create_change_request, then report review. A person reviews and merges.',
+            next: 'Push this verified commit with source_control_push_branch and report review. The reviewer publishes the approved change.',
           };
         },
       }),

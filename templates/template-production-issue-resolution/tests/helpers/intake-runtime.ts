@@ -175,7 +175,7 @@ export function signal(id: string, overrides: Partial<Signal> = {}): Signal {
 export async function runtime(
   backend: 'libsql' | 'postgres',
   endpoint: string,
-  polling?: { proxy: string; ca: string },
+  polling?: { proxy: string; ca: string; timeoutMs?: number; leaseMs?: number },
 ) {
   const root = await mkdtemp(join(tmpdir(), `intake-${backend}-`));
   const listenPort = await port();
@@ -242,8 +242,8 @@ export async function runtime(
               lookbackMs: 3600000,
               overlapMs: 1000,
               pageSize: 2,
-              timeoutMs: 900,
-              leaseMs: 1600,
+              timeoutMs: polling.timeoutMs ?? 900,
+              leaseMs: polling.leaseMs ?? 1600,
             },
           }
         : {}),

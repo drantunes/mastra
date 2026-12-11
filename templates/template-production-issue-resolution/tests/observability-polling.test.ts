@@ -26,7 +26,8 @@ for (const backend of ['libsql', 'postgres'] as const) {
         else json(request.response, [snapshot]);
       } else json(request.response, []);
     });
-    const app = await runtime(backend, model.endpoint, provider);
+    // The first page stays open across ten webhook commits and a real model turn.
+    const app = await runtime(backend, model.endpoint, { ...provider, timeoutMs: 15000, leaseMs: 20000 });
     t.after(() => app.close());
     await until(
       async () => firstPage.length,
@@ -380,7 +381,13 @@ test('daily polling covers missed hours and resumes the committed page with a ne
     return value;
   };
   const first = await claim();
-  await store.completePoll(first, []);
+  const retainedFrom = new Date(Date.parse(first.state.windowStart!) + 1000).toISOString();
+  await store.completePoll(first, [], undefined, retainedFrom);
+  assert.deepEqual((await store.pollSchedule(connection))!.lastRetentionGap, {
+    start: first.state.windowStart,
+    end: retainedFrom,
+    reason: 'provider_retention',
+  });
   const target = Date.parse(first.state.windowEnd!) + 86400000;
   now.mock.mockImplementation(() => target);
   const occurrence = { ...signal('midday'), observedAt: new Date(target - 43200000).toISOString() };

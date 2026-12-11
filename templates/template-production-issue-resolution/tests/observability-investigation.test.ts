@@ -282,6 +282,14 @@ test('evidence_tools_enforce_binding_and_retention', { timeout: 120000 }, async 
       });
     return json(request.response, []);
   });
+  const observed = (await runtime.integration.store.incident(incident.incidentId))!;
+  await runtime.integration.store.receive(incident.connection, 'sentry', 'cumulative-snapshot', {
+    ...observed.signal,
+    countMode: 'snapshot',
+    occurrenceId: 'cumulative',
+    release: undefined,
+    references: [{ kind: 'issue', id: 'issue-1' }],
+  });
   const stack = await bound.call('observability_evidence', { kind: 'stack' });
   assert.equal(stack.status, 'available');
   assert.match(JSON.stringify(stack), /checkout.ts:14/);

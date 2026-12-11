@@ -814,11 +814,33 @@ test('trace changes and aggregate snapshots retain one task and the applicable e
     assert.equal(state.eligibility, 'eligible');
     assert.ok(state.signal.references.some(ref => ref.id === 'new-event'));
     assert.equal((await db.ops.findMany(tables.tasks, { incident: incidentId })).length, 1);
+    for (const [delivery, offset, environment] of [
+      ['current-snapshot', 3000, 'production'],
+      ['late-event', 2000, 'staging'],
+      ['next-snapshot', 4000, 'production'],
+    ] as const) {
+      const observation =
+        delivery === 'late-event'
+          ? {
+              ...event,
+              references: [{ kind: 'event' as const, id: 'staging-event' }],
+            }
+          : snapshot;
+      await store.receive(connection, 'sentry', order + delivery, {
+        ...observation,
+        environment,
+        occurrenceId: delivery,
+        observedAt: new Date(Date.parse(event.observedAt) + offset).toISOString(),
+      });
+    }
+    const retained = (await store.incident(incidentId))!;
+    assert.equal(retained.latestOccurrence?.environment, 'production');
+    assert.ok(retained.signal.references.some(ref => ref.id === 'new-event'));
     await store.receive(connection, 'sentry', order + '-4', {
       ...snapshot,
       release: 'v2',
       occurrenceId: 'new-snapshot',
-      observedAt: new Date(Date.parse(next.observedAt) + 1000).toISOString(),
+      observedAt: new Date(Date.parse(next.observedAt) + 4000).toISOString(),
     });
     const newer = (await store.incident(incidentId))!;
     assert.ok(newer.version > old.version);

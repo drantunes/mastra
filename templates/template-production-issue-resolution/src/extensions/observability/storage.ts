@@ -263,7 +263,7 @@ function eventEvidence(signal: Signal) {
 function facts(signal: Signal): string {
   // Occurrence counters/timestamps change without requiring the same symptom to be classified again.
   return identity(
-    JSON.stringify({
+    canonical({
       kind: signal.kind,
       status: signal.status,
       severity: signal.severity,
@@ -273,7 +273,10 @@ function facts(signal: Signal): string {
       origin: signal.origin,
       release: signal.release,
       metric: signal.metric,
-      references: signal.references.filter(reference => !occurrenceReference(reference)),
+      references: signal.references
+        .filter(reference => !occurrenceReference(reference))
+        .map(canonical)
+        .sort(),
     }),
   );
 }
@@ -596,20 +599,22 @@ export class IntakeStorage {
     }
     const priorEvidence = previous?.latestOccurrence ?? (previous && eventEvidence(previous.signal));
     const receivedEvidence = eventEvidence(signal);
-    const latest =
-      !ambiguous &&
-      receivedEvidence &&
-      (!priorEvidence || Date.parse(receivedEvidence.observedAt) >= Date.parse(priorEvidence.observedAt))
-        ? receivedEvidence
-        : priorEvidence;
+    // Keep the newest applicable occurrence ahead of late observations from
+    // other scopes. If the current release has no event, retain its predecessor
+    // as historical evidence without exposing it to current stack lookups.
+    const applicable = (event: NonNullable<typeof priorEvidence>) =>
+      event.project === incident.signal.project &&
+      event.service === incident.signal.service &&
+      event.environment === incident.signal.environment &&
+      event.release === incident.signal.release;
+    const candidates = [priorEvidence, !ambiguous ? receivedEvidence : undefined]
+      .filter((event): event is NonNullable<typeof priorEvidence> => Boolean(event))
+      .reverse()
+      .sort((left, right) => Date.parse(right.observedAt) - Date.parse(left.observedAt));
+    const latest = candidates.find(applicable) ?? candidates[0];
     if (latest) {
       incident.latestOccurrence = latest;
-      if (
-        latest.project === incident.signal.project &&
-        latest.service === incident.signal.service &&
-        latest.environment === incident.signal.environment &&
-        latest.release === incident.signal.release
-      ) {
+      if (applicable(latest)) {
         const stable = incident.signal.references.filter(reference => !occurrenceReference(reference));
         incident.signal = { ...incident.signal, references: [...stable, ...latest.references].slice(0, 20) };
       }

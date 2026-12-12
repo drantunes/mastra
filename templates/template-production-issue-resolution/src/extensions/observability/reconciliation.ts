@@ -5,6 +5,7 @@ import type { IntegrationContext } from '@mastra/factory';
 import type { Connection, ObservabilityConfiguration } from '../../core/observability.ts';
 import { ProviderReadError, type ProviderAdapter, type IssueState } from './contracts.ts';
 import { identity, configurationIdentity, IntakeStorage, tables, type Incident } from './storage.ts';
+import { issueActionsIndexed } from './queue-index.ts';
 
 export type DispositionMember = { incidentId: string; cardId: string; version: number };
 export type FinalDisposition = {
@@ -31,11 +32,13 @@ export type IssueAction = {
   requested: 'resolved' | 'ignored';
   baseline: Pick<Incident['signal'], 'observedAt' | 'count' | 'issueCount' | 'occurrenceId'> & {
     countMode?: Incident['signal']['countMode'];
+    eventCountLowerBound?: number;
   };
   status: 'pending' | 'confirmed' | 'blocked' | 'retired';
   reason: string;
   observed?: IssueState;
   writeStartedAt?: string;
+  writeBaselineIssueCount?: number;
   attempts: number;
   due: number;
   leaseUntil: number;
@@ -54,6 +57,21 @@ export function actionCurrent(incident: Incident | undefined, action: IssueActio
     incident.signal.references.some(ref => ref.kind === 'issue' && ref.id === action.issueId),
   );
 }
+async function incidentIssueActions(ops: FactoryStorageOps, connection: string, incidentId: string) {
+  const indexed = await issueActionsIndexed(ops, connection);
+  const rows = await ops.findMany<Row<IssueAction>>(tables.issueActions, {
+    connection,
+    ...(indexed ? { incident: incidentId } : {}),
+  });
+  return rows.filter(row => row.data.incidentId === incidentId);
+}
+function exactIssueCount(action: IssueAction, provider: string) {
+  return (
+    action.writeBaselineIssueCount ??
+    action.baseline.issueCount ??
+    (provider === 'sentry' ? undefined : action.baseline.count)
+  );
+}
 export async function observeIssueActions(
   ops: FactoryStorageOps,
   connection: string,
@@ -61,45 +79,50 @@ export async function observeIssueActions(
   provider: string,
   signal: Incident['signal'],
   statusOnly: boolean,
+  newEvent: boolean,
 ) {
-  const rows = await ops.findMany<Row<IssueAction>>(tables.issueActions, { connection });
+  const rows = await incidentIssueActions(ops, connection, incidentId);
   let confirmation = false;
   let recurrence = false;
-  for (const row of rows.filter(row => row.data.incidentId === incidentId)) {
+  for (const row of rows) {
     const action = row.data;
     if (['retired', 'blocked'].includes(action.status)) continue;
     const baseline = action.baseline;
-    const baselineCount = baseline.issueCount ?? (provider === 'sentry' ? undefined : baseline.count);
+    const baselineCount = exactIssueCount(action, provider);
     const issueCount = signal.issueCount ?? (provider === 'sentry' ? undefined : signal.count);
-    const later =
-      Date.parse(signal.observedAt) > Date.parse(baseline.observedAt) ||
-      (baselineCount !== undefined && (issueCount ?? signal.count) > baselineCount);
+    const expectedCount = baselineCount ?? baseline.eventCountLowerBound ?? baseline.count;
+    const order = Date.parse(signal.observedAt) - Date.parse(baseline.observedAt);
+    const later = order > 0 || (baselineCount !== undefined && issueCount !== undefined && issueCount > baselineCount);
+    const requestedStatus = signal.status === action.requested && statusOnly && action.attempts > 0;
     // Poll and webhook snapshots can name the same observation using different scoped counts.
     const sameSnapshot =
       action.status === 'pending' &&
       !action.writeStartedAt &&
       statusOnly &&
       signal.countMode === 'snapshot' &&
-      baseline.countMode === 'snapshot' &&
-      issueCount !== undefined &&
-      issueCount === baselineCount;
+      (baseline.countMode === 'snapshot' || baseline.eventCountLowerBound !== undefined) &&
+      (issueCount === undefined ||
+        (baselineCount === undefined && !baseline.eventCountLowerBound) ||
+        issueCount === expectedCount);
     if (
-      signal.status === 'open' &&
-      (later ||
-        (Date.parse(signal.observedAt) === Date.parse(action.baseline.observedAt) &&
-          !sameSnapshot &&
-          signal.occurrenceId !== action.baseline.occurrenceId))
+      (signal.status === 'open' &&
+        (later ||
+          (order === 0 &&
+            !sameSnapshot &&
+            signal.occurrenceId !== baseline.occurrenceId &&
+            (signal.countMode === 'snapshot' || newEvent)))) ||
+      (requestedStatus && action.status === 'pending' && action.writeBaselineIssueCount !== undefined && later)
     ) {
       action.status = 'retired';
       recurrence = true;
       action.reason = 'Later recurrence or ambiguous reopening; fresh decision required';
     } else if (
-      signal.status === action.requested &&
-      statusOnly &&
+      requestedStatus &&
       issueCount !== undefined &&
-      issueCount <= (baselineCount ?? baseline.count) &&
-      Date.parse(signal.observedAt) >= Date.parse(action.baseline.observedAt) &&
-      action.attempts > 0
+      (action.writeBaselineIssueCount === undefined && baseline.eventCountLowerBound === undefined
+        ? issueCount <= expectedCount
+        : issueCount === expectedCount && issueCount >= (baseline.eventCountLowerBound ?? 0)) &&
+      order >= 0
     ) {
       // Status webhooks do not prove archive conditions. Keep pending archival
       // eligible for policy-aware provider readback without changing its version.
@@ -245,16 +268,11 @@ export class ReconciliationWorker extends MastraWorker {
     };
     // Only a durable accepted newer transition can supersede an older decision.
     const superseded = async () => {
-      const all = await this.store.storage.ops.findMany<Row<IssueAction>>(tables.issueActions, {
-        connection: connection.id,
-      });
+      const all = await this.store.transaction(connection.id, ops =>
+        incidentIssueActions(ops, connection.id, action!.incidentId),
+      );
       for (const row of all) {
-        if (
-          row.id === id ||
-          row.data.incidentId !== action!.incidentId ||
-          row.data.history[0]!.at < action!.history[0]!.at
-        )
-          continue;
+        if (row.id === id || row.data.history[0]!.at < action!.history[0]!.at) continue;
         const newer = await disposition(this.store, row.data.decisionId);
         if (!newer) continue;
         const accepted = await this.context.runtime?.workItems.getTransitionResultByIngress(
@@ -267,7 +285,7 @@ export class ReconciliationWorker extends MastraWorker {
       }
       return false;
     };
-    const current = async (reserveWrite = false) => {
+    const current = async (provedIssueCount?: number) => {
       if (await superseded()) {
         await save('retired', 'Superseding accepted decision');
         return false;
@@ -285,9 +303,10 @@ export class ReconciliationWorker extends MastraWorker {
           );
           return false;
         }
-        if (reserveWrite) {
+        if (provedIssueCount !== undefined) {
           if (latest.writeStartedAt) return false;
           latest.writeStartedAt = new Date().toISOString();
+          latest.writeBaselineIssueCount = provedIssueCount;
           latest.history.push({ at: latest.writeStartedAt, outcome: 'Write reserved after current authority check' });
           await ops.updateMany(tables.issueActions, { id }, { data: latest });
         }
@@ -321,28 +340,35 @@ export class ReconciliationWorker extends MastraWorker {
           ? state.substatus === 'archived_forever'
           : state.substatus === 'archived_until_condition_met' &&
             state.ignoreDuration === policy.archivePolicy.minutes));
+    const baseline = action.baseline;
+    const observedOrder = (state: IssueState) => Date.parse(state.lastSeen) - Date.parse(baseline.observedAt);
+    const later = (state: IssueState) => {
+      const exactCount = exactIssueCount(action!, connection.provider);
+      return observedOrder(state) > 0 || (exactCount !== undefined && state.count > exactCount);
+    };
     let writing = false;
     try {
       action.observed = await adapter.readIssue(request());
+      if (later(action.observed)) return save('retired', 'Provider has a later recurrence');
       if (matches(action.observed)) return save('confirmed', 'Requested provider state verified');
       if (action.writeStartedAt)
         return save('blocked', 'Prior write is ambiguous or issue reopened; fresh decision required');
       if (action.observed.status !== 'open') return save('blocked', 'Provider state changed since decision');
-      const baselineCount =
-        action.baseline.issueCount ?? (connection.provider === 'sentry' ? undefined : action.baseline.count);
+      const eventCount = baseline.eventCountLowerBound;
+      const comparableCount = exactIssueCount(action, connection.provider) ?? eventCount ?? baseline.count;
+      // Equality to a lower bound accounts for every provider occurrence. Legacy
+      // actions retain the comparison used before explicit event evidence.
       if (
-        Date.parse(action.observed.lastSeen) > Date.parse(action.baseline.observedAt) ||
-        (baselineCount !== undefined && action.observed.count > baselineCount)
+        action.observed.count !== comparableCount ||
+        (eventCount !== undefined && (observedOrder(action.observed) !== 0 || action.observed.count < eventCount))
       )
-        return save('retired', 'Provider has a later recurrence');
-      // A legacy or event-only signal may prove only a lower bound for the global total.
-      if (baselineCount === undefined && action.observed.count !== action.baseline.count)
         return save('blocked', 'Issue-wide baseline unavailable; fresh observation required');
-      if (!(await current(true))) return;
+      if (!(await current(action.observed.count))) return;
       writing = true;
       await adapter.updateIssue(request(), { status: action.requested, archivePolicy: policy.archivePolicy });
       writing = false;
       action.observed = await adapter.readIssue(request());
+      if (later(action.observed)) return save('retired', 'Provider has a later recurrence');
       if (matches(action.observed)) return save('confirmed', 'Provider write and readback confirmed');
       return save('blocked', 'Write did not confirm requested state or issue reopened; fresh decision required');
     } catch (error) {

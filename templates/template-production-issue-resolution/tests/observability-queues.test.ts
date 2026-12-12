@@ -14,14 +14,16 @@ import { claimPageSize } from '../src/extensions/observability/queue-index.ts';
 import { signal } from './helpers/intake-runtime.ts';
 
 const require = createRequire(import.meta.url);
-const postgres = process.env.F3_TEST_POSTGRES_URL || process.env.F2_TEST_POSTGRES_URL;
+const postgres =
+  process.env.QUEUE_TEST_POSTGRES_URL || process.env.F3_TEST_POSTGRES_URL || process.env.F2_TEST_POSTGRES_URL;
 const median = (values: number[]) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
 for (const backend of ['libsql', 'postgres'] as const)
   test(
     `${backend} indexed queues survive upgrades, competing workers and large completed histories`,
     {
       timeout: 120000,
-      skip: backend === 'postgres' && !postgres ? 'Set F3_TEST_POSTGRES_URL to an isolated PostgreSQL database' : false,
+      skip:
+        backend === 'postgres' && !postgres ? 'Set QUEUE_TEST_POSTGRES_URL to an isolated PostgreSQL database' : false,
     },
     async t => {
       const root = await mkdtemp(join(tmpdir(), 'observability-queue-'));

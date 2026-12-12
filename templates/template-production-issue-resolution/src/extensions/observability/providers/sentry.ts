@@ -173,6 +173,8 @@ export const sentryProvider: ProviderAdapter = {
       });
     } else if (['issue', 'event', 'error'].includes(resource || '') && issue) {
       const projectId = typeof issue.project === 'object' ? issue.project.id : issue.project;
+      if ((event?.issue_id && event.issue_id !== issue.id) || (event?.project && event.project !== projectId))
+        throw new Error('Event does not belong to the reported issue');
       const tags = Object.fromEntries(event?.tags || []);
       const observedAt =
         event?.datetime || (event?.timestamp ? new Date(Number(event.timestamp) * 1000).toISOString() : issue.lastSeen);
@@ -184,7 +186,7 @@ export const sentryProvider: ProviderAdapter = {
           `${issue.id}:${observedAt}:${issue.count || 1}:${parsed.action === 'resolved' ? 'resolved' : ['ignored', 'archived'].includes(parsed.action) ? 'ignored' : issue.status}`,
         countMode: event ? 'event' : 'snapshot',
         count: issue.count || 1,
-        issueCount: issue.count,
+        issueCount: issue.lastSeen && Date.parse(issue.lastSeen) === Date.parse(observedAt) ? issue.count : undefined,
         kind: 'exception',
         severity: issue.level,
         status:

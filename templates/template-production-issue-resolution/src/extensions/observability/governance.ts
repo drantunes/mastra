@@ -390,6 +390,11 @@ export class ObservabilityGovernance {
           )
             throw new Error('Incident changed while recording disposition');
           const actionId = identity(id, target.member.incidentId, target.issueId);
+          const observation = incident.issueObservation;
+          const recordedIssueCount =
+            observation && Date.parse(observation.observedAt) === Date.parse(incident.signal.observedAt)
+              ? observation.count
+              : incident.signal.issueCount;
           const action: IssueAction = {
             id: actionId,
             decisionId: id,
@@ -402,7 +407,8 @@ export class ObservabilityGovernance {
             baseline: {
               observedAt: incident.signal.observedAt,
               count: incident.signal.count,
-              issueCount: incident.signal.issueCount,
+              issueCount: recordedIssueCount,
+              ...(incident.provider === 'sentry' ? { eventCountLowerBound: incident.distinctEvents || 0 } : {}),
               countMode: incident.signal.countMode,
               occurrenceId: incident.signal.occurrenceId,
             },

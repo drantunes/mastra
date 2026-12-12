@@ -2,16 +2,35 @@ import type { FactoryStorageOps } from '@mastra/core/storage';
 
 export const queueTables = ['observability_pretriage', 'observability_handoffs'];
 export const bindingTable = 'observability_card_bindings';
-export const indexTables = [...queueTables, bindingTable];
+export const issueActionTable = 'observability_issue_actions';
+export const queueIndexTable = 'observability_queue_index';
+export const legacyIndexTableCount = queueTables.length + 1;
+export const indexTables = [...queueTables, bindingTable, issueActionTable];
+export const issueActionIndexVersion = 2;
 export const claimPageSize = 32;
 export type QueueIndex = {
   mode: 'compatibility' | 'reconciling' | 'indexed';
+  version?: typeof issueActionIndexVersion;
+  legacyReadersIndexed?: boolean;
   table: number;
   cursor?: string;
   complete: boolean;
   checked: number;
   repaired: number;
 };
+export function queueReadersIndexed(state?: QueueIndex) {
+  return (
+    state?.mode === 'indexed' ||
+    (state?.legacyReadersIndexed === true && (state.mode === 'reconciling' || state.table >= legacyIndexTableCount))
+  );
+}
+export function issueActionCheckpointComplete(state?: QueueIndex) {
+  return state?.version === issueActionIndexVersion && state.complete && state.table === indexTables.length;
+}
+export async function issueActionsIndexed(ops: FactoryStorageOps, connection: string) {
+  const state = (await ops.findOne<{ data: QueueIndex }>(queueIndexTable, { id: connection }))?.data;
+  return state?.mode === 'indexed' && issueActionCheckpointComplete(state);
+}
 export function indexColumns(table: string, data: unknown): Record<string, unknown> {
   const value = data as Record<string, unknown>;
   if (queueTables.includes(table))
@@ -20,6 +39,7 @@ export function indexColumns(table: string, data: unknown): Record<string, unkno
       readyAt: Math.max(Number(value.due) || 0, Number(value.leaseUntil) || 0),
     };
   if (table === bindingTable) return { cardId: value.cardId || null };
+  if (table === issueActionTable) return { incident: value.incidentId || null };
   return {};
 }
 

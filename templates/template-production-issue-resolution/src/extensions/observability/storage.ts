@@ -12,7 +12,13 @@ import {
   claimPageSize,
   indexColumns,
   indexTables,
+  issueActionCheckpointComplete,
+  issueActionIndexVersion,
+  issueActionTable,
+  legacyIndexTableCount,
   maintainingOps,
+  queueIndexTable,
+  queueReadersIndexed,
   queueTables,
   type QueueIndex,
 } from './queue-index.ts';
@@ -31,8 +37,8 @@ export const tables = {
   approvals: 'observability_build_approvals',
   buildIntents: 'observability_build_intents',
   dispositions: 'observability_dispositions',
-  issueActions: 'observability_issue_actions',
-  queueIndex: 'observability_queue_index',
+  issueActions: issueActionTable,
+  queueIndex: queueIndexTable,
 };
 const pollProgressTable = 'observability_poll_progress';
 const schemas: CollectionSchema[] = [...Object.values(tables), pollProgressTable].map(name => ({
@@ -40,7 +46,7 @@ const schemas: CollectionSchema[] = [...Object.values(tables), pollProgressTable
   columns: {
     id: { type: 'text', primaryKey: true },
     connection: { type: 'text' },
-    ...([tables.occurrences, tables.tasks].includes(name)
+    ...([tables.occurrences, tables.tasks, tables.issueActions].includes(name)
       ? { incident: { type: 'text' as const, nullable: true } }
       : {}),
     ...(queueTables.includes(name)
@@ -62,6 +68,9 @@ const schemas: CollectionSchema[] = [...Object.values(tables), pollProgressTable
       ? [{ name: `${name}_ready`, columns: ['connection', 'runnable', 'readyAt', 'id'] }]
       : []),
     ...(name === bindingTable ? [{ name: `${name}_card`, columns: ['cardId', 'id'] }] : []),
+    ...(name === tables.issueActions
+      ? [{ name: `${name}_connection_incident`, columns: ['connection', 'incident'] }]
+      : []),
     ...(name === tables.buildIntents
       ? [{ name: `${name}_incident_version`, columns: ['incident', 'version', 'id'] }]
       : []),
@@ -81,6 +90,7 @@ export type Incident = {
   latestOccurrence?: Pick<Signal, 'project' | 'service' | 'environment' | 'release' | 'observedAt' | 'references'>;
   ingressRevision?: number;
   distinctEvents: number;
+  issueObservation?: { observedAt: string; count: number };
   snapshotCount: number;
   count: number;
   firstSeen: string;
@@ -394,7 +404,14 @@ export class IntakeStorage {
           await ops.insertOne(tables.queueIndex, {
             id: connection.id,
             connection: connection.id,
-            data: { mode: 'compatibility', table: 0, complete: false, checked: 0, repaired: 0 },
+            data: {
+              mode: 'compatibility',
+              version: issueActionIndexVersion,
+              table: 0,
+              complete: false,
+              checked: 0,
+              repaired: 0,
+            },
           });
         // The active configuration fences workers from an older replica. A
         // connection's provider/installation identity stays pinned across reloads.
@@ -601,6 +618,7 @@ export class IntakeStorage {
       });
     const existingOccurrence = await ops.findOne(tables.occurrences, { id: occurrenceId });
     if (existingOccurrence && authoritativeBeforeRevision === undefined) return { duplicate: true, incidentId };
+    const newEvent = !existingOccurrence && signal.countMode === 'event';
     if (!existingOccurrence)
       await ops.insertOne(tables.occurrences, {
         id: occurrenceId,
@@ -623,7 +641,15 @@ export class IntakeStorage {
     const previousFacts =
       comparable && facts(enrichedSnapshot ? { ...comparable, release: signal.release } : comparable);
     const statusOnly = Boolean(previous && facts({ ...signal, status: previous.signal.status }) === previousFacts);
-    const actionObservation = await observeIssueActions(ops, connection.id, incidentId, provider, signal, statusOnly);
+    const actionObservation = await observeIssueActions(
+      ops,
+      connection.id,
+      incidentId,
+      provider,
+      signal,
+      statusOnly,
+      newEvent,
+    );
     const stale = previous && Date.parse(signal.observedAt) < Date.parse(previous.signal.observedAt);
     const fingerprint = facts(signal);
     const authoritative =
@@ -656,7 +682,23 @@ export class IntakeStorage {
           reconcile: false,
           history: [],
         };
-    incident.distinctEvents += !existingOccurrence && signal.countMode === 'event' ? 1 : 0;
+    if (newEvent) incident.distinctEvents = (incident.distinctEvents ?? 0) + 1;
+    if (provider === 'sentry') {
+      const last =
+        previous?.issueObservation ??
+        (comparable?.issueCount === undefined
+          ? undefined
+          : { observedAt: comparable.observedAt, count: comparable.issueCount });
+      // Keep issue detail across representations of the same observation. A
+      // scoped list snapshot or event alert cannot replace an issue-wide count.
+      const observedAt = Date.parse(signal.observedAt);
+      const lastAt = last ? Date.parse(last.observedAt) : -Infinity;
+      incident.issueObservation =
+        signal.issueCount !== undefined &&
+        (observedAt > lastAt || (observedAt === lastAt && signal.issueCount > (last?.count ?? 0)))
+          ? { observedAt: signal.observedAt, count: signal.issueCount }
+          : last;
+    }
     let snapshotChanged = false;
     if (signal.countMode === 'snapshot' && signal.count >= incident.snapshotCount) {
       const through = signal.lastSeen || signal.observedAt;
@@ -677,7 +719,7 @@ export class IntakeStorage {
       !incident.snapshotThrough ||
       Date.parse(observedAt) > Date.parse(incident.snapshotThrough) ||
       Boolean(incident.snapshotFrom && Date.parse(observedAt) < Date.parse(incident.snapshotFrom));
-    if (!existingOccurrence && signal.countMode === 'event' && outsideSnapshot(signal.observedAt)) incident.count++;
+    if (newEvent && outsideSnapshot(signal.observedAt)) incident.count++;
     if (snapshotChanged) {
       // Only a new snapshot needs historical overlap reconciliation. Ordinary
       // event receipts increment stored counters without reading history.
@@ -1096,7 +1138,7 @@ export class IntakeStorage {
         },
       );
       for (const state of states) {
-        if (state.data.mode === 'indexed') continue;
+        if (queueReadersIndexed(state.data)) continue;
         let after: string | undefined;
         do {
           const rows = await this.storage.ops.findMany<Row<{ cardId?: string }>>(
@@ -1272,7 +1314,7 @@ export class IntakeStorage {
   }
   private async candidates<T>(ops: FactoryStorageOps, table: string, connection: string): Promise<Row<T>[]> {
     const index = (await ops.findOne<Row<QueueIndex>>(tables.queueIndex, { id: connection }))?.data;
-    if (index?.mode !== 'indexed') return ops.findMany<Row<T>>(table, { connection }, { orderBy: [['id', 'asc']] });
+    if (!queueReadersIndexed(index)) return ops.findMany<Row<T>>(table, { connection }, { orderBy: [['id', 'asc']] });
     const rows = await ops.findMany<Row<T> & { readyAt: number }>(
       table,
       { connection, runnable: true },
@@ -1303,6 +1345,8 @@ export class IntakeStorage {
       if (action === 'rollback' || action === 'reconcile') {
         Object.assign(state, {
           mode: action === 'rollback' ? 'compatibility' : 'reconciling',
+          version: issueActionIndexVersion,
+          legacyReadersIndexed: action === 'reconcile' && queueReadersIndexed(state),
           table: 0,
           cursor: undefined,
           complete: false,
@@ -1310,10 +1354,22 @@ export class IntakeStorage {
           repaired: 0,
         });
       } else if (action === 'activate') {
+        if (!issueActionCheckpointComplete(state) || state.mode === 'compatibility')
+          throw new Error('Final reconciliation required');
         if (state.mode === 'indexed') return state;
-        if (state.mode !== 'reconciling' || !state.complete) throw new Error('Final reconciliation required');
         state.mode = 'indexed';
-      } else if (!state.complete && state.mode !== 'indexed') {
+        delete state.legacyReadersIndexed;
+      } else {
+        if (state.version !== issueActionIndexVersion || (state.complete && !issueActionCheckpointComplete(state))) {
+          // Earlier checkpoints covered task, handoff and binding projections.
+          // Their indexed readers can keep running while new coverage is verified.
+          state.legacyReadersIndexed = queueReadersIndexed(state);
+          state.mode = 'compatibility';
+          state.version = issueActionIndexVersion;
+          if (state.complete) state.table = legacyIndexTableCount;
+          state.complete = false;
+        }
+        if (state.complete || state.mode === 'indexed') return state;
         const table = indexTables[state.table];
         const rows = await ops.findMany<Row<unknown>>(
           table,

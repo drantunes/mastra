@@ -1,6 +1,8 @@
 import './helpers/investigation-environment.ts';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
 import { investigationRuntime, investigationWire, type WireRequest } from './helpers/investigation-runtime.ts';
@@ -10,9 +12,11 @@ import { tables } from '../src/extensions/observability/storage.ts';
 import { PollingWorker } from '../src/extensions/observability/polling.ts';
 import { providerRegistry } from '../src/extensions/observability/providers/index.ts';
 import { observabilityBoard } from '../src/configs/observability-board.ts';
+import type { FactoryStorage, FactoryStorageOps } from '@mastra/core/storage';
 
 const backends = ['libsql', ...(process.env.F4_TEST_POSTGRES_URL ? ['postgres'] : [])] as ('libsql' | 'postgres')[];
-type Runtime = Awaited<ReturnType<typeof investigationRuntime>>;
+const require = createRequire(import.meta.url);
+type StoredIssueAction = { id: string; incident: string | null; data: IssueAction };
 async function fixture(backend: 'libsql' | 'postgres', t: any, hybridSentry = false) {
   const wire = await investigationWire();
   const runtime = await investigationRuntime({ backend, reconciliation: true, hybridSentry });
@@ -245,11 +249,369 @@ test('resolve_linked_issue_or_group', { timeout: 120000 }, async t => {
     });
 });
 
+test('event_only_reconciliation_preserves_real_recurrences', { timeout: 120000 }, async t => {
+  for (const backend of backends)
+    await t.test(backend, async subtest => {
+      const f = await fixture(backend, subtest);
+      const deliverEvent = async (id: string, eventId: string, datetime: string) =>
+        f.receiver.send(
+          {
+            installation: { uuid: 'installation' },
+            action: 'triggered',
+            data: {
+              event: {
+                issue_id: id,
+                event_id: eventId,
+                project: 'checkout',
+                environment: 'production',
+                title: 'Checkout application exception',
+                datetime,
+              },
+            },
+          },
+          randomUUID(),
+          'event_alert',
+        );
+      const members = [];
+      const concurrentRecurrences = ['during-write', 'during-lost-ack', 'during-lost-ack-with-webhook'];
+      for (const id of [
+        'event-only',
+        'distinct-recurrence',
+        'unknown-history',
+        'already-resolved-after-recurrence',
+        ...concurrentRecurrences,
+      ]) {
+        const snapshot = issue(id, { count: id === 'unknown-history' ? '3' : '2' });
+        f.issues.set(id, snapshot);
+        assert.equal(
+          (await deliverEvent(id, `${id}-first`, new Date(Date.parse(snapshot.lastSeen) - 1000).toISOString())).body
+            .duplicate,
+          false,
+        );
+        assert.equal((await deliverEvent(id, `${id}-second`, snapshot.lastSeen)).body.duplicate, false);
+        assert.equal((await deliverEvent(id, `${id}-second`, snapshot.lastSeen)).body.duplicate, true);
+        members.push(await f.investigate());
+      }
+      await f.resolve(members);
+      assert.ok(
+        (await f.actions()).every(action => action.baseline.count === 1 && action.baseline.eventCountLowerBound === 2),
+      );
+      const recurrent = f.issues.get('distinct-recurrence')!;
+      recurrent.count = '3';
+      assert.equal((await deliverEvent(recurrent.id, 'third-event-at-the-same-time', recurrent.lastSeen)).status, 202);
+      const resolvedLater = f.issues.get('already-resolved-after-recurrence')!;
+      resolvedLater.status = 'resolved';
+      resolvedLater.count = '3';
+      resolvedLater.lastSeen = new Date(Date.parse(resolvedLater.lastSeen) + 1000).toISOString();
+      f.fault((request, id) => {
+        if (request.method !== 'PUT' || !concurrentRecurrences.includes(id)) return false;
+        const snapshot = f.issues.get(id)!;
+        snapshot.status = 'resolved';
+        snapshot.count = '3';
+        f.mutations.push(id);
+        if (id === 'during-write') json(request.response, []);
+        else request.response.destroy();
+        return true;
+      });
+      await f.worker().tick();
+      const awaitingReadback = (await f.actions()).filter(action => action.issueId.startsWith('during-lost-ack'));
+      assert.equal(awaitingReadback.length, 2);
+      assert.ok(awaitingReadback.every(action => action.status === 'pending' && action.writeStartedAt));
+      assert.equal(
+        (
+          await f.receiver.send(
+            {
+              installation: { uuid: 'installation' },
+              action: 'resolved',
+              data: { issue: f.issues.get('during-lost-ack-with-webhook') },
+            },
+            randomUUID(),
+          )
+        ).status,
+        202,
+      );
+      const webhookOutcome = (await f.actions()).find(
+        action => action.issueId === 'during-lost-ack-with-webhook',
+      )!.status;
+      await f.runtime.restartObservability();
+      await setTimeout(2200);
+      await f.worker().tick();
+      const actions = await f.actions();
+      const outcomes = Object.fromEntries(actions.map(action => [action.issueId, action.status]));
+      assert.deepEqual(
+        { ...outcomes, webhookOutcome },
+        {
+          'event-only': 'confirmed',
+          'distinct-recurrence': 'retired',
+          'unknown-history': 'blocked',
+          'already-resolved-after-recurrence': 'retired',
+          'during-write': 'retired',
+          'during-lost-ack': 'retired',
+          'during-lost-ack-with-webhook': 'retired',
+          webhookOutcome: 'retired',
+        },
+      );
+      for (const action of actions.filter(action => concurrentRecurrences.includes(action.issueId))) {
+        assert.equal(action.baseline.issueCount, undefined);
+        assert.equal(action.writeBaselineIssueCount, 2);
+        assert.equal(f.issues.get(action.issueId)!.lastSeen, action.baseline.observedAt);
+        if (action.issueId !== 'during-lost-ack-with-webhook') assert.equal(action.observed?.count, 3);
+      }
+      const initialMutations = ['event-only', ...concurrentRecurrences];
+      assert.deepEqual(f.mutations.toSorted(), initialMutations.toSorted());
+      await f.worker().tick();
+      assert.deepEqual(f.mutations.toSorted(), initialMutations.toSorted());
+      const original = members.find(member => member.id === recurrent.id)!;
+      assert.ok((await f.runtime.integration.store.incident(original.incidentId))!.version > original.version);
+      const later = await f.investigate();
+      assert.equal(later.incidentId, original.incidentId);
+      assert.ok(later.version > original.version);
+      await f.resolve([later]);
+      await f.worker().tick();
+      assert.deepEqual(f.mutations.toSorted(), [...initialMutations, 'distinct-recurrence'].toSorted());
+      assert.deepEqual(
+        (await f.actions())
+          .filter(action => action.incidentId === later.incidentId)
+          .map(action => action.status)
+          .sort(),
+        ['confirmed', 'retired'],
+      );
+    });
+});
+
+test('issue_action_reads_are_bounded_by_incident', { timeout: 120000 }, async t => {
+  for (const backend of backends)
+    await t.test(backend, async subtest => {
+      const f = await fixture(backend, subtest, true);
+      const tracked = await f.deliver('tracked');
+      await f.resolve([tracked]);
+      let store = f.runtime.integration.store;
+      const settings = f.receiver.connection;
+      const connection = settings.id;
+      const [action] = await f.actions();
+      assert.ok(action);
+      const currentCheckpoint = await store.queueMigration(connection, 'status');
+      const legacyCheckpoint = { mode: 'indexed', table: 3, complete: true, checked: 0, repaired: 0 };
+      const stored = (id: string) => store.storage.ops.findOne<StoredIssueAction>(tables.issueActions, { id });
+      assert.equal(
+        (await stored(action.id))!.incident,
+        tracked.incidentId,
+        'Disposition writes include the projection',
+      );
+      const historical = (id: string, incidentId = id): IssueAction => ({
+        ...action,
+        id,
+        incidentId,
+        status: 'confirmed',
+      });
+      await store.storage.withTransaction(async ops => {
+        // The pre-upgrade process only wrote JSON, even for a previously indexed connection.
+        for (let index = 0; index < 10000; index++) {
+          const id = `${connection}-historical-${String(index).padStart(5, '0')}`;
+          await ops.insertOne(tables.issueActions, { id, connection, data: historical(id) });
+        }
+        await ops.updateMany(tables.queueIndex, { id: connection }, { data: legacyCheckpoint });
+      });
+      const reads: { table: string; where: unknown; returned: number; limit?: number }[] = [];
+      const observe = (ops: FactoryStorageOps) =>
+        new Proxy(ops, {
+          get(target, key) {
+            if (key === 'findMany')
+              return async (
+                table: string,
+                where: Parameters<FactoryStorageOps['findMany']>[1],
+                options: Parameters<FactoryStorageOps['findMany']>[2],
+              ) => {
+                const rows = await target.findMany(table, where, options);
+                reads.push({ table, where, returned: rows.length, limit: options?.limit });
+                return rows;
+              };
+            const value = Reflect.get(target, key);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        });
+      const watch = (storage: FactoryStorage) => {
+        const original = storage.withTransaction.bind(storage);
+        storage.withTransaction = (fn, options) => original(ops => fn(observe(ops)), options);
+      };
+      const actionReads = () =>
+        reads
+          .splice(0)
+          .filter(read => read.table === tables.issueActions)
+          .map(({ where, returned }) => ({ where, returned }));
+      const scopedRead = (incident: string, returned: number) => ({ where: { connection, incident }, returned });
+      watch(store.storage);
+      await assert.rejects(store.queueMigration(connection, 'activate'), /reconciliation/);
+      // An older upgrade tool can preserve a version field it does not understand.
+      await store.storage.ops.updateMany(
+        tables.queueIndex,
+        { id: connection },
+        { data: { ...currentCheckpoint, ...legacyCheckpoint } },
+      );
+      await assert.rejects(store.queueMigration(connection, 'activate'), /reconciliation/);
+      const preUpgrade = await f.receiver.send(
+        { installation: { uuid: 'installation' }, action: 'created', data: { issue: issue('before-migration') } },
+        randomUUID(),
+      );
+      assert.equal(preUpgrade.status, 202);
+      assert.deepEqual(actionReads(), [{ where: { connection }, returned: 10001 }]);
+      const checkpoint = await store.queueMigration(connection, 'backfill', 37);
+      assert.ok(checkpoint.cursor);
+      assert.equal(checkpoint.checked, 37);
+      await f.runtime.restartObservability();
+      store = f.runtime.integration.store;
+      watch(store.storage);
+      assert.deepEqual(await store.queueMigration(connection, 'status'), checkpoint);
+      reads.length = 0;
+      assert.ok(await store.claim(settings, 60000, 3));
+      assert.ok(
+        reads.some(
+          read => read.table === tables.tasks && (read.where as { runnable?: boolean }).runnable && read.limit === 32,
+        ),
+        'Previously indexed task readers stay on the runnable index during migration',
+      );
+      const oldId = '0';
+      const mixedId = 'maintained-during-backfill';
+      await store.storage.ops.insertOne(tables.issueActions, { id: oldId, connection, data: historical(oldId) });
+      await store.transaction(connection, ops =>
+        ops.insertOne(tables.issueActions, { id: mixedId, connection, data: historical(mixedId) }),
+      );
+      await assert.rejects(
+        store.transaction(connection, async ops => {
+          await ops.updateMany(
+            tables.issueActions,
+            { id: mixedId },
+            { data: historical(mixedId, 'rolled-back-incident') },
+          );
+          throw new Error('Abort issue action update');
+        }),
+        /Abort issue action update/,
+      );
+      assert.equal((await stored(mixedId))!.incident, mixedId);
+      assert.equal((await stored(mixedId))!.data.incidentId, mixedId);
+      const sweep = async () => {
+        let progress;
+        do {
+          progress = await store.queueMigration(connection, 'backfill', 250);
+        } while (!progress.complete);
+        return progress;
+      };
+      await sweep();
+      assert.equal((await stored(oldId))!.incident, null, 'The old writer inserted behind the checkpoint');
+      await assert.rejects(store.queueMigration(connection, 'activate'), /reconciliation/);
+      await store.queueMigration(connection, 'reconcile', 100, true);
+      assert.ok((await sweep()).repaired >= 1);
+      await store.queueMigration(connection, 'activate');
+      assert.deepEqual((await stored(oldId))!.data, historical(oldId));
+      assert.equal((await stored(oldId))!.incident, oldId);
+
+      reads.length = 0;
+      const snapshot = issue('unrelated');
+      const receipt = await f.receiver.send(
+        { installation: { uuid: 'installation' }, action: 'created', data: { issue: snapshot } },
+        randomUUID(),
+      );
+      assert.equal(receipt.status, 202);
+      assert.deepEqual(actionReads(), [scopedRead(receipt.body.incidentId, 0)]);
+      f.issues.set(snapshot.id, snapshot);
+      const poll = f.runtime.polling();
+      await poll.start();
+      try {
+        const deadline = Date.now() + 10000;
+        while (!(await store.pollSchedule(settings))?.pages) {
+          assert.ok(Date.now() < deadline, 'The bounded Sentry page must commit');
+          await setTimeout(25);
+        }
+      } finally {
+        await poll.stop();
+      }
+      assert.deepEqual(actionReads(), [scopedRead(tracked.incidentId, 1), scopedRead(receipt.body.incidentId, 0)]);
+      const list = f.wire.requests.filter(request => request.url.pathname === '/api/0/organizations/checkout/issues/');
+      assert.equal(list.length, 1);
+      assert.equal(list[0]!.url.searchParams.get('limit'), String(settings.polling!.pageSize));
+      await f.worker().tick();
+      assert.deepEqual(actionReads(), [scopedRead(tracked.incidentId, 1), scopedRead(tracked.incidentId, 1)]);
+      assert.deepEqual(f.mutations, ['tracked']);
+      assert.equal((await stored(action.id))!.data.status, 'confirmed');
+      assert.deepEqual((await stored(oldId))!.data, historical(oldId));
+
+      const lookup = `SELECT * FROM ${tables.issueActions} WHERE connection = `;
+      const index = `${tables.issueActions}_connection_incident`;
+      if (backend === 'libsql') {
+        const client = require('@libsql/client').createClient({ url: `file:${join(f.runtime.root, 'factory.db')}` });
+        try {
+          const plan = await client.execute({
+            sql: `EXPLAIN QUERY PLAN ${lookup}? AND incident = ?`,
+            args: [connection, tracked.incidentId],
+          });
+          assert.match(JSON.stringify(plan.rows), new RegExp(`${index} \\(connection=\\? AND incident=\\?\\)`));
+        } finally {
+          client.close();
+        }
+      } else {
+        const client = new (require('pg').Client)({ connectionString: process.env.F4_TEST_POSTGRES_URL });
+        await client.connect();
+        try {
+          await client.query(`ANALYZE ${tables.issueActions}`);
+          const plan = await client.query(`EXPLAIN (ANALYZE, FORMAT JSON) ${lookup}$1 AND incident = $2`, [
+            connection,
+            tracked.incidentId,
+          ]);
+          const scan = plan.rows[0]['QUERY PLAN'][0].Plan;
+          assert.equal(scan['Index Name'], index);
+          assert.match(scan['Index Cond'], /connection.*AND.*incident/);
+          assert.equal(scan['Actual Rows'], 1);
+        } finally {
+          await client.end();
+        }
+      }
+
+      await store.queueMigration(connection, 'rollback');
+      await assert.rejects(store.queueMigration(connection, 'activate'), /reconciliation/);
+      const rollbackId = 'old-writer-after-rollback';
+      await store.storage.ops.insertOne(tables.issueActions, {
+        id: rollbackId,
+        connection,
+        data: { ...action, id: rollbackId },
+      });
+      const recurrence = issue('tracked', {
+        count: '8',
+        lastSeen: new Date(Date.parse(action.baseline.observedAt) + 1000).toISOString(),
+      });
+      const delivered = await f.receiver.send(
+        { installation: { uuid: 'installation' }, action: 'reopened', data: { issue: recurrence } },
+        randomUUID(),
+      );
+      assert.equal(delivered.status, 202);
+      assert.deepEqual(actionReads(), [{ where: { connection }, returned: 10004 }]);
+      assert.equal((await stored(rollbackId))!.data.status, 'retired');
+      assert.equal((await stored(action.id))!.data.status, 'retired');
+      assert.deepEqual((await stored(oldId))!.data, historical(oldId));
+      subtest.diagnostic(
+        `10,000 historical actions. Rows returned per request after activation: receipt 0, poll [1, 0], supersession [1, 1]. Native lookup used ${index}.`,
+      );
+    });
+});
+
 for (const backend of backends)
   test(`${backend} reconcile polled Sentry issues using their issue-wide observation`, { timeout: 120000 }, async t => {
     const f = await fixture(backend, t, true);
-    const ids = ['older-other-environment', 'newer-event', 'same-second-event', 'legacy-baseline', 'unreadable-detail'];
-    for (const id of ids) f.issues.set(id, issue(id, { firstSeen: '2025-01-01T00:00:00Z', count: '2' }));
+    const ids = [
+      'older-other-environment',
+      'newer-event',
+      'same-second-event',
+      'legacy-baseline',
+      'legacy-matched',
+      'unreadable-detail',
+    ];
+    for (const id of ids)
+      f.issues.set(
+        id,
+        issue(id, {
+          firstSeen: '2025-01-01T00:00:00Z',
+          count: ['unreadable-detail', 'legacy-matched'].includes(id) ? '1' : '2',
+        }),
+      );
     f.fault((request, id) => {
       if (id !== 'unreadable-detail' || request.authorization !== 'Bearer fixture-scoped-token') return false;
       json(request.response, {}, {}, 404);
@@ -268,22 +630,55 @@ for (const backend of backends)
     } finally {
       await poll.stop();
     }
+    const unchanged = f.issues.get('older-other-environment')!;
+    assert.equal(
+      (
+        await f.receiver.send(
+          {
+            installation: { uuid: 'installation' },
+            action: 'triggered',
+            data: {
+              event: {
+                issue_id: unchanged.id,
+                event_id: 'signed-observation-of-the-polled-issue',
+                project: 'checkout',
+                environment: unchanged.environment,
+                title: unchanged.title,
+                datetime: unchanged.lastSeen,
+              },
+            },
+          },
+          randomUUID(),
+          'event_alert',
+        )
+      ).status,
+      202,
+    );
     const members = [];
     for (let index = 0; index < ids.length; index++) members.push(await f.investigate());
     await f.resolve(members);
     for (const action of await f.actions()) {
       assert.equal(action.baseline.count, 1);
-      assert.equal(action.baseline.issueCount, action.issueId === 'unreadable-detail' ? undefined : 2);
+      assert.equal(
+        action.baseline.issueCount,
+        action.issueId === 'unreadable-detail' ? undefined : action.issueId === 'legacy-matched' ? 1 : 2,
+      );
+      if (action.issueId === 'older-other-environment') assert.equal(action.baseline.eventCountLowerBound, 1);
     }
-    const legacy = (await f.actions()).find(action => action.issueId === 'legacy-baseline')!;
-    delete legacy.baseline.issueCount;
-    delete legacy.baseline.countMode;
-    await f.runtime.integration.store.storage.ops.updateMany(tables.issueActions, { id: legacy.id }, { data: legacy });
+    for (const legacy of (await f.actions()).filter(action => action.issueId.startsWith('legacy-'))) {
+      delete legacy.baseline.issueCount;
+      delete legacy.baseline.countMode;
+      delete legacy.baseline.eventCountLowerBound;
+      await f.runtime.integration.store.storage.ops.updateMany(
+        tables.issueActions,
+        { id: legacy.id },
+        { data: legacy },
+      );
+    }
     const newer = f.issues.get('newer-event')!;
     newer.lastSeen = new Date(Date.parse(newer.lastSeen) + 1000).toISOString();
     f.issues.get('same-second-event')!.count = '3';
     // An issue webhook carries the global total for the same polled incident.
-    const unchanged = f.issues.get('older-other-environment')!;
     assert.equal(
       (
         await f.receiver.send(
@@ -301,9 +696,10 @@ for (const backend of backends)
       'newer-event': 'retired',
       'same-second-event': 'retired',
       'legacy-baseline': 'blocked',
+      'legacy-matched': 'confirmed',
       'unreadable-detail': 'blocked',
     });
-    assert.deepEqual(f.mutations, ['older-other-environment']);
+    assert.deepEqual(f.mutations.toSorted(), ['legacy-matched', 'older-other-environment']);
   });
 
 test('archive_only_final_no_remediation', { timeout: 120000 }, async t => {

@@ -385,6 +385,8 @@ export class ObservabilityGovernance {
             baseline: {
               observedAt: incident.signal.observedAt,
               count: incident.signal.count,
+              issueCount: incident.signal.issueCount,
+              countMode: incident.signal.countMode,
               occurrenceId: incident.signal.occurrenceId,
             },
             status: 'pending',

@@ -6,14 +6,16 @@ import { setTimeout } from 'node:timers/promises';
 import { investigationRuntime, investigationWire, type WireRequest } from './helpers/investigation-runtime.ts';
 import { issue, json } from './helpers/sentry-server.ts';
 import { ReconciliationWorker, type IssueAction } from '../src/extensions/observability/reconciliation.ts';
+import { tables } from '../src/extensions/observability/storage.ts';
+import { PollingWorker } from '../src/extensions/observability/polling.ts';
 import { providerRegistry } from '../src/extensions/observability/providers/index.ts';
 import { observabilityBoard } from '../src/configs/observability-board.ts';
 
 const backends = ['libsql', ...(process.env.F4_TEST_POSTGRES_URL ? ['postgres'] : [])] as ('libsql' | 'postgres')[];
 type Runtime = Awaited<ReturnType<typeof investigationRuntime>>;
-async function fixture(backend: 'libsql' | 'postgres', t: any) {
+async function fixture(backend: 'libsql' | 'postgres', t: any, hybridSentry = false) {
   const wire = await investigationWire();
-  const runtime = await investigationRuntime({ backend, reconciliation: true });
+  const runtime = await investigationRuntime({ backend, reconciliation: true, hybridSentry });
   t.after(async () => {
     await runtime.close();
     await wire.close();
@@ -33,7 +35,19 @@ async function fixture(backend: 'libsql' | 'postgres', t: any) {
       });
       return;
     }
-    assert.equal(request.authorization, 'Bearer fixture-write-token');
+    if (
+      request.authorization === 'Bearer fixture-scoped-token' &&
+      request.url.pathname === '/api/0/organizations/checkout/issues/'
+    ) {
+      assert.deepEqual(request.url.searchParams.getAll('environment'), ['production']);
+      json(
+        request.response,
+        [...issues.values()].map(current => ({ ...current, firstSeen: current.lastSeen, count: '1' })),
+      );
+      return;
+    }
+    if (hybridSentry && request.authorization === 'Bearer fixture-scoped-token') assert.equal(request.method, 'GET');
+    else assert.equal(request.authorization, 'Bearer fixture-write-token');
     const id =
       request.method === 'PUT'
         ? request.url.searchParams.get('id')!
@@ -73,6 +87,9 @@ async function fixture(backend: 'libsql' | 'postgres', t: any) {
       ).status,
       202,
     );
+    return investigate(classification);
+  }
+  async function investigate(classification = 'confirmed_defect') {
     const admitted = await runtime.forward(receiver.connection);
     await runtime.worker().tick();
     const binding = await runtime.integration.store.cardBinding(admitted.incidentId);
@@ -95,7 +112,13 @@ async function fixture(backend: 'libsql' | 'postgres', t: any) {
     });
     const incident = await runtime.integration.store.incident(admitted.incidentId);
     assert.ok(incident);
-    return { id, incidentId: incident.id, cardId: card.id, version: incident.version, bound };
+    return {
+      id: incident.signal.incidentId,
+      incidentId: incident.id,
+      cardId: card.id,
+      version: incident.version,
+      bound,
+    };
   }
   async function resolve(group: Awaited<ReturnType<typeof deliver>>[]) {
     const source = group[0]!;
@@ -128,6 +151,7 @@ async function fixture(backend: 'libsql' | 'postgres', t: any) {
     mutations,
     worker,
     deliver,
+    investigate,
     resolve,
     actions,
     fault(fn: typeof fault) {
@@ -220,6 +244,67 @@ test('resolve_linked_issue_or_group', { timeout: 120000 }, async t => {
       );
     });
 });
+
+for (const backend of backends)
+  test(`${backend} reconcile polled Sentry issues using their issue-wide observation`, { timeout: 120000 }, async t => {
+    const f = await fixture(backend, t, true);
+    const ids = ['older-other-environment', 'newer-event', 'same-second-event', 'legacy-baseline', 'unreadable-detail'];
+    for (const id of ids) f.issues.set(id, issue(id, { firstSeen: '2025-01-01T00:00:00Z', count: '2' }));
+    f.fault((request, id) => {
+      if (id !== 'unreadable-detail' || request.authorization !== 'Bearer fixture-scoped-token') return false;
+      json(request.response, {}, {}, 404);
+      return true;
+    });
+    const poll = new PollingWorker(f.runtime.integration.store, f.runtime.config, providerRegistry(), {
+      SENTRY_READ: 'fixture-scoped-token',
+    });
+    await poll.start();
+    try {
+      const deadline = Date.now() + 10000;
+      while (!(await f.runtime.integration.store.pollSchedule(f.receiver.connection))?.pages) {
+        assert.ok(Date.now() < deadline, 'The scoped polling page must commit');
+        await setTimeout(25);
+      }
+    } finally {
+      await poll.stop();
+    }
+    const members = [];
+    for (let index = 0; index < ids.length; index++) members.push(await f.investigate());
+    await f.resolve(members);
+    for (const action of await f.actions()) {
+      assert.equal(action.baseline.count, 1);
+      assert.equal(action.baseline.issueCount, action.issueId === 'unreadable-detail' ? undefined : 2);
+    }
+    const legacy = (await f.actions()).find(action => action.issueId === 'legacy-baseline')!;
+    delete legacy.baseline.issueCount;
+    delete legacy.baseline.countMode;
+    await f.runtime.integration.store.storage.ops.updateMany(tables.issueActions, { id: legacy.id }, { data: legacy });
+    const newer = f.issues.get('newer-event')!;
+    newer.lastSeen = new Date(Date.parse(newer.lastSeen) + 1000).toISOString();
+    f.issues.get('same-second-event')!.count = '3';
+    // An issue webhook carries the global total for the same polled incident.
+    const unchanged = f.issues.get('older-other-environment')!;
+    assert.equal(
+      (
+        await f.receiver.send(
+          { installation: { uuid: 'installation' }, action: 'updated', data: { issue: unchanged } },
+          randomUUID(),
+        )
+      ).status,
+      202,
+    );
+    await f.worker().tick();
+    await f.worker().tick();
+    const statuses = Object.fromEntries((await f.actions()).map(action => [action.issueId, action.status]));
+    assert.deepEqual(statuses, {
+      'older-other-environment': 'confirmed',
+      'newer-event': 'retired',
+      'same-second-event': 'retired',
+      'legacy-baseline': 'blocked',
+      'unreadable-detail': 'blocked',
+    });
+    assert.deepEqual(f.mutations, ['older-other-environment']);
+  });
 
 test('archive_only_final_no_remediation', { timeout: 120000 }, async t => {
   for (const backend of backends)

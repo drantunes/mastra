@@ -98,6 +98,10 @@ export class PollingWorker extends MastraWorker {
           token: this.env[settings.tokenEnv]!,
           projects: connection.projects,
           environments: connection.policy.environments,
+          captureIssueCounts:
+            connection.reconciliation?.organization === settings.organization &&
+            connection.reconciliation.origin === settings.origin &&
+            (connection.reconciliation.resolve || connection.reconciliation.archive),
           start: claim.state.windowStart!,
           end: claim.state.windowEnd!,
           cursor: claim.state.cursor,

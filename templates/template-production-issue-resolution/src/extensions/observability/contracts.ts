@@ -49,6 +49,8 @@ export const signalSchema = z.object({
   occurrenceId: opaqueIdentifier,
   countMode: z.enum(['event', 'snapshot']).default('event'),
   count: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).default(1),
+  // Total across all environments and time windows, when supplied by the provider.
+  issueCount: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
   kind: kindSchema,
   status: z.enum(['open', 'resolved', 'ignored']).default('open'),
   severity: z.enum(['debug', 'info', 'warning', 'error', 'fatal']),
@@ -74,6 +76,7 @@ export type PollRequest = {
   environments: string[];
   start: string;
   end: string;
+  captureIssueCounts?: boolean;
   cursor?: string;
   limit: number;
   signal: AbortSignal;

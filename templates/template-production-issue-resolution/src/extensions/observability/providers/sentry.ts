@@ -3,7 +3,7 @@ import { readSentryEvidence } from './sentry-evidence.ts';
 import { createHmac } from 'node:crypto';
 import { z } from 'zod';
 import { signalSchema, safeSignal, ProviderReadError } from '../contracts.ts';
-import type { ProviderAdapter, Signal, IssueRequest } from '../contracts.ts';
+import type { ProviderAdapter, Signal, IssueRequest, IssueState } from '../contracts.ts';
 import { equal } from './utils/signatures.ts';
 
 const short = z.union([z.string().min(1).max(200), z.number().int().nonnegative()]).transform(String);
@@ -85,27 +85,7 @@ export const sentryProvider: ProviderAdapter = {
   pollingOrigins: sentryOrigins,
   readEvidence: readSentryEvidence,
   capabilities: { webhook: true, polling: true, evidence: true, resolve: true, archive: true },
-  async readIssue(request) {
-    const url = new URL(
-      `/api/0/organizations/${encodeURIComponent(request.organization)}/issues/${encodeURIComponent(request.issueId)}/`,
-      request.origin,
-    );
-    const response = await issueRequest(url, request);
-    const value = await issueJSON(response);
-    const parsed = issueSchema.extend({ status: z.enum(['unresolved', 'resolved', 'ignored']) }).safeParse(value);
-    if (!parsed.success) throw new ProviderReadError('invalid');
-    const issue = parsed.data;
-    const projectId = typeof issue.project === 'object' ? issue.project.id : issue.project;
-    if (issue.id !== request.issueId || projectId !== request.project || !issue.lastSeen || !issue.count)
-      throw new ProviderReadError('invalid');
-    return {
-      status: issue.status === 'unresolved' ? 'open' : issue.status,
-      lastSeen: issue.lastSeen,
-      count: issue.count,
-      substatus: value.substatus,
-      ignoreDuration: value.statusDetails?.ignoreDuration,
-    };
-  },
+  readIssue: readSentryIssue,
   async updateIssue(request, mutation) {
     const url = new URL(
       `/api/0/projects/${encodeURIComponent(request.organization)}/${encodeURIComponent(request.project)}/issues/`,
@@ -204,6 +184,7 @@ export const sentryProvider: ProviderAdapter = {
           `${issue.id}:${observedAt}:${issue.count || 1}:${parsed.action === 'resolved' ? 'resolved' : ['ignored', 'archived'].includes(parsed.action) ? 'ignored' : issue.status}`,
         countMode: event ? 'event' : 'snapshot',
         count: issue.count || 1,
+        issueCount: issue.count,
         kind: 'exception',
         severity: issue.level,
         status:
@@ -294,7 +275,7 @@ export const sentryProvider: ProviderAdapter = {
       .array(issueSchema)
       .max(request.limit)
       .parse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-    const signals = issues.map(issue => {
+    const signals = issues.map<Signal>(issue => {
       const projectId = typeof issue.project === 'object' ? issue.project.id : issue.project;
       if (
         !request.projects.includes(projectId) ||
@@ -305,7 +286,7 @@ export const sentryProvider: ProviderAdapter = {
       // no environment field. A single-environment query provides that scope.
       const environment =
         issue.environment || (request.environments.length === 1 ? request.environments[0] : 'unknown');
-      return sentryProvider.normalizeWebhook(
+      const normalized = sentryProvider.normalizeWebhook(
         {
           installation: { uuid: 'poll' },
           action: issue.status === 'resolved' ? 'resolved' : issue.status === 'ignored' ? 'ignored' : 'updated',
@@ -313,6 +294,8 @@ export const sentryProvider: ProviderAdapter = {
         },
         new Headers({ 'sentry-hook-resource': 'issue' }),
       ).signal;
+      // The list count covers only the polling window and environments.
+      return { ...normalized, issueCount: undefined };
     });
     const link = response.headers.get('link') || '';
     if (link.length > 8192) throw new ProviderReadError('invalid');
@@ -326,6 +309,31 @@ export const sentryProvider: ProviderAdapter = {
       if (!nextCursor || nextCursor.length > 500 || nextCursor === request.cursor)
         throw new ProviderReadError('invalid');
     }
+    if (request.captureIssueCounts) {
+      for (let offset = 0; offset < signals.length; offset += 4) {
+        await Promise.all(
+          signals.slice(offset, offset + 4).map(async signal => {
+            let global: IssueState;
+            try {
+              global = await readSentryIssue({
+                origin: request.origin,
+                organization: request.organization,
+                token: request.token,
+                project: signal.project,
+                issueId: signal.incidentId,
+                signal: request.signal,
+              });
+            } catch (error) {
+              // A missing or unreadable detail must not strand the entire intake page.
+              if (error instanceof ProviderReadError && ['denied', 'invalid'].includes(error.status)) return;
+              throw error;
+            }
+            if (Date.parse(global.lastSeen) === Date.parse(signal.observedAt) && global.count >= signal.count)
+              signal.issueCount = global.count;
+          }),
+        );
+      }
+    }
     return { signals, nextCursor };
   },
   async getEvidence() {
@@ -336,6 +344,28 @@ export const sentryProvider: ProviderAdapter = {
     };
   },
 };
+
+async function readSentryIssue(request: IssueRequest): Promise<IssueState> {
+  const url = new URL(
+    `/api/0/organizations/${encodeURIComponent(request.organization)}/issues/${encodeURIComponent(request.issueId)}/`,
+    request.origin,
+  );
+  const response = await issueRequest(url, request);
+  const value = await issueJSON(response);
+  const parsed = issueSchema.extend({ status: z.enum(['unresolved', 'resolved', 'ignored']) }).safeParse(value);
+  if (!parsed.success) throw new ProviderReadError('invalid');
+  const issue = parsed.data;
+  const projectId = typeof issue.project === 'object' ? issue.project.id : issue.project;
+  if (issue.id !== request.issueId || projectId !== request.project || !issue.lastSeen || !issue.count)
+    throw new ProviderReadError('invalid');
+  return {
+    status: issue.status === 'unresolved' ? 'open' : issue.status,
+    lastSeen: issue.lastSeen,
+    count: issue.count,
+    substatus: value.substatus,
+    ignoreDuration: value.statusDetails?.ignoreDuration,
+  };
+}
 
 async function issueRequest(url: URL, request: IssueRequest, init: RequestInit = {}) {
   if (

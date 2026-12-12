@@ -525,7 +525,7 @@ export class IntakeStorage {
     const previousFacts =
       comparable && facts(enrichedSnapshot ? { ...comparable, release: signal.release } : comparable);
     const statusOnly = Boolean(previous && facts({ ...signal, status: previous.signal.status }) === previousFacts);
-    const actionObservation = await observeIssueActions(ops, connection.id, incidentId, signal, statusOnly);
+    const actionObservation = await observeIssueActions(ops, connection.id, incidentId, provider, signal, statusOnly);
     const stale = previous && Date.parse(signal.observedAt) < Date.parse(previous.signal.observedAt);
     const fingerprint = facts(signal);
     const authoritative =

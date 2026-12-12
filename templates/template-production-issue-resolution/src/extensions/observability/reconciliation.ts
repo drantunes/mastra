@@ -29,7 +29,9 @@ export type IssueAction = {
   issueId: string;
   project: string;
   requested: 'resolved' | 'ignored';
-  baseline: { observedAt: string; count: number; occurrenceId: string };
+  baseline: Pick<Incident['signal'], 'observedAt' | 'count' | 'issueCount' | 'occurrenceId'> & {
+    countMode?: Incident['signal']['countMode'];
+  };
   status: 'pending' | 'confirmed' | 'blocked' | 'retired';
   reason: string;
   observed?: IssueState;
@@ -56,6 +58,7 @@ export async function observeIssueActions(
   ops: FactoryStorageOps,
   connection: string,
   incidentId: string,
+  provider: string,
   signal: Incident['signal'],
   statusOnly: boolean,
 ) {
@@ -65,12 +68,26 @@ export async function observeIssueActions(
   for (const row of rows.filter(row => row.data.incidentId === incidentId)) {
     const action = row.data;
     if (['retired', 'blocked'].includes(action.status)) continue;
+    const baseline = action.baseline;
+    const baselineCount = baseline.issueCount ?? (provider === 'sentry' ? undefined : baseline.count);
+    const issueCount = signal.issueCount ?? (provider === 'sentry' ? undefined : signal.count);
     const later =
-      Date.parse(signal.observedAt) > Date.parse(action.baseline.observedAt) || signal.count > action.baseline.count;
+      Date.parse(signal.observedAt) > Date.parse(baseline.observedAt) ||
+      (baselineCount !== undefined && (issueCount ?? signal.count) > baselineCount);
+    // Poll and webhook snapshots can name the same observation using different scoped counts.
+    const sameSnapshot =
+      action.status === 'pending' &&
+      !action.writeStartedAt &&
+      statusOnly &&
+      signal.countMode === 'snapshot' &&
+      baseline.countMode === 'snapshot' &&
+      issueCount !== undefined &&
+      issueCount === baselineCount;
     if (
       signal.status === 'open' &&
       (later ||
         (Date.parse(signal.observedAt) === Date.parse(action.baseline.observedAt) &&
+          !sameSnapshot &&
           signal.occurrenceId !== action.baseline.occurrenceId))
     ) {
       action.status = 'retired';
@@ -79,7 +96,8 @@ export async function observeIssueActions(
     } else if (
       signal.status === action.requested &&
       statusOnly &&
-      signal.count <= action.baseline.count &&
+      issueCount !== undefined &&
+      issueCount <= (baselineCount ?? baseline.count) &&
       Date.parse(signal.observedAt) >= Date.parse(action.baseline.observedAt) &&
       action.attempts > 0
     ) {
@@ -309,13 +327,17 @@ export class ReconciliationWorker extends MastraWorker {
       if (matches(action.observed)) return save('confirmed', 'Requested provider state verified');
       if (action.writeStartedAt)
         return save('blocked', 'Prior write is ambiguous or issue reopened; fresh decision required');
+      if (action.observed.status !== 'open') return save('blocked', 'Provider state changed since decision');
+      const baselineCount =
+        action.baseline.issueCount ?? (connection.provider === 'sentry' ? undefined : action.baseline.count);
       if (
-        action.observed.status === 'open' &&
-        (Date.parse(action.observed.lastSeen) > Date.parse(action.baseline.observedAt) ||
-          action.observed.count > action.baseline.count)
+        Date.parse(action.observed.lastSeen) > Date.parse(action.baseline.observedAt) ||
+        (baselineCount !== undefined && action.observed.count > baselineCount)
       )
         return save('retired', 'Provider has a later recurrence');
-      if (action.observed.status !== 'open') return save('blocked', 'Provider state changed since decision');
+      // A legacy or event-only signal may prove only a lower bound for the global total.
+      if (baselineCount === undefined && action.observed.count !== action.baseline.count)
+        return save('blocked', 'Issue-wide baseline unavailable; fresh observation required');
       if (!(await current(true))) return;
       writing = true;
       await adapter.updateIssue(request(), { status: action.requested, archivePolicy: policy.archivePolicy });

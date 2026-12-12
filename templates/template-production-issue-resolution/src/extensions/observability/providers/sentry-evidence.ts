@@ -1,8 +1,12 @@
 import type { Evidence, EvidenceKind, IncidentEvidenceRequest, ProviderEvidence } from '../evidence.ts';
-import { redact } from '../contracts.ts';
+import { metricSchema, redact } from '../contracts.ts';
 import { sentryOrigins } from './sentry-origins.ts';
 // Credential destinations are an operator allowlist, never provider links.
-async function readJson(url: URL, token: string, signal: AbortSignal): Promise<{ status: number; value?: unknown }> {
+async function readJson(
+  url: URL,
+  token: string,
+  signal: AbortSignal,
+): Promise<{ status: number; value?: unknown; link?: string | null }> {
   const response = await fetch(url, {
     headers: { authorization: `Bearer ${token}` },
     signal,
@@ -34,7 +38,7 @@ async function readJson(url: URL, token: string, signal: AbortSignal): Promise<{
   } finally {
     reader.releaseLock();
   }
-  return { status: 200, value: JSON.parse(Buffer.concat(chunks).toString('utf8')) };
+  return { status: 200, value: JSON.parse(Buffer.concat(chunks).toString('utf8')), link: response.headers.get('link') };
 }
 function object(value: unknown): Record<string, any> {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, any>) : {};
@@ -47,6 +51,121 @@ function readStatus(code: number): Evidence['status'] {
   if (code === 404 || code === 410) return 'expired';
   return code === 400 ? 'unsupported' : 'unavailable';
 }
+export function hasConcreteSentryMetricScope(project: string, environment: string | null | undefined) {
+  // A leading sign or dollar sigil would allow Sentry's all-project selectors.
+  return (
+    typeof project === 'string' &&
+    /^[A-Za-z0-9][A-Za-z0-9_-]{0,199}$/.test(project) &&
+    typeof environment === 'string' &&
+    /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(environment) &&
+    !/^(?:unknown|none)$/i.test(environment) &&
+    redact(environment) === environment
+  );
+}
+const sentrySettingsRequired = 'Configure server-side Sentry read settings and credentials.';
+const errorCountQueries = {
+  'error-only': '(event.type:error) AND (level:error)',
+  'default-and-error': '(event.type:default OR event.type:error) AND (level:error)',
+};
+type MetricPeriod = { value: number } | { limitation: string; status: ProviderEvidence['status'] };
+
+async function readMetricPeriod(url: URL, token: string, signal: AbortSignal, field: string): Promise<MetricPeriod> {
+  let response;
+  try {
+    response = await readJson(url, token, signal);
+  } catch {
+    return { status: 'unavailable', limitation: 'could not be read' };
+  }
+  if (response.status !== 200) {
+    const status = readStatus(response.status);
+    return { status, limitation: `provider returned ${status}` };
+  }
+  const nextPage = response.link
+    ?.split(/,(?=\s*<)/)
+    .some(link => /;\s*rel="next"(?:\s*;|\s*$)/.test(link) && /;\s*results="true"(?:\s*;|\s*$)/.test(link));
+  if (nextPage)
+    return { status: 'empty', limitation: 'provider returned more than one row for the selected aggregate' };
+  const rows = object(response.value).data;
+  if (Array.isArray(rows) && rows.length === 0) return { status: 'empty', limitation: 'measurement is missing' };
+  const row = Array.isArray(rows) && rows.length === 1 ? object(rows[0]) : {};
+  if (Object.keys(row).length !== 1 || !Object.hasOwn(row, field))
+    return { status: 'empty', limitation: 'expected one ungrouped row with the selected aggregate' };
+  const value = row[field];
+  if (value === null) return { status: 'empty', limitation: 'measurement is missing' };
+  if (
+    typeof value !== 'number' ||
+    !Number.isFinite(value) ||
+    value < 0 ||
+    (field === 'count()' && !Number.isSafeInteger(value))
+  )
+    return { status: 'empty', limitation: 'selected aggregate has an invalid value' };
+  return { value };
+}
+
+async function readSentryAlertMetrics({
+  incident,
+  settings,
+  signal,
+}: Omit<IncidentEvidenceRequest, 'kind'>): Promise<ProviderEvidence> {
+  const { project, environment, observedAt } = incident.signal;
+  const metric = metricSchema.safeParse(incident.signal.metric).data;
+  const population = metric?.sentryAlertPopulation;
+  const unproven: ProviderEvidence = {
+    status: 'unsupported',
+    uncertainty: 'The retained rule does not establish a supported, scoped Sentry alert population.',
+    findings: [],
+  };
+  if (!metric || !population || !hasConcreteSentryMetricScope(project, environment)) return unproven;
+  const count = population.kind === 'error-count';
+  const field = count ? 'count()' : 'p95(span.duration)';
+  const start = Date.parse(metric.windowStart);
+  const end = Date.parse(metric.windowEnd);
+  const duration = end - start;
+  if (metric.measure !== field || end !== Date.parse(observedAt) || !(duration > 0 && duration <= 86400000))
+    return unproven;
+  if (
+    !settings?.token ||
+    !sentryOrigins.includes(settings.origin) ||
+    !/^[A-Za-z0-9][A-Za-z0-9_-]{0,199}$/.test(settings.organization)
+  )
+    return { status: 'unavailable', uncertainty: sentrySettingsRequired, findings: [] };
+
+  const url = new URL(`/api/0/organizations/${encodeURIComponent(settings.organization)}/events/`, settings.origin);
+  const query = new URLSearchParams({
+    project,
+    environment,
+    dataset: count ? 'errors' : 'spans',
+    field,
+    query: count ? errorCountQueries[population.eventTypes] : `span.op:${population.spanOperation}`,
+    per_page: '2',
+    allowAggregateConditions: 'false',
+  });
+  const findings: string[] = [];
+  const limitations: string[] = [];
+  let failed: Evidence['status'] | undefined;
+  for (const [label, periodStart, periodEnd] of [
+    ['Current', start, end],
+    ['Baseline', start - duration, start],
+  ] as const) {
+    query.set('start', new Date(periodStart).toISOString());
+    query.set('end', new Date(periodEnd).toISOString());
+    url.search = query.toString();
+    const period = await readMetricPeriod(url, settings.token, signal, field);
+    if ('value' in period) findings.push(`${label.toLowerCase()} window ${field}: ${period.value}`);
+    else {
+      limitations.push(`${label} window ${period.limitation}.`);
+      if (period.status !== 'empty') failed ??= period.status;
+    }
+  }
+  return {
+    status: failed ?? (findings.length ? 'available' : 'empty'),
+    uncertainty: limitations.length
+      ? `${limitations.join(' ')} No measured comparison.`
+      : `Comparable aggregates across both periods: ${field}. Account for sampling.`,
+    findings,
+  };
+}
+
 function metricValues(value: unknown) {
   const rows = object(value).data;
   if (!Array.isArray(rows)) return [];
@@ -124,9 +243,10 @@ export async function readSentryEvidence({
     uncertainty,
     findings,
   });
-  if (!settings?.token || !sentryOrigins.includes(settings.origin))
-    return result('unavailable', 'Configure server-side Sentry read settings and credentials.');
   const ref = (type: string) => incident.signal.references.find(reference => reference.kind === type)?.id;
+  if (kind === 'metrics' && ref('alert')) return readSentryAlertMetrics({ incident, settings, signal });
+  if (!settings?.token || !sentryOrigins.includes(settings.origin))
+    return result('unavailable', sentrySettingsRequired);
   const issue = ref('issue');
   const event = ref('event');
   const release = incident.signal.release || ref('release');

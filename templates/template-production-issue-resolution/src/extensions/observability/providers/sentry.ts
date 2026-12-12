@@ -1,8 +1,8 @@
 import { sentryOrigins } from './sentry-origins.ts';
-import { readSentryEvidence } from './sentry-evidence.ts';
+import { hasConcreteSentryMetricScope, readSentryEvidence } from './sentry-evidence.ts';
 import { createHmac } from 'node:crypto';
 import { z } from 'zod';
-import { signalSchema, safeSignal, ProviderReadError } from '../contracts.ts';
+import { sentryAlertPopulationSchema, signalSchema, safeSignal, ProviderReadError } from '../contracts.ts';
 import type { ProviderAdapter, Signal, IssueRequest, IssueState } from '../contracts.ts';
 import { equal } from './utils/signatures.ts';
 
@@ -18,6 +18,25 @@ const issueSchema = z.object({
   firstSeen: z.iso.datetime({ offset: true }).optional(),
   lastSeen: z.iso.datetime({ offset: true }).optional(),
   environment: z.string().max(200).optional(),
+});
+const metricAlertSchema = z.object({
+  id: short,
+  title: z.string().min(1).max(2000),
+  projects: z.array(short).min(1).max(100),
+  date_created: z.iso.datetime({ offset: true }),
+  date_detected: z.iso.datetime({ offset: true }).optional(),
+  date_closed: z.iso.datetime({ offset: true }).nullable().optional(),
+  environment: z.unknown().optional(),
+  // Population fields are optional for intake. Only a proven subset is retained.
+  alert_rule: z.looseObject({
+    aggregate: z.string().min(1).max(200),
+    environment: z.string().max(200).nullish(),
+    time_window: z.number().int().min(1).max(1440),
+    triggers: z
+      .array(z.object({ alert_threshold: z.number().finite().optional() }))
+      .max(20)
+      .default([]),
+  }),
 });
 const sentryEnvelope = z.object({
   installation: z.object({ uuid: short }),
@@ -58,27 +77,93 @@ const sentryEnvelope = z.object({
           .optional(),
       })
       .optional(),
-    metric_alert: z
-      .object({
-        id: short,
-        title: z.string().min(1).max(2000),
-        projects: z.array(short).min(1).max(100),
-        date_created: z.iso.datetime({ offset: true }),
-        date_detected: z.iso.datetime({ offset: true }).optional(),
-        date_closed: z.iso.datetime({ offset: true }).nullable().optional(),
-        alert_rule: z.object({
-          aggregate: z.string().min(1).max(200),
-          environment: z.string().max(200).nullable(),
-          time_window: z.number().int().min(1).max(1440),
-          triggers: z
-            .array(z.object({ alert_threshold: z.number().finite().optional() }))
-            .max(20)
-            .default([]),
-        }),
-      })
-      .optional(),
+    metric_alert: metricAlertSchema.optional(),
   }),
 });
+
+// The documented legacy webhook and current monitor serializer carry these rule fields.
+// A new field could affect grouping or population and needs to be understood before reading evidence.
+const metricRuleFields = new Set([
+  'aggregate',
+  'comparison_delta',
+  'created_by',
+  'dataset',
+  'date_created',
+  'date_modified',
+  'description',
+  'detection_type',
+  'environment',
+  'errors',
+  'event_types',
+  'extrapolation_mode',
+  'id',
+  'include_all_projects',
+  'latest_incident',
+  'name',
+  'organization_id',
+  'original_alert_rule_id',
+  'owner',
+  'projects',
+  'query',
+  'query_type',
+  'resolution',
+  'resolve_threshold',
+  'seasonality',
+  'sensitivity',
+  'snooze',
+  'snooze_created_by',
+  'snooze_for_everyone',
+  'status',
+  'threshold_period',
+  'threshold_type',
+  'time_window',
+  'total_this_week',
+  'triggers',
+  'weekly_avg',
+]);
+
+function metricPopulation(metric: z.infer<typeof metricAlertSchema>) {
+  const rule = metric.alert_rule;
+  if (
+    !Array.isArray(rule.projects) ||
+    rule.projects.length !== 1 ||
+    short.safeParse(rule.projects[0]).data !== metric.projects[0] ||
+    !hasConcreteSentryMetricScope(metric.projects[0], rule.environment) ||
+    (metric.environment !== undefined && metric.environment !== rule.environment) ||
+    (rule.include_all_projects !== undefined && rule.include_all_projects !== false) ||
+    rule.comparison_delta != null ||
+    (rule.extrapolation_mode !== undefined && rule.extrapolation_mode !== 'unknown') ||
+    Object.keys(rule).some(key => !metricRuleFields.has(key))
+  )
+    return;
+  const types = rule.event_types;
+  if (
+    rule.dataset === 'events' &&
+    rule.aggregate === 'count()' &&
+    rule.query === 'level:error' &&
+    (rule.query_type === undefined || rule.query_type === 0)
+  ) {
+    // Sentry's Events subscription defaults to event.type:error when types are omitted.
+    if (types === undefined) return { kind: 'error-count', eventTypes: 'error-only' } as const;
+    if (Array.isArray(types) && types.length === 2 && types.includes('error') && types.includes('default'))
+      return { kind: 'error-count', eventTypes: 'default-and-error' } as const;
+  }
+  if (
+    rule.dataset === 'events_analytics_platform' &&
+    rule.aggregate === 'p95(span.duration)' &&
+    (rule.query_type === undefined || rule.query_type === 1) &&
+    Array.isArray(types) &&
+    types.length === 1 &&
+    types[0] === 'trace_item_span' &&
+    typeof rule.query === 'string'
+  ) {
+    const spanOperation = /^span\.op:(?:"([A-Za-z0-9_.-]{1,80})"|([A-Za-z0-9_.-]{1,80}))$/.exec(rule.query);
+    return sentryAlertPopulationSchema.safeParse({
+      kind: 'span-duration-p95',
+      spanOperation: spanOperation?.[1] ?? spanOperation?.[2],
+    }).data;
+  }
+}
 
 export const sentryProvider: ProviderAdapter = {
   id: 'sentry',
@@ -145,6 +230,7 @@ export const sentryProvider: ProviderAdapter = {
           threshold: metric.alert_rule.triggers[0]?.alert_threshold,
           windowStart: new Date(Date.parse(observedAt) - metric.alert_rule.time_window * 60000).toISOString(),
           windowEnd: observedAt,
+          sentryAlertPopulation: metricPopulation(metric),
         },
         references: [{ kind: 'alert', id: metric.id }],
       });

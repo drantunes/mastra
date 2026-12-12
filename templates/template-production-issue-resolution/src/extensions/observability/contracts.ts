@@ -19,6 +19,20 @@ export const referenceSchema = z.object({
   kind: z.enum(['issue', 'event', 'trace', 'release', 'alert']),
   id: opaqueIdentifier,
 });
+export const sentryAlertPopulationSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('error-count'),
+    eventTypes: z.enum(['error-only', 'default-and-error']),
+  }),
+  z.strictObject({
+    kind: z.literal('span-duration-p95'),
+    spanOperation: z
+      .string()
+      .regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/)
+      .refine(value => !/^(?:and|or|not)$/i.test(value))
+      .refine(value => redact(value) === value),
+  }),
+]);
 export const metricSchema = z
   .object({
     measure: identifier.refine(
@@ -38,6 +52,7 @@ export const metricSchema = z
     sampleCount: z.number().int().nonnegative().optional(),
     windowStart: z.iso.datetime({ offset: true }),
     windowEnd: z.iso.datetime({ offset: true }),
+    sentryAlertPopulation: sentryAlertPopulationSchema.optional().catch(undefined),
   })
   .refine(
     value => Date.parse(value.windowStart) < Date.parse(value.windowEnd),

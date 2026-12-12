@@ -206,6 +206,7 @@ export async function investigationRuntime(
     monitor?: ProviderAdapter;
     repository?: string;
     hybridSentry?: boolean;
+    sentryEnvironments?: string[];
     sentryRemediation?: 'report-only' | 'direct';
     reconciliation?: boolean;
     alternateRoute?: boolean;
@@ -332,7 +333,7 @@ export async function investigationRuntime(
         projects: ['checkout'],
         secretEnv: 'SENTRY_SIGNING',
         applications: [{ ...base, remediation: options.sentryRemediation ?? 'report-only' }],
-        policy: { cooldownMs: 0, budget: 100 },
+        policy: { cooldownMs: 0, budget: 100, environments: options.sentryEnvironments },
         polling: {
           origin: options.monitor?.pollingOrigins?.[0] ?? 'https://de.sentry.io',
           organization: 'checkout',

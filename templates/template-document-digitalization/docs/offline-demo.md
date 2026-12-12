@@ -12,4 +12,4 @@ From the template directory, install the locked dependencies with `npm ci` if th
 
 The command creates a fresh temporary workspace on each run and prints its path. The two input folders and `documents.db` stay there for inspection. You can remove that workspace when you are done. The files under [`tests/fixtures/demo`](../tests/fixtures/demo) are included for redistribution with the template, alongside the labeled values and citations.
 
-The pass and review outcomes come from the demo evaluator reading persisted extraction results. Use [`config/demo.ts`](../config/demo.ts) to see how the profiles register a source, extraction provider, validator, and destination through the configuration contracts.
+The pass and review outcomes come from the demo evaluator reading persisted extraction results. Use [`src/config/demo.ts`](../src/config/demo.ts) to see how the profiles register a source, extraction provider, validator, and destination through the configuration contracts.

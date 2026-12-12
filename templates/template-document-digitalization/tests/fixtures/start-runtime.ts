@@ -11,10 +11,7 @@ import { providerCalls } from './pipeline-profiles.ts';
 const root = new URL('../../', import.meta.url);
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (
-      specifier === '../../config/pipelines.ts' &&
-      context.parentURL === new URL('src/mastra/runtime.ts', root).href
-    ) {
+    if (specifier === '../config/pipelines.ts' && context.parentURL === new URL('src/mastra/runtime.ts', root).href) {
       return nextResolve(new URL('./pipeline-profiles.ts', import.meta.url).href, context);
     }
     return nextResolve(specifier, context);

@@ -2,13 +2,13 @@
 
 1. Create an input directory with an absolute path on the host running Mastra. Give write access only to trusted document producers and protect the parent directories.
 2. Set `REDUCTO_API_KEY` in `.env` or the server's secret store. Reducto receives document bytes when the pipeline extracts a document. Use a test document cleared for transfer for your first run. [Reducto API setup](https://docs.reducto.ai/quickstart)
-3. In `config/pipelines.ts`, register a source, schema version, provider, and pipeline. Replace the folder path and adapt the schema and limits.
+3. In `src/config/pipelines.ts`, register a source, schema version, provider, and pipeline. Replace the folder path and adapt the schema and limits.
 
 ```ts
 import { z } from 'zod';
-import { ReductoProvider } from '../src/mastra/providers/reducto.ts';
-import { LocalFolderSource } from '../src/mastra/sources/local-folder.ts';
-import type { DocumentConfiguration } from './contracts.ts';
+import { ReductoProvider } from '../mastra/providers/reducto.ts';
+import { LocalFolderSource } from '../mastra/sources/local-folder.ts';
+import type { DocumentConfiguration } from '../core/contracts.ts';
 
 const source = new LocalFolderSource('maintenance-input', '/absolute/path/to/input');
 const provider = ReductoProvider.fromEnvironment();

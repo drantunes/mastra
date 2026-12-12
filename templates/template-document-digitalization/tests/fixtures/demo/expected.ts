@@ -1,4 +1,4 @@
-import type { JsonObject, ValidationIssue } from '../../../config/contracts.ts';
+import type { JsonObject, ValidationIssue } from '../../../src/core/contracts.ts';
 
 type LabeledExample = {
   pipeline: 'agreements' | 'purchase-orders';

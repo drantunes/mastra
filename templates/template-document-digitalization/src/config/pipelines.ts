@@ -1,4 +1,4 @@
-import type { DocumentConfiguration } from './contracts.ts';
+import type { DocumentConfiguration } from '../core/contracts.ts';
 
 export const documentConfiguration: DocumentConfiguration = {
   documentTypes: [],

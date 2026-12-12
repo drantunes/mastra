@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { DOCUMENT_WORKFLOW_ID } from '../../src/mastra/workflows.ts';
+import { DOCUMENT_WORKFLOW_ID } from '../../src/mastra/workflows/index.ts';
 import { localSource, openIntake, until } from './intake-runtime.ts';
 
 const [root, baseURL, timeout, checkpoint, profileId, resumeRunId, time] = process.argv.slice(2);

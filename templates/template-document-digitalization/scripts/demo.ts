@@ -5,14 +5,14 @@ import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { Mastra } from '@mastra/core';
-import type { ResolvedPipeline } from '../config/contracts.ts';
-import { createDemoConfiguration, evaluateDemoRecord } from '../config/demo.ts';
-import { registerPipelines } from '../config/registry.ts';
+import type { ResolvedPipeline } from '../src/core/contracts.ts';
+import { createDemoConfiguration, evaluateDemoRecord } from '../src/config/demo.ts';
+import { registerPipelines } from '../src/config/registry.ts';
 import { LocalFolderSource } from '../src/mastra/sources/local-folder.ts';
 import { openDatabase } from '../src/mastra/storage/database.ts';
 import { migrateRegistry } from '../src/mastra/storage/migrations.ts';
 import { SqlDocumentRegistry, type RevisionIdentity } from '../src/mastra/storage/registry.ts';
-import { createDocumentWorkflows, DOCUMENT_WORKFLOW_ID, SCAN_WORKFLOW_ID } from '../src/mastra/workflows.ts';
+import { createDocumentWorkflows, DOCUMENT_WORKFLOW_ID, SCAN_WORKFLOW_ID } from '../src/mastra/workflows/index.ts';
 import { createDemoProvider } from '../tests/fixtures/demo/provider.ts';
 
 const agreementFiles = ['harbor-maintenance-agreement.pdf', 'orchard-service-agreement.pdf', 'summit-scan.png'];

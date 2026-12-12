@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto';
 import { constants, type BigIntStats } from 'node:fs';
 import { lstat, open, readdir, realpath, type FileHandle } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import type { DocumentSource, FileRevision, PipelineLimits } from '../../../config/contracts.ts';
-import { DocumentIssue } from '../issues.ts';
+import type { DocumentSource, FileRevision, PipelineLimits } from '../../core/contracts.ts';
+import { DocumentIssue } from '../../core/issues.ts';
 
 export class LocalFolderSource implements DocumentSource {
   readonly id: string;

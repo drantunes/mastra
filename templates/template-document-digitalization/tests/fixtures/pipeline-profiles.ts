@@ -1,6 +1,6 @@
 import { z } from 'zod';
-import type { DocumentConfiguration, ExtractionProvider, JsonObject } from '../../config/contracts.ts';
-import { checkReductoExtractionSchema } from '../../config/reducto-schema.ts';
+import type { DocumentConfiguration, ExtractionProvider, JsonObject } from '../../src/core/contracts.ts';
+import { checkReductoExtractionSchema } from '../../src/core/reducto-schema.ts';
 
 export let providerCalls = 0;
 

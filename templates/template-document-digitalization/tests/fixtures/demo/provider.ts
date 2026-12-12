@@ -1,5 +1,5 @@
-import type { ExtractionProvider, ExtractionResult, JsonObject } from '../../../config/contracts.ts';
-import { checkReductoExtractionSchema } from '../../../config/reducto-schema.ts';
+import type { ExtractionProvider, ExtractionResult, JsonObject } from '../../../src/core/contracts.ts';
+import { checkReductoExtractionSchema } from '../../../src/core/reducto-schema.ts';
 
 const cite = (text: string, page = 1) => ({ page, text });
 const documents: readonly {

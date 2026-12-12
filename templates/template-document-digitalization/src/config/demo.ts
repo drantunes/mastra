@@ -10,7 +10,7 @@ import type {
   PipelineDefinition,
   ResolvedPipeline,
   ValidationIssue,
-} from './contracts.ts';
+} from '../core/contracts.ts';
 
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const calendarDate = z.iso.date();

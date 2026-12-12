@@ -1,9 +1,9 @@
-import { documentConfiguration } from '../../config/pipelines.ts';
-import { registerPipelines } from '../../config/registry.ts';
+import { documentConfiguration } from '../config/pipelines.ts';
+import { registerPipelines } from '../config/registry.ts';
 import { openDatabase } from './storage/database.ts';
 import { migrateRegistry } from './storage/migrations.ts';
 import { SqlDocumentRegistry } from './storage/registry.ts';
-import { createDocumentWorkflows } from './workflows.ts';
+import { createDocumentWorkflows } from './workflows/index.ts';
 
 const pipelines = registerPipelines(documentConfiguration);
 const database = openDatabase();

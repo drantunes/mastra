@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { z } from 'zod';
-import type { DocumentType, JsonObject } from '../config/contracts.ts';
-import { registerPipelines } from '../config/registry.ts';
+import type { DocumentType, JsonObject } from '../src/core/contracts.ts';
+import { registerPipelines } from '../src/config/registry.ts';
 import { documentConfiguration } from './fixtures/pipeline-profiles.ts';
 
 function registerWith(documentType: Partial<DocumentType>) {

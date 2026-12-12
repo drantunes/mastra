@@ -5,7 +5,7 @@ import type {
   JsonObject,
   PipelineDefinition,
   ResolvedPipeline,
-} from './contracts.ts';
+} from '../core/contracts.ts';
 
 const identifier = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/);
 const typeReference = z.object({ id: identifier, version: identifier });

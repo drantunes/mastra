@@ -1,14 +1,14 @@
 import { Mastra } from '@mastra/core';
 import { setTimeout } from 'node:timers/promises';
 import { z } from 'zod';
-import type { DocumentSource, DocumentType, FileRevision } from '../../config/contracts.ts';
-import { registerPipelines } from '../../config/registry.ts';
+import type { DocumentSource, DocumentType, FileRevision } from '../../src/core/contracts.ts';
+import { registerPipelines } from '../../src/config/registry.ts';
 import { ReductoProvider } from '../../src/mastra/providers/reducto.ts';
 import { LocalFolderSource } from '../../src/mastra/sources/local-folder.ts';
 import { openDatabase } from '../../src/mastra/storage/database.ts';
 import { migrateRegistry } from '../../src/mastra/storage/migrations.ts';
 import { SqlDocumentRegistry, type RevisionIdentity } from '../../src/mastra/storage/registry.ts';
-import { createDocumentWorkflows, DOCUMENT_WORKFLOW_ID, SCAN_WORKFLOW_ID } from '../../src/mastra/workflows.ts';
+import { createDocumentWorkflows, DOCUMENT_WORKFLOW_ID, SCAN_WORKFLOW_ID } from '../../src/mastra/workflows/index.ts';
 
 export const pipelineId = 'work-orders';
 export const sourceId = 'local-input';

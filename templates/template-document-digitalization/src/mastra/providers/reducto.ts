@@ -9,9 +9,9 @@ import type {
   FieldEvidence,
   JsonObject,
   JsonValue,
-} from '../../../config/contracts.ts';
-import { checkReductoExtractionSchema } from '../../../config/reducto-schema.ts';
-import { DocumentIssue } from '../issues.ts';
+} from '../../core/contracts.ts';
+import { checkReductoExtractionSchema } from '../../core/reducto-schema.ts';
+import { DocumentIssue } from '../../core/issues.ts';
 
 const mimeExtensions = new Map([
   ['application/pdf', 'pdf'],

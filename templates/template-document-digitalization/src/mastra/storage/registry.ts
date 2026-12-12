@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { DocumentEvidence, ExtractionResult, JsonObject } from '../../../config/contracts.ts';
+import type { DocumentEvidence, ExtractionResult, JsonObject } from '../../core/contracts.ts';
 import type { RegistryDatabase, SqlSession } from './sql.ts';
 
 export type RevisionStatus =

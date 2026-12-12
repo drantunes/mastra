@@ -1,21 +1,17 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { createStep, createWorkflow } from '@mastra/core/workflows';
 import { z } from 'zod';
-import type { DocumentContent, ResolvedPipeline } from '../../config/contracts.ts';
-import { DocumentIssue } from './issues.ts';
-import type { DatabaseResources } from './storage/database.ts';
-import type { DocumentRegistry, RevisionClaim } from './storage/registry.ts';
+import type { DocumentContent, ResolvedPipeline } from '../../core/contracts.ts';
+import { DocumentIssue } from '../../core/issues.ts';
+import type { DatabaseResources } from '../storage/database.ts';
+import type { DocumentRegistry, RevisionClaim } from '../storage/registry.ts';
 
-export const SCAN_WORKFLOW_ID = 'discover-documents';
 export const DOCUMENT_WORKFLOW_ID = 'extract-document';
-const extractStepId = 'extract-claimed-revision';
-const dispatchLeaseMs = 60_000;
+export const extractStepId = 'extract-claimed-revision';
 const deferredDispatch = { reason: 'dispatch_capacity_unavailable' } as const;
 const dispatchSuspension = z.object({ reason: z.literal(deferredDispatch.reason) });
 const suspendedDispatchStep = z.object({ status: z.literal('suspended'), suspendPayload: dispatchSuspension });
 
-const scanInput = z.strictObject({});
-const scanCounts = z.object({ scanned: z.int(), queued: z.int(), skipped: z.int(), failed: z.int() });
 const workInput = z.strictObject({ revisionId: z.uuid(), leaseVersion: z.int().positive() });
 const workOutput = z.object({
   revisionId: z.uuid(),
@@ -24,24 +20,17 @@ const workOutput = z.object({
 });
 type WorkOutput = z.infer<typeof workOutput>;
 
-export function createDocumentWorkflows({
+export function createExtractDocumentWorkflow({
   pipelines,
   registry,
   storage,
-  cron = process.env.DOCUMENT_SCAN_CRON?.trim() || '*/5 * * * *',
-  now = Date.now,
+  times,
 }: {
   pipelines: ReadonlyMap<string, ResolvedPipeline>;
   registry: DocumentRegistry;
   storage: DatabaseResources['storage'];
-  cron?: string;
-  now?: () => number;
+  times: () => readonly [string, string];
 }) {
-  const times = () => {
-    const instant = now();
-    return [new Date(instant).toISOString(), new Date(instant + dispatchLeaseMs).toISOString()] as const;
-  };
-
   const extract = createStep({
     id: extractStepId,
     inputSchema: workInput,
@@ -57,7 +46,7 @@ export function createDocumentWorkflows({
     },
   });
 
-  const extractDocument = createWorkflow({
+  return createWorkflow({
     id: DOCUMENT_WORKFLOW_ID,
     inputSchema: workInput,
     outputSchema: workOutput,
@@ -80,148 +69,9 @@ export function createDocumentWorkflows({
   })
     .then(extract)
     .commit();
-
-  async function dispatch(claim: RevisionClaim) {
-    const run = await extractDocument.createRun({ runId: claim.runId });
-    try {
-      await run.startAsync({ inputData: { revisionId: claim.id, leaseVersion: claim.leaseVersion } });
-      return true;
-    } catch (error) {
-      if (error instanceof DocumentIssue && error.code === 'stale_dispatch') return false;
-      throw error;
-    }
-  }
-
-  async function reconcile(pipeline: ResolvedPipeline, counts: z.infer<typeof scanCounts>) {
-    const profile = {
-      pipelineId: pipeline.id,
-      sourceId: pipeline.source.id,
-      schemaVersion: pipeline.documentType.version,
-    };
-    const [now] = times();
-    for (const claim of await registry.listForReconciliation(profile, now)) {
-      try {
-        if (!matchesPipeline(claim, pipeline)) {
-          if (claim.holdsCapacity) {
-            const state = await nativeState(storage, claim.runId);
-            const dormantDispatch =
-              isUnprocessedDispatch(claim) &&
-              claim.leaseExpiresAt <= now &&
-              (state === 'missing' || state === 'pre-start');
-            if (state === 'terminal' || state === 'suspended' || state === 'dispatch-deferred' || dormantDispatch) {
-              // Preserve the old revision and any paid attempt for the restored profile.
-              await registry.releaseCapacity(claim);
-            }
-          }
-          continue;
-        }
-        const status = claim.status;
-        if (status === 'duplicate' || status === 'failed' || status === 'extracted' || status === 'held') {
-          if (claim.holdsCapacity && (await nativeState(storage, claim.runId)) === 'terminal') {
-            await registry.releaseCapacity(claim);
-          }
-          if (status === 'held' && claim.leaseExpiresAt <= times()[0]) {
-            await reconcileHeld(registry, pipeline, claim, times());
-          }
-          continue;
-        }
-        const state = await nativeState(storage, claim.runId);
-        if (state === 'terminal') await registry.closeTerminalRun(claim);
-        if (state === 'suspended') await registry.releaseCapacity(claim);
-        const deferred = state === 'dispatch-deferred' && isUnfinishedWork(claim);
-        const abandoned = (state === 'missing' || state === 'pre-start') && claim.status !== 'processing';
-        if (deferred || abandoned) {
-          const recovered = await registry.reserveRecovery(claim, ...times(), pipeline.limits.maxConcurrentRuns);
-          if (!recovered) continue;
-          if (deferred) {
-            const run = await extractDocument.createRun({ runId: recovered.runId });
-            await run.resumeAsync({ step: extractStepId });
-            counts.queued++;
-          } else if (await dispatch(recovered)) {
-            counts.queued++;
-          }
-        }
-        // Running and waiting use Mastra's native lease and recovery loop.
-      } catch {
-        counts.failed++;
-      }
-    }
-  }
-
-  const scan = createStep({
-    id: 'scan-configured-sources',
-    inputSchema: scanInput,
-    outputSchema: scanCounts,
-    execute: async () => {
-      const counts = { scanned: 0, queued: 0, skipped: 0, failed: 0 };
-      for (const pipeline of pipelines.values()) {
-        if (!pipeline.enabled) continue;
-        try {
-          await reconcile(pipeline, counts);
-        } catch {
-          counts.failed++;
-        }
-
-        try {
-          let cursor: string | undefined;
-          const seenCursors = new Set<string>();
-          do {
-            const page = await pipeline.source.listPage(cursor);
-            for (const revision of page.revisions) {
-              counts.scanned++;
-              try {
-                const claim = await registry.reserveDispatch(
-                  {
-                    ...revision,
-                    pipelineId: pipeline.id,
-                    sourceId: pipeline.source.id,
-                    schemaVersion: pipeline.documentType.version,
-                    runId: randomUUID(),
-                    ownerToken: randomUUID(),
-                    leaseExpiresAt: times()[1],
-                  },
-                  pipeline.limits.maxConcurrentRuns,
-                );
-                if (claim && (await dispatch(claim))) {
-                  counts.queued++;
-                } else {
-                  counts.skipped++;
-                }
-              } catch {
-                counts.failed++;
-              }
-            }
-            cursor = page.continuationToken;
-            if (cursor !== undefined) {
-              if (seenCursors.has(cursor)) throw new DocumentIssue('source_unavailable');
-              seenCursors.add(cursor);
-            }
-          } while (cursor !== undefined);
-        } catch {
-          counts.failed++;
-        }
-      }
-      return counts;
-    },
-  });
-
-  try {
-    const discoverDocuments = createWorkflow({
-      id: SCAN_WORKFLOW_ID,
-      inputSchema: scanInput,
-      outputSchema: scanCounts,
-      schedule: { id: 'scan-local-sources', cron, inputData: {} },
-      options: { autoRestartActiveRuns: false },
-    })
-      .then(scan)
-      .commit();
-    return { [SCAN_WORKFLOW_ID]: discoverDocuments, [DOCUMENT_WORKFLOW_ID]: extractDocument };
-  } catch {
-    throw new Error('DOCUMENT_SCAN_CRON requires a valid cron expression.');
-  }
 }
 
-async function nativeState(storage: DatabaseResources['storage'], runId: string) {
+export async function nativeState(storage: DatabaseResources['storage'], runId: string) {
   const store = await storage.getStore('workflows');
   if (!store || !(await store.supportsRunFencing())) throw new DocumentIssue('storage_unavailable');
 
@@ -354,36 +204,10 @@ async function processRevision(
   return (await registry.finishWork(claim, { result })) ? { revisionId, status: 'extracted' } : skipped;
 }
 
-async function reconcileHeld(
-  registry: DocumentRegistry,
-  pipeline: ResolvedPipeline,
-  claim: RevisionClaim,
-  times: readonly [string, string],
-) {
-  const attempt = await registry.getAttempt(claim.id);
-  if (!pipeline.provider.retrieve || !attempt?.providerJobId || attempt.providerId !== pipeline.provider.id) return;
-  const lease = await registry.reserveReconciliation(claim, ...times);
-  if (!lease) return;
-  try {
-    const result = await pipeline.provider.retrieve(attempt.providerJobId);
-    if (result) await registry.finishWork(lease, { result }, 'held');
-  } catch (error) {
-    if (error instanceof DocumentIssue && error.code === 'provider_rejected') {
-      await registry.finishWork(lease, { issueCode: error.code, hold: false }, 'held');
-      return;
-    }
-    throw new DocumentIssue('provider_outcome_unknown');
-  }
-}
-
-function matchesPipeline(claim: RevisionClaim, pipeline: ResolvedPipeline) {
+export function matchesPipeline(claim: RevisionClaim, pipeline: ResolvedPipeline) {
   return claim.sourceId === pipeline.source.id && claim.schemaVersion === pipeline.documentType.version;
 }
 
-function isUnprocessedDispatch(claim: RevisionClaim) {
-  return claim.status === 'dispatching' && claim.workerVersion === 0;
-}
-
-function isUnfinishedWork(claim: RevisionClaim) {
+export function isUnfinishedWork(claim: RevisionClaim) {
   return claim.status === 'dispatching' || claim.status === 'processing';
 }

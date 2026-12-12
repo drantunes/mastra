@@ -1,0 +1,669 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { z } from 'zod';
+import { DocumentIssue } from '../src/core/issues.ts';
+import { GoogleSheetsDestination } from '../src/mastra/destinations/google-sheets.ts';
+import { GoogleDriveSource } from '../src/mastra/sources/google-drive.ts';
+import type { RevisionClaim, RevisionIdentity } from '../src/mastra/storage/registry.ts';
+import type { RegistryDatabase } from '../src/mastra/storage/sql.ts';
+import { testDatabaseDrivers } from './fixtures/database.ts';
+import { driveConnection, driveFile, folderId, sheetId, spreadsheetId, startGoogle } from './fixtures/google-server.ts';
+import { identity, localSource, openIntake, pdf, until } from './fixtures/intake-runtime.ts';
+import { extraction, startReducto } from './fixtures/reducto-server.ts';
+
+process.env.MASTRA_TELEMETRY_DISABLED = '1';
+
+const driveSourceId = 'private-drive';
+const sheetsDestinationId = 'reviewed-orders';
+const literalOrder = '=SUM(2,3)';
+const items = [{ sku: 'sprocket', quantity: 3 }];
+const values = { orderId: literalOrder, items };
+const schema = z.object({ orderId: z.string(), items: z.array(z.object({ sku: z.string(), quantity: z.number() })) });
+const sheetFields = [
+  { header: 'order_id', field: 'orderId' },
+  { header: 'items', field: 'items' },
+];
+
+type Intake = Awaited<ReturnType<typeof openIntake>>;
+type Google = Awaited<ReturnType<typeof startGoogle>>;
+type Reducto = Awaited<ReturnType<typeof startReducto>>;
+type DriveFile = ReturnType<typeof driveFile>;
+
+async function proof(
+  t: TestContext,
+  run: (context: { root: string; env: NodeJS.ProcessEnv; google: Google; reducto: Reducto }) => Promise<void>,
+  lastRow?: number,
+) {
+  await testDatabaseDrivers(t, async (directory, env) => {
+    const root = join(directory, 'input');
+    await mkdir(root);
+    const google = await startGoogle(lastRow);
+    try {
+      const reducto = await startReducto((call, calls) => {
+        if (call.path === '/extract') return extraction(`job-${calls.length}`, values);
+      });
+      try {
+        await run({ root, env, google, reducto });
+      } finally {
+        await reducto.close();
+      }
+    } finally {
+      await google.close();
+    }
+  });
+}
+
+function driveIdentity(file: DriveFile, pipelineId: string) {
+  return identity(
+    { fileId: file.metadata.id, sourceRevision: file.metadata.headRevisionId },
+    { pipelineId, sourceId: driveSourceId },
+  );
+}
+
+function openDriveApp(
+  context: { root: string; env: NodeJS.ProcessEnv; google: Google; reducto: Reducto },
+  mode: 'local' | 'platform',
+  profileId: string,
+  limit = 8,
+) {
+  const { root, env, google, reducto } = context;
+  return openIntake({
+    root,
+    env,
+    baseURL: reducto.baseURL,
+    profileId,
+    cron: '0 0 1 1 *',
+    schema,
+    limit,
+    source: new GoogleDriveSource(driveSourceId, {
+      folderId,
+      connectionId: driveConnection,
+      env: mode === 'local' ? google.localEnv : google.platformEnv,
+      fetch: google.transport,
+      pageSize: 6,
+    }),
+  });
+}
+
+async function awaitRevision(
+  app: Intake,
+  key: RevisionIdentity,
+  status: RevisionClaim['status'],
+  native: 'success' | 'suspended',
+  code?: string,
+) {
+  return until(
+    async () => {
+      const row = await app.registry.findRevision(key);
+      if (!row || row.status !== status || (code && row.issueCode !== code)) return;
+      const run = await app.worker.getWorkflowRunById(row.runId);
+      if (run?.status !== native) return;
+      const store = await app.database.storage.getStore('workflows');
+      assert.ok(store);
+      if ((await store.getRunOwnership({ runId: row.runId }))?.live) return;
+      return { row, run };
+    },
+    `revision ${key.fileId} in ${status} / ${native}${code ? ` with ${code}` : ''}`,
+  );
+}
+
+function paidPaths(reducto: Reducto) {
+  return reducto.calls.map(call => call.path);
+}
+
+function revisions(sql: RegistryDatabase, profile: string) {
+  return sql.query<{ fileId: string; sourceRevision: string; status: string }>(
+    `SELECT file_id AS "fileId", source_revision AS "sourceRevision", status FROM document_revisions
+     WHERE pipeline_id = $1 ORDER BY file_id`,
+    [profile],
+  );
+}
+
+function sheetReservations(sql: RegistryDatabase) {
+  return sql.query<{
+    revisionId: string;
+    spreadsheetId: string;
+    sheetId: number;
+    rowNumber: number;
+    valuesSha256: string;
+  }>(
+    `SELECT revision_id AS "revisionId", spreadsheet_id AS "spreadsheetId", sheet_id AS "sheetId",
+      row_number AS "rowNumber", values_sha256 AS "valuesSha256" FROM document_sheet_rows ORDER BY row_number`,
+  );
+}
+
+function resultValues(row: RevisionClaim) {
+  return [
+    row.id,
+    row.schemaVersion,
+    JSON.stringify({ fileId: row.fileId, sourceRevision: row.sourceRevision }),
+    literalOrder,
+    '[{"quantity":3,"sku":"sprocket"}]',
+  ];
+}
+
+test('reads_private_paginated_drive_in_both_modes', async t => {
+  await proof(t, async context => {
+    const { google, reducto } = context;
+    const first = driveFile('active-first', pdf('first private Drive document'));
+    const second = driveFile('active-second', pdf('second private Drive document'));
+    google.replies.pages = [
+      [
+        first,
+        driveFile('trashed', pdf('trashed'), { trashed: true }),
+        driveFile('other-parent', pdf('other parent'), { parents: ['other-private-folder'] }),
+        driveFile('native', pdf('native'), { mimeType: 'application/vnd.google-apps.document' }),
+      ],
+      [
+        driveFile('oversize', pdf('oversize'), { size: '1001' }),
+        driveFile('no-revision', pdf('missing binary revision'), { headRevisionId: '' }),
+        driveFile('shortcut', pdf('shortcut'), { mimeType: 'application/vnd.google-apps.shortcut' }),
+        second,
+      ],
+    ];
+
+    for (const mode of ['local', 'platform'] as const) {
+      const profile = `${mode}-drive`;
+      const app = await openDriveApp(context, mode, profile);
+      try {
+        const paidBefore = reducto.calls.length;
+        google.replies.rejectNextMediaToken = true;
+        if (mode === 'platform') google.replies.expireNextConnectCredential = true;
+        google.replies.throttleNextList = true;
+        assert.deepEqual(await app.scan(), { scanned: 2, queued: 2, skipped: 0, failed: 0 });
+        await Promise.all(
+          [first, second].map(file => awaitRevision(app, driveIdentity(file, profile), 'completed', 'success')),
+        );
+
+        assert.deepEqual(
+          await revisions(app.database.registry, profile),
+          [first, second].map(({ metadata }) => ({
+            fileId: metadata.id,
+            sourceRevision: metadata.headRevisionId,
+            status: 'completed',
+          })),
+        );
+        const pages = google.calls.pages.filter(page => page.mode === mode);
+        assert.equal(pages.length, 3);
+        assert.deepEqual(
+          pages.slice(0, 2).map(page => page.continuation),
+          [null, null],
+        );
+        assert.ok(pages[2]?.continuation);
+        const media = google.calls.media.filter(call => call.mode === mode);
+        const rejected = media.find(call => call.status === 401);
+        assert.ok(rejected);
+        const renewed = media.find(call => call.fileId === rejected.fileId && call.status === 200);
+        assert.ok(renewed && renewed.tokenId !== rejected.tokenId);
+        assert.deepEqual(
+          media
+            .filter(call => call.status === 200)
+            .map(call => call.fileId)
+            .sort(),
+          [first.metadata.id, second.metadata.id],
+        );
+        const credentials = google.calls.credentials.filter(token => token.mode === mode);
+        assert.ok(credentials.length >= (mode === 'platform' ? 3 : 2));
+        if (mode === 'platform') assert.ok(media.every(call => call.tokenId !== credentials[0]!.id));
+        const uploads = reducto.calls.slice(paidBefore).filter(call => call.path === '/upload');
+        assert.equal(uploads.length, 2);
+        for (const file of [first, second]) {
+          assert.equal(uploads.filter(call => call.body.includes(file.bytes)).length, 1);
+        }
+      } finally {
+        await app.close();
+      }
+    }
+  });
+});
+
+test('preserves_private_access_on_denial', async t => {
+  await proof(t, async context => {
+    const { google, reducto } = context;
+    const privateFile = driveFile('protected-doc', pdf('private before and after grant restoration'));
+    const profile = 'private-grant';
+    const key = driveIdentity(privateFile, profile);
+    google.replies.pages = [[privateFile]];
+    google.replies.connectionAllowed = false;
+    const app = await openDriveApp(context, 'platform', profile);
+    try {
+      const denied = {
+        scanned: 0,
+        queued: 0,
+        skipped: 0,
+        failed: 1,
+        issues: [{ pipelineId: profile, code: 'source_access_unavailable' }],
+      };
+      assert.deepEqual(await app.scan(), denied);
+      google.replies.connectionAllowed = true;
+      google.replies.folderAllowed = false;
+      assert.deepEqual(await app.scan(), denied);
+      assert.deepEqual(await revisions(app.database.registry, profile), []);
+      assert.deepEqual(google.calls.pages, []);
+      assert.deepEqual(paidPaths(reducto), []);
+
+      google.replies.folderAllowed = true;
+      google.replies.incompleteNextList = true;
+      assert.deepEqual(await app.scan(), {
+        ...denied,
+        issues: [{ pipelineId: profile, code: 'source_retry_pending' }],
+      });
+      assert.deepEqual(await revisions(app.database.registry, profile), []);
+      google.replies.rejectNextMediaFile.add(privateFile.metadata.id);
+      assert.equal((await app.scan()).queued, 1);
+      const { row: claim, run } = await awaitRevision(app, key, 'processing', 'suspended', 'source_access_unavailable');
+      const suspended = run.steps?.['extract-claimed-revision'];
+      assert.ok(suspended && !Array.isArray(suspended));
+      assert.deepEqual(suspended.suspendPayload, {
+        revisionId: claim.id,
+        reason: 'source_access_unavailable',
+      });
+      assert.equal(claim.holdsCapacity, 0);
+      assert.equal(await app.registry.getAttempt(claim.id), undefined);
+      assert.deepEqual(paidPaths(reducto), []);
+      assert.equal(google.calls.media.at(-1)?.status, 403);
+      assert.ok(google.calls.credentials.every(token => token.mode === 'platform'));
+      assert.doesNotMatch(JSON.stringify(run), /private-(?:connect|drive|media)-diagnostic|fixture-google-/);
+
+      google.replies.rejectNextMediaFile.delete(privateFile.metadata.id);
+      google.replies.folderAllowed = false;
+      const recoveredWithoutListing = await app.scan();
+      assert.equal(recoveredWithoutListing.failed, 1);
+      assert.equal(recoveredWithoutListing.scanned, 0);
+      assert.equal(recoveredWithoutListing.queued, 1);
+      const { row: recovered } = await awaitRevision(app, key, 'completed', 'success');
+      assert.equal(recovered.id, claim.id);
+      assert.equal(recovered.runId, claim.runId);
+      assert.ok(recovered.leaseVersion > claim.leaseVersion);
+      assert.equal(recovered.issueCode, null);
+      assert.deepEqual(paidPaths(reducto), ['/upload', '/extract']);
+      assert.ok(reducto.calls[0]?.body.includes(privateFile.bytes));
+
+      google.replies.folderAllowed = true;
+      const moved = driveFile('moved-after-download', pdf('moved before extraction'));
+      moved.metadataAfterMedia = { parents: ['different-folder'] };
+      const changed = driveFile('changed-after-download', pdf('new binary revision before extraction'));
+      changed.metadataAfterMedia = { headRevisionId: 'different-head' };
+      const badChecksum = driveFile('wrong-checksum', pdf('valid signature, invalid checksum'), {
+        sha256Checksum: '0'.repeat(64),
+      });
+      const badSignature = driveFile('wrong-signature', Buffer.from('not a PDF, even with the expected checksum'));
+      const oversizedStream = driveFile('overlong-stream', pdf('longer than the reported metadata length'), {
+        size: '8',
+      });
+      const shiftedSize = driveFile('size-changed-after-download', pdf('reported size changed after media'));
+      shiftedSize.metadataAfterMedia = { size: String(shiftedSize.bytes.length + 1) };
+      const shiftedType = driveFile('type-changed-after-download', pdf('reported type changed after media'));
+      shiftedType.metadataAfterMedia = { mimeType: 'image/png' };
+      const shortStream = driveFile('short-stream', pdf('shorter than listed metadata'));
+      shortStream.metadata.size = String(shortStream.bytes.length + 1);
+      const mediaFailures = [
+        [moved, 'source_changed'],
+        [changed, 'source_changed'],
+        [badChecksum, 'source_changed'],
+        [badSignature, 'source_unsupported_mime'],
+        [oversizedStream, 'source_changed'],
+        [shiftedSize, 'source_changed'],
+        [shiftedType, 'source_changed'],
+        [shortStream, 'source_changed'],
+      ] as const;
+      google.replies.pages = [[...mediaFailures.map(([file]) => file)]];
+      assert.equal((await app.scan()).queued, mediaFailures.length);
+      const failed = await Promise.all(
+        mediaFailures.map(([file, code]) =>
+          awaitRevision(app, driveIdentity(file, profile), 'failed', 'success', code),
+        ),
+      );
+      for (const { row } of failed) assert.equal(await app.registry.getAttempt(row.id), undefined);
+      assert.deepEqual(paidPaths(reducto), ['/upload', '/extract']);
+      assert.ok(google.calls.credentials.every(token => token.mode === 'platform'));
+    } finally {
+      await app.close();
+    }
+    const profileWithOneSlot = 'private-one-slot';
+    const blocked = driveFile('blocked-slot', pdf('private file with an unresolved grant'));
+    const fresh = driveFile('fresh-slot', pdf('readable file arriving alongside a denied revision'));
+    const blockedKey = driveIdentity(blocked, profileWithOneSlot);
+    const freshKey = driveIdentity(fresh, profileWithOneSlot);
+    google.replies.pages = [[blocked]];
+    google.replies.rejectNextMediaFile.add(blocked.metadata.id);
+    const oneSlot = await openDriveApp(context, 'platform', profileWithOneSlot, 1);
+    let originalWorkerClosed = false;
+    try {
+      const paidBefore = reducto.calls.length;
+      assert.equal((await oneSlot.scan()).queued, 1);
+      const { row: original } = await awaitRevision(
+        oneSlot,
+        blockedKey,
+        'processing',
+        'suspended',
+        'source_access_unavailable',
+      );
+      google.replies.pages = [[blocked, fresh]];
+      const releaseBlocked = google.holdMedia(blocked.metadata.id);
+      const releaseFresh = google.holdMedia(fresh.metadata.id);
+      try {
+        assert.equal((await oneSlot.scan()).queued, 1);
+        assert.ok(
+          await oneSlot.registry.findRevision(freshKey),
+          'fresh input can take the only slot during a slow denial',
+        );
+        assert.equal((await oneSlot.registry.getRevision(original.id))?.leaseVersion, original.leaseVersion);
+      } finally {
+        releaseBlocked();
+        releaseFresh();
+      }
+      await awaitRevision(oneSlot, freshKey, 'completed', 'success');
+      assert.equal(await oneSlot.registry.getAttempt(original.id), undefined);
+      assert.deepEqual(paidPaths(reducto).slice(paidBefore), ['/upload', '/extract']);
+      assert.ok(reducto.calls[paidBefore]?.body.includes(fresh.bytes));
+
+      const nextFresh = driveFile('second-fresh-slot', pdf('fresh file at the next scan'));
+      const nextFreshKey = driveIdentity(nextFresh, profileWithOneSlot);
+      google.replies.pages = [[blocked, fresh, nextFresh]];
+      const releaseRetry = google.holdMedia(blocked.metadata.id);
+      const releaseNextFresh = google.holdMedia(nextFresh.metadata.id);
+      try {
+        assert.equal((await oneSlot.scan()).queued, 1);
+        assert.equal(
+          await oneSlot.registry.findRevision(nextFreshKey),
+          undefined,
+          'the denied run gets a bounded retry turn',
+        );
+      } finally {
+        releaseRetry();
+        releaseNextFresh();
+      }
+      await until(async () => {
+        const row = await oneSlot.registry.getRevision(original.id);
+        return row && row.holdsCapacity === 0 && row.leaseVersion > original.leaseVersion ? true : undefined;
+      }, 'the denied run to release its retry slot');
+      const { row: deniedAgain } = await awaitRevision(
+        oneSlot,
+        blockedKey,
+        'processing',
+        'suspended',
+        'source_access_unavailable',
+      );
+      assert.ok(deniedAgain.leaseVersion > original.leaseVersion);
+      assert.equal(await oneSlot.registry.getAttempt(original.id), undefined);
+
+      const thirdFresh = driveFile('third-fresh-slot', pdf('another readable file while access is denied'));
+      google.replies.pages = [[blocked, fresh, nextFresh, thirdFresh]];
+      const releaseSecondFreshTurn = google.holdMedia(nextFresh.metadata.id);
+      try {
+        assert.equal((await oneSlot.scan()).queued, 1);
+        assert.ok(
+          await oneSlot.registry.findRevision(nextFreshKey),
+          'repeated denials leave a turn for the next fresh file',
+        );
+      } finally {
+        releaseSecondFreshTurn();
+      }
+      await awaitRevision(oneSlot, nextFreshKey, 'completed', 'success');
+
+      google.replies.rejectNextMediaFile.delete(blocked.metadata.id);
+      await oneSlot.close();
+      originalWorkerClosed = true;
+      const reopened = await openDriveApp(context, 'platform', profileWithOneSlot, 1);
+      try {
+        const contender = await openDriveApp(context, 'platform', profileWithOneSlot, 1);
+        try {
+          const releaseRestored = google.holdMedia(blocked.metadata.id);
+          try {
+            await Promise.all([reopened.scan(), contender.scan()]);
+            assert.equal(
+              await reopened.registry.findRevision(driveIdentity(thirdFresh, profileWithOneSlot)),
+              undefined,
+            );
+          } finally {
+            releaseRestored();
+          }
+          const { row: recovered } = await awaitRevision(reopened, blockedKey, 'completed', 'success');
+          assert.equal(recovered.runId, original.runId);
+          assert.equal(recovered.id, original.id);
+          assert.deepEqual(paidPaths(reducto).slice(paidBefore), [
+            '/upload',
+            '/extract',
+            '/upload',
+            '/extract',
+            '/upload',
+            '/extract',
+          ]);
+          assert.ok(reducto.calls[paidBefore + 4]?.body.includes(blocked.bytes));
+        } finally {
+          await contender.close();
+        }
+      } finally {
+        await reopened.close();
+      }
+    } finally {
+      if (!originalWorkerClosed) await oneSlot.close();
+    }
+  });
+});
+
+test('reconciles_one_literal_sheet_row', async t => {
+  const lastRow = 61_002;
+  const lateDuplicate = 60_900;
+  await proof(
+    t,
+    async ({ root, env, google, reducto }) => {
+      for (let row = 10; row < 58_000; row++) {
+        google.cell(row, 1, { stringValue: `00000000-0000-4000-8000-${String(row).padStart(12, '0')}` });
+      }
+      const openWorker = () =>
+        openIntake({
+          root,
+          env,
+          baseURL: reducto.baseURL,
+          cron: '0 0 1 1 *',
+          schema,
+          destination: database =>
+            new GoogleSheetsDestination(sheetsDestinationId, database, {
+              spreadsheetId,
+              sheetId,
+              lastRow,
+              fields: sheetFields,
+              env: google.localEnv,
+              fetch: google.transport,
+              timeoutMs: 10_000,
+            }),
+        });
+      const addOrder = async (name: string) => {
+        await writeFile(join(root, name), pdf(name));
+        const source = localSource(root);
+        let cursor: string | undefined;
+        do {
+          const page = await source.listPage(cursor);
+          const file = page.revisions.find(candidate => candidate.fileId === name);
+          if (file) return identity(file);
+          cursor = page.continuationToken;
+        } while (cursor);
+        throw new Error('The fixture order was not listed by the local source.');
+      };
+      const first = await addOrder('01-late.pdf');
+      const a = await openWorker();
+      try {
+        const b = await openWorker();
+        try {
+          const laterPage = google.holdLaterKeyPage();
+          try {
+            assert.equal((await a.scan()).queued, 1);
+            await until(async () => {
+              if (laterPage.waiting()) return true;
+              const revision = await a.registry.findRevision(first);
+              assert.notEqual(
+                revision?.issueCode,
+                'destination_unavailable',
+                'a populated grid can use its free configured rows',
+              );
+            }, 'a later key page in the populated grid');
+            const expired = await b.database.registry.query(
+              `UPDATE document_sheet_writer_leases SET expires_at = $3 WHERE spreadsheet_id = $1 AND sheet_id = $2
+               RETURNING sheet_id`,
+              [spreadsheetId, sheetId, new Date(0).toISOString()],
+            );
+            assert.equal(expired.length, 1);
+          } finally {
+            laterPage.release();
+          }
+          const { row: expiredRevision } = await awaitRevision(
+            a,
+            first,
+            'exporting',
+            'suspended',
+            'destination_unavailable',
+          );
+          assert.equal(google.calls.writes.length, 0);
+          assert.equal((await b.registry.findReceipt(expiredRevision.id, sheetsDestinationId))?.status, 'pending');
+          const firstRequest = google.holdNextWrite();
+          // Other reads from the same Google identity have already used 57 of 60 requests in the window.
+          const beforeQuota = google.calls.sheetReads.length;
+          google.limitSheetReads(3);
+          await a.scan();
+          await until(async () => {
+            if (google.calls.writes.length > 0) return true;
+            if (!google.calls.sheetReads.slice(beforeQuota).some(read => read.status === 429)) return;
+            const row = await a.registry.findRevision(first);
+            assert.notEqual(
+              row?.issueCode,
+              'destination_unavailable',
+              'read-quota recovery must reach the pending write',
+            );
+          }, 'reconciliation to continue after the read quota refills');
+          const delayed = await firstRequest;
+          const reads = google.calls.sheetReads.slice(beforeQuota);
+          const throttled = reads.findIndex(read => read.status === 429);
+          assert.ok(throttled > 0 && reads[throttled]?.ranges.every(range => range.startRowIndex > 1));
+          assert.deepEqual(reads[throttled + 1], { ranges: reads[throttled]?.ranges, status: 200 });
+          assert.ok(reads.length < 60);
+          assert.ok(google.calls.gridResponseBytes.every(bytes => bytes <= 2 * 1024 * 1024));
+          const pending = await b.registry.findRevision(first);
+          assert.ok(pending);
+          const expected = resultValues(pending);
+          const [reserved] = await sheetReservations(b.database.registry);
+          assert.deepEqual(reserved, {
+            revisionId: pending.id,
+            spreadsheetId,
+            sheetId,
+            rowNumber: 2,
+            valuesSha256: createHash('sha256').update(JSON.stringify(expected)).digest('hex'),
+          });
+          const pendingReceipt = await b.registry.findReceipt(pending.id, sheetsDestinationId);
+          assert.equal(pendingReceipt?.status, 'pending');
+          assert.deepEqual(google.keyRows(pending.id), []);
+          const sameRecord = {
+            revisionId: pending.id,
+            schemaVersion: pending.schemaVersion,
+            source: { fileId: pending.fileId, sourceRevision: pending.sourceRevision },
+            values,
+          };
+          await assert.rejects(
+            b.destination.deliver(sameRecord),
+            error => error instanceof DocumentIssue && error.code === 'destination_unavailable',
+          );
+          assert.equal(google.calls.writes.length, 1);
+          delayed.drop();
+          await awaitRevision(a, first, 'exporting', 'suspended', 'destination_unavailable');
+          assert.equal((await b.registry.findReceipt(pending.id, sheetsDestinationId))?.status, 'pending');
+          await assert.rejects(
+            b.destination.deliver({ ...sameRecord, values: { ...values, orderId: 'edited values' } }),
+            error => error instanceof DocumentIssue && error.code === 'destination_conflict',
+          );
+
+          await b.scan();
+          const { row: delivered } = await awaitRevision(b, first, 'completed', 'success');
+          assert.equal(delivered.id, pending.id);
+          assert.equal(delivered.runId, pending.runId);
+          assert.equal(google.calls.writes.length, 2);
+          assert.deepEqual(google.calls.writes[0], google.calls.writes[1]);
+          assert.equal(google.calls.writes[0]?.valueInputOption, 'RAW');
+          assert.deepEqual(google.calls.writes[0]?.data[0]?.dataFilter.gridRange, {
+            sheetId,
+            startRowIndex: 1,
+            endRowIndex: 2,
+            startColumnIndex: 0,
+            endColumnIndex: 5,
+          });
+          assert.deepEqual(google.calls.writes[0]?.data[0]?.values, [expected]);
+          const literalRow = expected.map(stringValue => ({
+            userEnteredValue: { stringValue },
+            effectiveValue: { stringValue },
+          }));
+          assert.deepEqual(google.row(2), literalRow);
+          delayed.apply();
+          assert.deepEqual(google.row(2), literalRow);
+          assert.deepEqual(google.keyRows(delivered.id), [2]);
+          const confirmed = await b.database.registry.query<{ status: string; destinationReference: string }>(
+            'SELECT status, destination_reference AS "destinationReference" FROM document_delivery_receipts WHERE revision_id = $1',
+            [delivered.id],
+          );
+          assert.deepEqual(confirmed, [
+            {
+              status: 'confirmed',
+              destinationReference: `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit#gid=${sheetId}&range=A2`,
+            },
+          ]);
+          assert.deepEqual(paidPaths(reducto), ['/upload', '/extract']);
+
+          const second = await addOrder('02-already-applied.pdf');
+          const secondRequest = google.holdNextWrite();
+          assert.equal((await a.scan()).queued, 1);
+          const applied = await secondRequest;
+          applied.apply();
+          applied.drop();
+          const { row: ambiguous } = await awaitRevision(
+            a,
+            second,
+            'exporting',
+            'suspended',
+            'destination_unavailable',
+          );
+          assert.deepEqual(google.keyRows(ambiguous.id), [3]);
+          assert.equal((await b.registry.findReceipt(ambiguous.id, sheetsDestinationId))?.status, 'pending');
+          await b.scan();
+          await awaitRevision(b, second, 'completed', 'success');
+          assert.equal((await b.registry.findReceipt(ambiguous.id, sheetsDestinationId))?.status, 'confirmed');
+          assert.equal(google.calls.writes.length, 3);
+
+          const third = await addOrder('03-conflicting-cell.pdf');
+          google.cell(4, 4, { formulaValue: literalOrder }, { numberValue: 5 });
+          assert.equal((await a.scan()).queued, 1);
+          const { row: conflict } = await awaitRevision(a, third, 'exporting', 'suspended', 'destination_conflict');
+          const conflictCells = google.row(4);
+          assert.deepEqual(conflictCells?.[3], {
+            userEnteredValue: { formulaValue: literalOrder },
+            effectiveValue: { numberValue: 5 },
+          });
+          const conflictAttempts = (await b.registry.findReceipt(conflict.id, sheetsDestinationId))!.attempts;
+          google.clearCell(4, 4);
+          google.cell(lateDuplicate, 1, { formulaValue: `="${conflict.id}"` }, { stringValue: conflict.id });
+          await b.scan();
+          await until(async () => {
+            const receipt = await a.registry.findReceipt(conflict.id, sheetsDestinationId);
+            return (receipt?.attempts ?? 0) > conflictAttempts ? true : undefined;
+          }, 'a second reconciliation with a duplicate key');
+          await awaitRevision(b, third, 'exporting', 'suspended', 'destination_conflict');
+          assert.ok(google.row(4)?.every(cell => cell === undefined));
+          assert.deepEqual(google.keyRows(conflict.id), [lateDuplicate]);
+          assert.equal(google.calls.writes.length, 3);
+          assert.equal((await b.registry.findReceipt(conflict.id, sheetsDestinationId))?.status, 'pending');
+          assert.deepEqual(
+            (await sheetReservations(b.database.registry)).map(row => row.rowNumber),
+            [2, 3, 4],
+          );
+          assert.equal(paidPaths(reducto).filter(path => path === '/extract').length, 3);
+        } finally {
+          await b.close();
+        }
+      } finally {
+        await a.close();
+      }
+    },
+    lastRow,
+  );
+});

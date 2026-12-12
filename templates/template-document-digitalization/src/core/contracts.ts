@@ -32,7 +32,10 @@ export interface PipelineLimits {
 
 export interface DocumentSource {
   readonly id: string;
-  listPage(continuationToken?: string): Promise<{
+  listPage(
+    continuationToken?: string,
+    limits?: PipelineLimits,
+  ): Promise<{
     readonly revisions: readonly FileRevision[];
     readonly continuationToken?: string;
   }>;

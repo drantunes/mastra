@@ -16,6 +16,7 @@ import { ReductoProvider } from '../../src/mastra/providers/reducto.ts';
 import { LocalJsonDestination } from '../../src/mastra/destinations/local-json.ts';
 import { LocalFolderSource } from '../../src/mastra/sources/local-folder.ts';
 import { openDatabase } from '../../src/mastra/storage/database.ts';
+import type { RegistryDatabase } from '../../src/mastra/storage/sql.ts';
 import { migrateRegistry } from '../../src/mastra/storage/migrations.ts';
 import { SqlDocumentRegistry, type RevisionIdentity } from '../../src/mastra/storage/registry.ts';
 import { createDocumentWorkflows, DOCUMENT_WORKFLOW_ID, SCAN_WORKFLOW_ID } from '../../src/mastra/workflows/index.ts';
@@ -50,7 +51,7 @@ export async function openIntake({
   limit = 2,
   otherSource,
   providerTimeout = 15_000,
-  destination = new LocalJsonDestination('future-archive', join(dirname(root), 'exports')),
+  destination: configuredDestination = new LocalJsonDestination('future-archive', join(dirname(root), 'exports')),
   validators = [],
   mastraOptions,
   configureServer,
@@ -69,7 +70,7 @@ export async function openIntake({
   limit?: number;
   otherSource?: DocumentSource;
   providerTimeout?: number;
-  destination?: DocumentDestination;
+  destination?: DocumentDestination | ((database: RegistryDatabase) => DocumentDestination);
   validators?: readonly DocumentValidator[];
   mastraOptions?: Pick<Config, 'observability'>;
   configureServer?: (
@@ -78,6 +79,9 @@ export async function openIntake({
   logger?: Config['logger'];
 }) {
   const provider = new ReductoProvider('reducto', { apiKey: 'reducto-test-key', baseURL, timeout: providerTimeout });
+  const database = openDatabase(env);
+  const destination =
+    typeof configuredDestination === 'function' ? configuredDestination(database.registry) : configuredDestination;
   const profile = {
     id: profileId,
     enabled: true,
@@ -96,7 +100,6 @@ export async function openIntake({
     documentTypes: [{ id: 'work-order', version: schemaVersion, schema, extractionSchema }],
     pipelines: [...(otherSource ? [{ ...profile, id: 'unavailable-pipeline', source: otherSource.id }] : []), profile],
   });
-  const database = openDatabase(env);
   await migrateRegistry(database.registry);
   await database.storage.init();
   const registry = new SqlDocumentRegistry(database.registry);
@@ -118,6 +121,7 @@ export async function openIntake({
     worker,
     mastra,
     database,
+    destination,
     async scan() {
       const scan = await workflows[SCAN_WORKFLOW_ID].createRun();
       const result = await scan.start({ inputData: {} });

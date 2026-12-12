@@ -81,6 +81,30 @@ const migrations = [
       decided_at TEXT NOT NULL
     )`,
   ],
+  [
+    'ALTER TABLE document_revisions ADD COLUMN source_retry_priority INTEGER NOT NULL DEFAULT 0',
+    `CREATE UNIQUE INDEX document_source_retry_turn ON document_revisions (pipeline_id, source_id, schema_version)
+     WHERE source_retry_priority = 1 AND status = 'processing' AND holds_capacity = 0`,
+    `CREATE TABLE document_sheet_rows (
+      revision_id TEXT NOT NULL,
+      destination_id TEXT NOT NULL,
+      spreadsheet_id TEXT NOT NULL,
+      sheet_id INTEGER NOT NULL CHECK (sheet_id >= 0),
+      row_number INTEGER NOT NULL CHECK (row_number >= 2),
+      values_sha256 TEXT NOT NULL,
+      PRIMARY KEY (revision_id, destination_id),
+      FOREIGN KEY (revision_id, destination_id) REFERENCES document_delivery_receipts(revision_id, destination_id),
+      UNIQUE (spreadsheet_id, sheet_id, row_number),
+      UNIQUE (spreadsheet_id, sheet_id, revision_id)
+    )`,
+    `CREATE TABLE document_sheet_writer_leases (
+      spreadsheet_id TEXT NOT NULL,
+      sheet_id INTEGER NOT NULL CHECK (sheet_id >= 0),
+      owner_token TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      PRIMARY KEY (spreadsheet_id, sheet_id)
+    )`,
+  ],
 ];
 
 export async function migrateRegistry(database: RegistryDatabase): Promise<void> {

@@ -23,10 +23,12 @@
   "dependencies": {
     "@libsql/client": "^0.18.0",
     "@libsql/core": "^0.18.0",
+    "@mastra/connect": "latest",
     "@mastra/core": "latest",
     "@mastra/libsql": "latest",
     "@mastra/pg": "latest",
     "@mastra/server": "latest",
+    "google-auth-library": "^11.4.0",
     "pg-connection-string": "^2.14.1",
     "reductoai": "0.22.0",
     "zod": "^4.6.7"

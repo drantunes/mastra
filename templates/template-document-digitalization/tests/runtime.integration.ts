@@ -18,11 +18,14 @@ async function restoreF1Layout(env: NodeJS.ProcessEnv) {
   try {
     await database.registry.migrate(async tx => {
       // Keep the populated F1 records while reverting later additive schemas for the upgrade test.
+      await tx.query('DROP TABLE document_sheet_rows');
+      await tx.query('DROP TABLE document_sheet_writer_leases');
       await tx.query('DROP TABLE document_staged_decisions');
       await tx.query('DROP TABLE document_review_records');
       await tx.query('ALTER TABLE document_revisions DROP COLUMN review_enabled');
       await tx.query('ALTER TABLE document_review_decisions DROP COLUMN issue_code');
       await tx.query('DROP INDEX document_revision_dispatch');
+      await tx.query('DROP INDEX document_source_retry_turn');
       await tx.query('DROP TABLE document_content_claims');
       for (const column of [
         'lease_version',
@@ -30,6 +33,7 @@ async function restoreF1Layout(env: NodeJS.ProcessEnv) {
         'holds_capacity',
         'canonical_revision_id',
         'issue_code',
+        'source_retry_priority',
       ]) {
         await tx.query(`ALTER TABLE document_revisions DROP COLUMN ${column}`);
       }
@@ -132,7 +136,7 @@ test('reopens_runtime_and_registry_on_both_drivers', { timeout: 150_000 }, async
 
           assert.equal(restarted.provider, provider);
           assert.deepEqual(restarted.claim, { ...winner.claim, reviewEnabled: 0 });
-          assert.deepEqual(restarted.versions, [{ version: 1 }, { version: 2 }, { version: 3 }]);
+          assert.deepEqual(restarted.versions, [{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }]);
           assert.equal(restarted.savedRun.status, 'suspended');
           assert.deepEqual(restarted.savedRun.steps.review.suspendPayload, { revisionId: winner.claim.id });
           assert.equal(restarted.resumed.status, 'success');

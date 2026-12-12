@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { DocumentEvidence, ExtractionResult, JsonObject } from '../../core/contracts.ts';
+import type { DeferredSourceIssueCode } from '../../core/issues.ts';
 import { SqlDocumentReviewStore, type DocumentReviewStore } from './review.ts';
 import type { RegistryDatabase, SqlSession } from './sql.ts';
 
@@ -44,6 +45,10 @@ export interface RevisionClaim extends RevisionClaimInput {
   readonly issueCode: string | null;
 }
 
+interface ReconciliationClaim extends RevisionClaim {
+  readonly sourceRetryPriority: number;
+}
+
 export type WorkerFence = Pick<RevisionClaim, 'id' | 'runId' | 'leaseVersion' | 'workerVersion'>;
 
 export interface ExtractionAttempt {
@@ -67,13 +72,18 @@ export interface DocumentRegistry extends DocumentReviewStore {
   claimRevision(input: RevisionClaimInput): Promise<{ claim: RevisionClaim; acquired: boolean }>;
   findRevision(identity: RevisionIdentity): Promise<RevisionClaim | undefined>;
   getRevision(id: string): Promise<RevisionClaim | undefined>;
-  reserveDispatch(input: RevisionClaimInput, limit: number): Promise<RevisionClaim | undefined>;
-  listForReconciliation(profile: RevisionProfile, now: string): Promise<RevisionClaim[]>;
+  reserveDispatch(
+    input: RevisionClaimInput,
+    limit: number,
+    nextSourceRetry?: WorkerFence,
+  ): Promise<RevisionClaim | undefined>;
+  listForReconciliation(profile: RevisionProfile, now: string): Promise<ReconciliationClaim[]>;
   reserveRecovery(
     claim: RevisionClaim,
     now: string,
     leaseExpiresAt: string,
     limit: number,
+    sourceRetry?: boolean,
   ): Promise<RevisionClaim | undefined>;
   authorizeStart(
     id: string,
@@ -85,6 +95,7 @@ export interface DocumentRegistry extends DocumentReviewStore {
   reserveReconciliation(claim: RevisionClaim, now: string, leaseExpiresAt: string): Promise<RevisionClaim | undefined>;
   beginWork(id: string, runId: string): Promise<RevisionClaim | undefined>;
   fenceDeferredProcessing(claim: WorkerFence): Promise<boolean>;
+  deferSourceRead(claim: WorkerFence, now: string, code: DeferredSourceIssueCode): Promise<boolean>;
   releaseCapacity(claim: RevisionClaim): Promise<void>;
   claimContent(claim: RevisionClaim, contentHash: string): Promise<'canonical' | 'duplicate' | 'stale'>;
   getAttempt(revisionId: string): Promise<ExtractionAttempt | undefined>;
@@ -156,16 +167,29 @@ export class SqlDocumentRegistry extends SqlDocumentReviewStore implements Docum
     return revision;
   }
 
-  async reserveDispatch(input: RevisionClaimInput, limit: number): Promise<RevisionClaim | undefined> {
+  async reserveDispatch(input: RevisionClaimInput, limit: number, nextSourceRetry?: WorkerFence) {
     return this.sql.write(async tx => {
-      if ((await this.findRevision(input, tx)) || !(await hasCapacity(tx, input.pipelineId, limit))) return undefined;
-      return this.insertRevision(tx, input, 'dispatching');
+      if (await this.findRevision(input, tx)) return undefined;
+      const priority = await prioritizedSourceRetry(tx, input);
+      if (!(await hasCapacity(tx, input.pipelineId, priority ? limit - 1 : limit))) return undefined;
+      const inserted = await this.insertRevision(tx, input, 'dispatching');
+      if (inserted && nextSourceRetry && !priority) {
+        // Allocate the next source retry turn in the same transaction as a fresh admission.
+        await tx.query(
+          `UPDATE document_revisions SET source_retry_priority = 1
+           WHERE id = $1 AND run_id = $2 AND lease_version = $3 AND worker_version = $4
+             AND status = 'processing' AND holds_capacity = 0
+             AND pipeline_id = $5 AND source_id = $6 AND schema_version = $7`,
+          [...workerKey(nextSourceRetry), input.pipelineId, input.sourceId, input.schemaVersion],
+        );
+      }
+      return inserted;
     });
   }
 
-  async listForReconciliation(profile: RevisionProfile, now: string): Promise<RevisionClaim[]> {
-    return this.sql.query<RevisionClaim>(
-      `SELECT ${revisionColumns} FROM document_revisions
+  async listForReconciliation(profile: RevisionProfile, now: string): Promise<ReconciliationClaim[]> {
+    return this.sql.query<ReconciliationClaim>(
+      `SELECT ${revisionColumns}, source_retry_priority AS "sourceRetryPriority" FROM document_revisions
        WHERE pipeline_id = $1 AND (
          (holds_capacity = 1 AND status IN ('duplicate', 'failed', 'extracted', 'held', 'review', 'completed', 'rejected'))
          OR (status IN ('validation_pending', 'review', 'validated', 'exporting')
@@ -180,13 +204,17 @@ export class SqlDocumentRegistry extends SqlDocumentReviewStore implements Docum
     );
   }
 
-  async reserveRecovery(claim: RevisionClaim, now: string, leaseExpiresAt: string, limit: number) {
+  async reserveRecovery(claim: RevisionClaim, now: string, leaseExpiresAt: string, limit: number, sourceRetry = false) {
     return this.sql.write(async tx => {
-      if ((claim.status === 'discovered' || !claim.holdsCapacity) && !(await hasCapacity(tx, claim.pipelineId, limit)))
-        return undefined;
+      if (claim.status === 'discovered' || !claim.holdsCapacity) {
+        const priority = sourceRetry ? await prioritizedSourceRetry(tx, claim) : undefined;
+        if (!(await hasCapacity(tx, claim.pipelineId, priority && priority.id !== claim.id ? limit - 1 : limit))) {
+          return undefined;
+        }
+      }
       const [updated] = await tx.query<RevisionClaim>(
         `UPDATE document_revisions SET status = CASE WHEN status = 'discovered' THEN 'dispatching' ELSE status END,
-           lease_version = lease_version + 1, holds_capacity = 1,
+           lease_version = lease_version + 1, holds_capacity = 1, source_retry_priority = 0,
            owner_token = $9, lease_expires_at = $10, attempts = attempts + 1
          WHERE id = $1 AND run_id = $2 AND lease_version = $3 AND worker_version = $4 AND status = $5
            AND holds_capacity = $6 AND lease_expires_at = $7 AND lease_expires_at <= $8
@@ -246,6 +274,15 @@ export class SqlDocumentRegistry extends SqlDocumentReviewStore implements Docum
     return Boolean(updated);
   }
 
+  async deferSourceRead(claim: WorkerFence, now: string, code: DeferredSourceIssueCode): Promise<boolean> {
+    const [updated] = await this.sql.query<{ id: string }>(
+      `UPDATE document_revisions SET holds_capacity = 0, source_retry_priority = 0, lease_expires_at = $5, issue_code = $6
+       WHERE ${processingFence} RETURNING id`,
+      [...workerKey(claim), now, code],
+    );
+    return Boolean(updated);
+  }
+
   async releaseCapacity(claim: RevisionClaim): Promise<void> {
     await this.sql.query(
       `UPDATE document_revisions SET holds_capacity = 0
@@ -271,7 +308,7 @@ export class SqlDocumentRegistry extends SqlDocumentReviewStore implements Docum
       if (!canonical) throw new Error('The canonical document revision could not be read.');
       if (canonical.id === claim.id) return 'canonical';
       await tx.query(
-        `UPDATE document_revisions SET status = 'duplicate', canonical_revision_id = $5 WHERE ${processingFence}`,
+        `UPDATE document_revisions SET status = 'duplicate', canonical_revision_id = $5, issue_code = NULL WHERE ${processingFence}`,
         [...workerKey(claim), canonical.id],
       );
       return 'duplicate';
@@ -455,7 +492,17 @@ function workerKey({ id, runId, leaseVersion, workerVersion }: WorkerFence) {
   return [id, runId, leaseVersion, workerVersion];
 }
 
+async function prioritizedSourceRetry(sql: SqlSession, { pipelineId, sourceId, schemaVersion }: RevisionProfile) {
+  const [priority] = await sql.query<{ id: string }>(
+    `SELECT id FROM document_revisions WHERE pipeline_id = $1 AND source_id = $2 AND schema_version = $3
+      AND source_retry_priority = 1 AND status = 'processing' AND holds_capacity = 0`,
+    [pipelineId, sourceId, schemaVersion],
+  );
+  return priority;
+}
+
 async function hasCapacity(tx: SqlSession, pipelineId: string, limit: number): Promise<boolean> {
+  if (limit < 1) return false;
   const [full] = await tx.query<{ id: string }>(
     `SELECT id FROM document_revisions WHERE pipeline_id = $1 AND status <> 'discovered' AND holds_capacity = 1
      LIMIT 1 OFFSET $2`,

@@ -1,5 +1,13 @@
+export const deferredSourceIssueCodes = ['source_access_unavailable', 'source_retry_pending'] as const;
+export type DeferredSourceIssueCode = (typeof deferredSourceIssueCodes)[number];
+
+export function isDeferredSourceIssue(code: DocumentIssueCode): code is DeferredSourceIssueCode {
+  return deferredSourceIssueCodes.some(issue => issue === code);
+}
+
 export type DocumentIssueCode =
   | 'source_unavailable'
+  | DeferredSourceIssueCode
   | 'source_unsafe'
   | 'source_changed'
   | 'source_too_large'

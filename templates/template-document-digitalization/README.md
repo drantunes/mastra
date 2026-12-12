@@ -1,6 +1,6 @@
 # Document Digitalization
 
-Configure a local folder and a versioned document schema to extract structured values and citations from PDFs and images with Reducto. Mastra can scan the folder on demand or on a schedule. It saves extraction results in the application database, links identical documents within a pipeline and schema version, and sends validated records to the configured destination. Project operators can inspect the original evidence and resolve flagged fields before delivery.
+Configure a local or private Google Drive folder and a versioned document schema to extract structured values and citations from PDFs and images with Reducto. Mastra can scan the folder on demand or on a schedule. It saves extraction results in the application database, links identical documents within a pipeline and schema version, and sends validated records to local JSON or Google Sheets. Project operators can inspect the original evidence and resolve flagged fields before delivery.
 
 ## Why we built this
 
@@ -35,7 +35,7 @@ Different document types often use the same processing steps. Keeping each profi
 ## Customization
 
 - Ask your coding agent to plan a profile for a document you process. For example, “Define a maintenance report profile with a ticket number and equipment serial number. Explore the configuration contracts and propose a plan before making changes.”
-- Register your document schema and adapters in `src/config/pipelines.ts`. The Reducto provider checks extraction schema compatibility at startup.
+- Register your document schema and adapters in `src/config/pipelines.ts`. The Reducto provider checks extraction schema compatibility at startup. [Private Google Drive and Sheets configuration](docs/google-intake.md)
 
 ## About Mastra templates
 

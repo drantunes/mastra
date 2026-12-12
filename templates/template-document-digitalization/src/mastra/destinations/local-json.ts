@@ -2,8 +2,9 @@ import { constants } from 'node:fs';
 import { lstat, mkdir, mkdtemp, open, rename, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
-import type { DestinationRecord, DocumentDestination, JsonValue } from '../../core/contracts.ts';
+import type { DestinationRecord, DocumentDestination } from '../../core/contracts.ts';
 import { DocumentIssue } from '../../core/issues.ts';
+import { sortKeys } from '../../core/json.ts';
 
 const filename = 'document.json';
 
@@ -111,18 +112,6 @@ async function syncDirectory(path: string) {
 
 function recordBytes(record: DestinationRecord): Buffer {
   return Buffer.from(JSON.stringify(sortKeys({ ...record, source: { ...record.source } }), null, 2) + '\n');
-}
-
-function sortKeys(value: JsonValue): JsonValue {
-  if (Array.isArray(value)) return value.map(sortKeys);
-  if (value && typeof value === 'object') {
-    return Object.fromEntries(
-      Object.keys(value)
-        .sort()
-        .map(key => [key, sortKeys((value as Record<string, JsonValue>)[key]!)]),
-    );
-  }
-  return value;
 }
 
 function hasCode(error: unknown, ...codes: string[]) {

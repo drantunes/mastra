@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { createStep, createWorkflow } from '@mastra/core/workflows';
 import { z } from 'zod';
 import type { DocumentContent, ResolvedPipeline } from '../../core/contracts.ts';
-import { DocumentIssue } from '../../core/issues.ts';
+import { DocumentIssue, isDeferredSourceIssue } from '../../core/issues.ts';
 import type { DatabaseResources } from '../storage/database.ts';
 import type { DocumentRegistry, RevisionClaim } from '../storage/registry.ts';
 import { advanceReview, isReviewPhase, reviewSuspension, type ReviewSuspension } from './review.ts';
@@ -14,8 +14,19 @@ const providerPending = 'provider_reconciliation_pending';
 const providerSuspension = z.object({ reason: z.literal(providerPending), revisionId: z.uuid() });
 const dispatchSuspension = z.object({ reason: z.literal(deferredDispatch.reason) });
 const storageSuspension = z.object({ reason: z.literal('storage_unavailable'), revisionId: z.uuid() });
+const sourceSuspension = z.union([
+  z.object({ reason: z.literal('source_access_unavailable'), revisionId: z.uuid() }),
+  z.object({ reason: z.literal('source_retry_pending'), revisionId: z.uuid() }),
+]);
+type SourceSuspension = z.infer<typeof sourceSuspension>;
 type StorageSuspension = z.infer<typeof storageSuspension>;
-const suspendSchema = z.union([dispatchSuspension, providerSuspension, reviewSuspension, storageSuspension]);
+const suspendSchema = z.union([
+  dispatchSuspension,
+  providerSuspension,
+  reviewSuspension,
+  storageSuspension,
+  sourceSuspension,
+]);
 const suspendedStep = z.object({ status: z.literal('suspended'), suspendPayload: suspendSchema });
 const workflowSnapshot = z.object({
   status: z.string(),
@@ -52,7 +63,7 @@ export function createExtractDocumentWorkflow({
     resumeSchema,
     execute: async ({ inputData, runId, abortSignal, resumeData, suspend, tracingContext, mastra }) => {
       const { revisionId } = inputData;
-      const parkDocument = (pending: ReviewSuspension | StorageSuspension) => {
+      const parkDocument = (pending: ReviewSuspension | SourceSuspension | StorageSuspension) => {
         const code = ('code' in pending && pending.code) || pending.reason;
         const metadata = { code, revisionId, runId };
         mastra?.getLogger().info('Document processing is pending.', metadata);
@@ -67,8 +78,9 @@ export function createExtractDocumentWorkflow({
         if (resumeData !== undefined && !persistedReview) throw new DocumentIssue('storage_unavailable');
         const result = persistedReview
           ? ({ revisionId, status: 'extracted' } as const)
-          : await processRevision(registry, pipelines, revisionId, runId, abortSignal);
-        if ('reason' in result) return suspend(result);
+          : await processRevision(registry, pipelines, revisionId, runId, abortSignal, times);
+        if ('reason' in result)
+          return result.reason === deferredDispatch.reason ? suspend(result) : parkDocument(result);
         if (
           result.status === 'held' &&
           before?.reviewEnabled &&
@@ -125,7 +137,7 @@ export function createExtractDocumentWorkflow({
 type NativeState =
   | { status: 'owned' | 'missing' | 'pre-start' | 'dispatch-deferred' | 'suspended' | 'terminal' }
   | { status: 'review-deferred'; suspension: ReviewSuspension }
-  | { status: 'storage-deferred' | 'provider-deferred'; revisionId: string };
+  | { status: 'storage-deferred' | 'provider-deferred' | 'source-deferred'; revisionId: string };
 
 export async function nativeState(storage: DatabaseResources['storage'], runId: string): Promise<NativeState> {
   const store = await storage.getStore('workflows');
@@ -155,6 +167,9 @@ export async function nativeState(storage: DatabaseResources['storage'], runId: 
       }
       if (suspension.reason === 'storage_unavailable') {
         return { status: 'storage-deferred', revisionId: suspension.revisionId };
+      }
+      if (suspension.reason === 'source_access_unavailable' || suspension.reason === 'source_retry_pending') {
+        return { status: 'source-deferred', revisionId: suspension.revisionId };
       }
       return { status: 'review-deferred', suspension };
     }
@@ -211,7 +226,8 @@ async function processRevision(
   revisionId: string,
   runId: string,
   signal: AbortSignal,
-): Promise<WorkOutput | typeof deferredDispatch> {
+  times: () => readonly [string, string],
+): Promise<WorkOutput | typeof deferredDispatch | SourceSuspension> {
   const skipped = { revisionId, status: 'skipped', code: 'stale_dispatch' } as const;
   if (signal.aborted) return skipped;
   const deferOrReadResult = (existing: RevisionClaim | undefined) => {
@@ -275,6 +291,11 @@ async function processRevision(
     );
     if (content.bytes.byteLength > pipeline.limits.maxBytes) return fail('source_too_large');
   } catch (error) {
+    if (error instanceof DocumentIssue && isDeferredSourceIssue(error.code)) {
+      return (await registry.deferSourceRead(claim, times()[0], error.code))
+        ? { reason: error.code, revisionId }
+        : deferOrReadResult(await registry.getRevision(revisionId));
+    }
     return fail(error instanceof DocumentIssue ? error.code : 'source_unavailable');
   }
 

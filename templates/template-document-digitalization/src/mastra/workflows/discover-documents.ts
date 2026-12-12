@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { createStep, createWorkflow } from '@mastra/core/workflows';
 import { z } from 'zod';
 import type { ResolvedPipeline } from '../../core/contracts.ts';
-import { DocumentIssue } from '../../core/issues.ts';
+import { deferredSourceIssueCodes, DocumentIssue, isDeferredSourceIssue } from '../../core/issues.ts';
 import type { DatabaseResources } from '../storage/database.ts';
 import type { DocumentRegistry, RevisionClaim } from '../storage/registry.ts';
 import {
@@ -20,7 +20,13 @@ import { isReviewPhase } from './review.ts';
 export const SCAN_WORKFLOW_ID = 'discover-documents';
 
 const scanInput = z.strictObject({});
-const scanCounts = z.object({ scanned: z.int(), queued: z.int(), skipped: z.int(), failed: z.int() });
+const scanCounts = z.object({
+  scanned: z.int(),
+  queued: z.int(),
+  skipped: z.int(),
+  failed: z.int(),
+  issues: z.array(z.object({ pipelineId: z.string(), code: z.enum(deferredSourceIssueCodes) })).optional(),
+});
 
 export function createDiscoverDocumentsWorkflow({
   pipelines,
@@ -48,10 +54,30 @@ export function createDiscoverDocumentsWorkflow({
     }
   }
 
+  async function recover(
+    claim: RevisionClaim,
+    limit: number,
+    resume: boolean,
+    counts: z.infer<typeof scanCounts>,
+    sourceRetry = false,
+  ) {
+    const recovered = await registry.reserveRecovery(claim, ...times(), limit, sourceRetry);
+    if (!recovered) return false;
+    if (resume) {
+      const run = await extractDocument.createRun({ runId: recovered.runId });
+      await run.resumeAsync({ step: extractStepId });
+    } else if (!(await dispatch(recovered))) {
+      return false;
+    }
+    counts.queued++;
+    return true;
+  }
+
   async function reconcile(
     pipeline: ResolvedPipeline,
     counts: z.infer<typeof scanCounts>,
     additionalClaims: readonly RevisionClaim[],
+    sourceRetries: RevisionClaim[],
   ) {
     const profile = {
       pipelineId: pipeline.id,
@@ -77,6 +103,7 @@ export function createDiscoverDocumentsWorkflow({
               state === 'provider-deferred' ||
               state === 'review-deferred' ||
               state === 'storage-deferred' ||
+              state === 'source-deferred' ||
               dormantDispatch
             ) {
               // Preserve the old revision and any paid attempt for the restored profile.
@@ -121,21 +148,22 @@ export function createDiscoverDocumentsWorkflow({
         const state = native.status;
         if (state === 'terminal') await registry.closeTerminalRun(claim);
         if (state === 'suspended') await registry.releaseCapacity(claim);
+        if (state === 'source-deferred' && native.revisionId === claim.id && isUnfinishedWork(claim)) {
+          if (
+            'sourceRetryPriority' in claim &&
+            claim.sourceRetryPriority === 1 &&
+            (await recover(claim, pipeline.limits.maxConcurrentRuns, true, counts, true))
+          ) {
+            continue;
+          }
+          sourceRetries.push(claim);
+          continue;
+        }
         const deferred =
           isUnfinishedWork(claim) &&
           (state === 'dispatch-deferred' || (state === 'storage-deferred' && native.revisionId === claim.id));
         const abandoned = (state === 'missing' || state === 'pre-start') && claim.status !== 'processing';
-        if (deferred || abandoned) {
-          const recovered = await registry.reserveRecovery(claim, ...times(), pipeline.limits.maxConcurrentRuns);
-          if (!recovered) continue;
-          if (deferred) {
-            const run = await extractDocument.createRun({ runId: recovered.runId });
-            await run.resumeAsync({ step: extractStepId });
-            counts.queued++;
-          } else if (await dispatch(recovered)) {
-            counts.queued++;
-          }
-        }
+        if (deferred || abandoned) await recover(claim, pipeline.limits.maxConcurrentRuns, deferred, counts);
         // Running and waiting use Mastra's native lease and recovery loop.
       } catch {
         counts.failed++;
@@ -148,7 +176,7 @@ export function createDiscoverDocumentsWorkflow({
     inputSchema: scanInput,
     outputSchema: scanCounts,
     execute: async () => {
-      const counts = { scanned: 0, queued: 0, skipped: 0, failed: 0 };
+      const counts: z.infer<typeof scanCounts> = { scanned: 0, queued: 0, skipped: 0, failed: 0 };
       const deferredClaims = new Map<string, RevisionClaim[]>();
       try {
         for await (const { runId, revisionId, reason } of deferredDocumentRuns(storage)) {
@@ -169,8 +197,9 @@ export function createDiscoverDocumentsWorkflow({
       }
       for (const pipeline of pipelines.values()) {
         if (!pipeline.enabled) continue;
+        const sourceRetries: RevisionClaim[] = [];
         try {
-          await reconcile(pipeline, counts, deferredClaims.get(pipeline.id) ?? []);
+          await reconcile(pipeline, counts, deferredClaims.get(pipeline.id) ?? [], sourceRetries);
         } catch {
           counts.failed++;
         }
@@ -179,7 +208,7 @@ export function createDiscoverDocumentsWorkflow({
           let cursor: string | undefined;
           const seenCursors = new Set<string>();
           do {
-            const page = await pipeline.source.listPage(cursor);
+            const page = await pipeline.source.listPage(cursor, pipeline.limits);
             for (const revision of page.revisions) {
               counts.scanned++;
               try {
@@ -194,6 +223,7 @@ export function createDiscoverDocumentsWorkflow({
                     leaseExpiresAt: times()[1],
                   },
                   pipeline.limits.maxConcurrentRuns,
+                  sourceRetries[0],
                 );
                 if (claim && (await dispatch(claim))) {
                   counts.queued++;
@@ -210,8 +240,18 @@ export function createDiscoverDocumentsWorkflow({
               seenCursors.add(cursor);
             }
           } while (cursor !== undefined);
-        } catch {
+        } catch (error) {
           counts.failed++;
+          if (error instanceof DocumentIssue && isDeferredSourceIssue(error.code)) {
+            (counts.issues ??= []).push({ pipelineId: pipeline.id, code: error.code });
+          }
+        }
+        for (const claim of sourceRetries) {
+          try {
+            await recover(claim, pipeline.limits.maxConcurrentRuns, true, counts, true);
+          } catch {
+            counts.failed++;
+          }
         }
       }
       return counts;

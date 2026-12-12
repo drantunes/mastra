@@ -10,8 +10,12 @@ export type DocumentIssueCode =
   | 'provider_outcome_unknown'
   | 'pipeline_unavailable'
   | 'workflow_ended'
+  | 'workflow_reconciliation_required'
   | 'stale_dispatch'
-  | 'storage_unavailable';
+  | 'storage_unavailable'
+  | 'validation_unavailable'
+  | 'destination_unavailable'
+  | 'destination_conflict';
 
 export class DocumentIssue extends Error {
   readonly code: DocumentIssueCode;

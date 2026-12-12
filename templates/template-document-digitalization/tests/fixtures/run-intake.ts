@@ -47,6 +47,9 @@ try {
       return recorded;
     };
   }
+  if (checkpoint === 'export') {
+    app.registry.completeDelivery = pauseForTermination;
+  }
   if (checkpoint === 'resume') {
     const reserveRecovery = app.registry.reserveRecovery.bind(app.registry);
     app.registry.reserveRecovery = async (...args) => {
@@ -62,10 +65,13 @@ try {
     await new Promise<never>(() => process.on('message', () => {}));
   } else {
     assert.equal(result.queued, 2);
-    await until(
-      async () => ((await app.worker.listWorkflowRuns({ status: 'success' })).total === 2 ? true : undefined),
-      'both ambiguous runs to persist their holds',
-    );
+    await until(async () => {
+      const [settled, deferred] = await Promise.all([
+        app.worker.listWorkflowRuns({ status: 'success' }),
+        app.worker.listWorkflowRuns({ status: 'suspended' }),
+      ]);
+      return settled.total + deferred.total === 2 ? true : undefined;
+    }, 'both ambiguous runs to persist their holds');
   }
 } finally {
   await app.close();

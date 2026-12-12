@@ -80,7 +80,15 @@ async function completedRevision(app: Intake, revision: RevisionIdentity, status
       return undefined;
     }
     const run = await app.worker.getWorkflowRunById(item.runId);
-    return run && ['success', 'failed', 'canceled', 'tripwire'].includes(run.status) ? item : undefined;
+    if (run && ['success', 'failed', 'canceled', 'tripwire'].includes(run.status)) return item;
+    const step = run?.steps?.['extract-claimed-revision'] as { suspendPayload?: { reason?: string } } | undefined;
+    if (
+      run?.status === 'suspended' &&
+      item.status === 'held' &&
+      step?.suspendPayload?.reason === 'provider_reconciliation_pending'
+    )
+      return item;
+    return undefined;
   }, 'the revision and its native run to settle');
 }
 
@@ -190,7 +198,7 @@ journey('overlapping_scans_recover_missed_files', async ({ root, env }) => {
           'the next two runs to finish',
         );
         assert.deepEqual(await manual.scan(), { scanned: 5, queued: 1, skipped: 4, failed: 1 });
-        for (const file of files.values()) assert.equal((await completed(manual, file)).status, 'extracted');
+        for (const file of files.values()) assert.equal((await completed(manual, file)).status, 'completed');
         assert.equal((await manual.worker.listWorkflowRuns()).total, 5);
         assert.equal(server.calls.filter(call => call.path === '/extract').length, 5);
       } finally {
@@ -276,7 +284,7 @@ journey('recovers_only_abandoned_dispatch', async ({ root, env }) => {
 
         for (const state of ['missing', 'pending']) {
           const before = claims.get(state)!;
-          const after = await completed(restarted, files.get(state)!, 'extracted');
+          const after = await completed(restarted, files.get(state)!, 'completed');
           assert.equal(after.runId, before.runId);
           assert.equal(after.leaseVersion, before.leaseVersion + 1);
           assert.notEqual(after.ownerToken, before.ownerToken);
@@ -304,13 +312,13 @@ journey('recovers_only_abandoned_dispatch', async ({ root, env }) => {
           assert.equal(saved?.ownerToken, before.ownerToken);
           if (state === 'suspended') assert.equal(saved?.holdsCapacity, 0);
         }
-        assert.equal((await completed(restarted, added)).status, 'extracted');
+        assert.equal((await completed(restarted, added)).status, 'completed');
         await restarted.mastra.restartAllActiveWorkflowRuns();
-        const recoveredNatively = await completed(restarted, files.get('waiting')!, 'extracted');
+        const recoveredNatively = await completed(restarted, files.get('waiting')!, 'completed');
         assert.equal(recoveredNatively.runId, claims.get('waiting')!.runId);
         assert.equal(recoveredNatively.leaseVersion, claims.get('waiting')!.leaseVersion);
         activeJob.release();
-        assert.equal((await completed(restarted, files.get('active')!)).status, 'extracted');
+        assert.equal((await completed(restarted, files.get('active')!)).status, 'completed');
         assert.equal(server.calls.filter(call => call.path === '/extract').length, 5);
       } finally {
         activeJob.release();
@@ -370,7 +378,7 @@ async function verifyDelayedDispatch(root: string, env: NodeJS.ProcessEnv, serve
 
     releaseStart.release();
     assert.equal((await oldScan).queued, 1);
-    const executed = await completed(scanner, file, 'extracted');
+    const executed = await completed(scanner, file, 'completed');
     assert.equal(executed.runId, original.runId);
     assert.equal(executed.leaseVersion, replacement.leaseVersion);
     assert.equal(executed.ownerToken, replacement.ownerToken);
@@ -402,8 +410,8 @@ journey('links_duplicate_and_preserves_prior_revision', async ({ root, env }) =>
       await writeFile(join(root, 'editable.pdf'), pdf('version one'));
       const first = await list(localSource(root));
       await app.scan();
-      const original = await completed(app, first.get('original.pdf')!, 'extracted');
-      const older = await completed(app, first.get('editable.pdf')!, 'extracted');
+      const original = await completed(app, first.get('original.pdf')!, 'completed');
+      const older = await completed(app, first.get('editable.pdf')!, 'completed');
 
       await rename(join(root, 'original.pdf'), join(root, 'renamed.pdf'));
       await writeFile(join(root, 'editable.pdf'), pdf('different version two'));
@@ -414,14 +422,14 @@ journey('links_duplicate_and_preserves_prior_revision', async ({ root, env }) =>
       const renamed = await completed(app, later.get('renamed.pdf')!, 'duplicate');
       assert.equal(renamed.canonicalRevisionId, original.id);
 
-      const changed = await completed(app, later.get('editable.pdf')!, 'extracted');
+      const changed = await completed(app, later.get('editable.pdf')!, 'completed');
       assert.notEqual(changed.id, older.id);
       for (const prior of [original, older]) {
-        assert.equal((await concurrent.registry.getRevision(prior.id))?.status, 'extracted');
+        assert.equal((await concurrent.registry.getRevision(prior.id))?.status, 'completed');
         assert.equal((await concurrent.registry.getAttempt(prior.id))?.status, 'completed');
       }
       const duplicates = await Promise.all(['copy-a.pdf', 'copy-b.pdf'].map(name => completed(app, later.get(name)!)));
-      const canonical = duplicates.find(item => item.status === 'extracted');
+      const canonical = duplicates.find(item => item.status === 'completed');
       assert.ok(canonical);
       assert.equal(duplicates.find(item => item.status === 'duplicate')?.canonicalRevisionId, canonical.id);
       assert.equal(server.calls.filter(call => call.path === '/extract').length, 4);
@@ -472,7 +480,7 @@ journey('admits_current_revisions_after_a_configuration_change', async ({ root, 
             if (oldState === 'completed' || oldState === 'active') {
               assert.equal((await prior.scan()).queued, 1);
               if (oldState === 'completed') {
-                old = await completedRevision(prior, before, 'extracted');
+                old = await completedRevision(prior, before, 'completed');
               } else {
                 old = await until(async () => {
                   const revision = await prior.registry.findRevision(before);
@@ -527,13 +535,13 @@ journey('admits_current_revisions_after_a_configuration_change', async ({ root, 
               assert.deepEqual(await current.registry.getAttempt(old.id), attempt);
               assert.equal((await current.worker.getWorkflowRunById(old.runId))?.status, 'running');
               paid.release();
-              old = await completedRevision(prior, before, 'extracted');
+              old = await completedRevision(prior, before, 'completed');
               attempt = await prior.registry.getAttempt(old.id);
               assert.equal(attempt?.status, 'completed');
             }
             const requests = server.calls.length;
             assert.deepEqual(await current.scan(), { scanned: 1, queued: 1, skipped: 0, failed: 0 });
-            const admitted = await completedRevision(current, after, 'extracted');
+            const admitted = await completedRevision(current, after, 'completed');
             assert.notEqual(admitted.runId, old.runId);
             assert.deepEqual(await current.registry.getRevision(old.id), { ...old, holdsCapacity: 0 });
             assert.deepEqual(await current.registry.getAttempt(old.id), attempt);
@@ -559,7 +567,7 @@ journey('admits_current_revisions_after_a_configuration_change', async ({ root, 
                 false,
               );
               assert.equal((await prior.scan()).queued, 1);
-              const resumed = await completedRevision(prior, before, 'extracted');
+              const resumed = await completedRevision(prior, before, 'completed');
               assert.equal(resumed.runId, old.runId);
             }
           } finally {
@@ -644,9 +652,9 @@ journey('restores_authorized_dispatch_after_replacing_its_profile', async ({ roo
         assert.equal(await restored.registry.getAttempt(original.id), undefined);
 
         paid.release();
-        assert.equal((await completedRevision(replacement, after, 'extracted')).runId, current.runId);
+        assert.equal((await completedRevision(replacement, after, 'completed')).runId, current.runId);
         assert.deepEqual(await restored.scan(), { scanned: 1, queued: 1, skipped: 1, failed: 0 });
-        const recovered = await completedRevision(restored, before, 'extracted');
+        const recovered = await completedRevision(restored, before, 'completed');
         assert.equal(recovered.runId, originalRunId);
         assert.equal((await restored.registry.getAttempt(recovered.id))?.status, 'completed');
         assert.equal((await restored.worker.getWorkflowRunById(originalRunId))?.status, 'success');
@@ -774,7 +782,7 @@ journey('restores_native_restarts_after_replacing_their_profile', async ({ root,
             );
 
             paid.release();
-            assert.equal((await completedRevision(replacement, after, 'extracted')).runId, current.runId);
+            assert.equal((await completedRevision(replacement, after, 'completed')).runId, current.runId);
             await until(
               async () => !(await store.getRunOwnership({ runId: current.runId }))?.live || undefined,
               'the replacement workflow to release native ownership',
@@ -810,7 +818,7 @@ journey('restores_native_restarts_after_replacing_their_profile', async ({ root,
             const recovered = await completedRevision(
               restored,
               before,
-              checkpoint === 'unknown' ? 'held' : 'extracted',
+              checkpoint === 'unknown' ? 'held' : 'completed',
             );
             assert.equal(recovered.runId, original.runId);
             assert.equal(recovered.leaseVersion, original.leaseVersion + (checkpoint === 'download' ? 2 : 1));
@@ -886,7 +894,7 @@ journey('refuses_unsafe_or_changed_source_content', async ({ root, cwd, env }) =
 
       const after = await list(local);
       assert.deepEqual(await app.scan(), { scanned: 4, queued: 1, skipped: 3, failed: 0 });
-      const current = await completed(app, after.get('changing.pdf')!, 'extracted');
+      const current = await completed(app, after.get('changing.pdf')!, 'completed');
       assert.notEqual(current.sourceRevision, before.get('changing.pdf')!.sourceRevision);
       assert.deepEqual(
         server.calls.map(call => call.path),
@@ -928,7 +936,7 @@ journey('persists_nested_citations_and_missing_scores', async ({ root, env }) =>
       const links: RevisionClaim[] = [];
       try {
         await initial.scan();
-        claim = await completed(initial, file, 'extracted');
+        claim = await completed(initial, file, 'completed');
         assert.deepEqual(
           server.calls.map(call => call.path),
           ['/upload', '/extract'],
@@ -943,7 +951,7 @@ journey('persists_nested_citations_and_missing_scores', async ({ root, env }) =>
           const name = `business-link-${shape}.pdf`;
           await writeFile(join(root, name), pdf(`Business link returned as a V3 ${shape}`));
           await initial.scan();
-          links.push(await completed(initial, (await list(localSource(root))).get(name)!, 'extracted'));
+          links.push(await completed(initial, (await list(localSource(root))).get(name)!, 'completed'));
         }
       } finally {
         await initial.close();
@@ -1031,6 +1039,9 @@ journey('holds_ambiguous_paid_extraction', async ({ root, cwd, env }) => {
   let stalledUploadResponse: ProviderRequest | undefined;
   let canceledReadResponse: ProviderRequest | undefined;
   const signedJobId = 'job-of-v3-signed-result';
+  let signedJobReads = 0;
+  const rejectedJobId = 'job-of-definitively-rejected-extraction';
+  let rejectedJobReads = 0;
   let signedUrl: string;
   const signedCarrier = () => ({ result_id: 'v3-signed-result', type: 'url', url: signedUrl });
   await withReducto(
@@ -1069,7 +1080,7 @@ journey('holds_ambiguous_paid_extraction', async ({ root, cwd, env }) => {
         await until(() => stalledReadResponse?.responseClosed || undefined, 'the stuck GET response to be aborted');
         assert.equal((await restarted.registry.getAttempt(unknown.id))?.status, 'held');
         assert.equal((await restarted.registry.getAttempt(known.id))?.status, 'completed');
-        assert.equal((await restarted.registry.getRevision(known.id))?.status, 'extracted');
+        assert.equal((await completed(restarted, files.get('b-known.pdf')!, 'completed')).id, known.id);
         assert.equal(await restarted.registry.getRevision(unknown.id).then(item => item?.runId), unknown.runId);
         assert.equal((await restarted.worker.listWorkflowRuns()).total, 2);
         assert.deepEqual(
@@ -1151,6 +1162,95 @@ journey('holds_ambiguous_paid_extraction', async ({ root, cwd, env }) => {
           'the parent abort to close the GET response',
         );
         assert.equal(server.calls.filter(call => call.path === '/job/job-canceled-read').length, 1);
+
+        const rejectionRequests = server.calls.length;
+        await writeFile(join(root, 'rejected-job.pdf'), pdf('known job that is definitively rejected'));
+        const rejectedFile = (await list(localSource(root))).get('rejected-job.pdf')!;
+        await restarted.scan();
+        const pendingRejection = await completed(restarted, rejectedFile, 'held');
+        assert.equal((await restarted.registry.getAttempt(pendingRejection.id))?.providerJobId, rejectedJobId);
+        const store = await restarted.database.storage.getStore('workflows');
+        assert.ok(store);
+        const savedRun = await until(async () => {
+          const owner = await store.getRunOwnership({ runId: pendingRejection.runId });
+          if (owner?.live) return;
+          return (
+            (await store.getWorkflowRunById({
+              runId: pendingRejection.runId,
+              workflowName: DOCUMENT_WORKFLOW_ID,
+            })) ?? undefined
+          );
+        }, 'the provider-deferred run to release native ownership');
+        assert.equal((await restarted.worker.getWorkflowRunById(pendingRejection.runId))?.status, 'suspended');
+
+        clock += 120_000;
+        await restarted.scan();
+        assert.equal(rejectedJobReads, 1);
+        const stillHeld = await restarted.registry.getRevision(pendingRejection.id);
+        assert.equal(stillHeld?.status, 'held');
+        assert.equal(stillHeld?.holdsCapacity, 0);
+        assert.deepEqual(
+          await store.getWorkflowRunById({
+            runId: pendingRejection.runId,
+            workflowName: DOCUMENT_WORKFLOW_ID,
+          }),
+          savedRun,
+        );
+
+        const finishWork = restarted.registry.finishWork.bind(restarted.registry);
+        let commitAcknowledgementLost = false;
+        restarted.registry.finishWork = async (...args) => {
+          const [claim, outcome, expectedStatus] = args;
+          const committed = await finishWork(...args);
+          if (
+            claim.id === pendingRejection.id &&
+            expectedStatus === 'held' &&
+            committed &&
+            'issueCode' in outcome &&
+            outcome.issueCode === 'provider_rejected'
+          ) {
+            commitAcknowledgementLost = true;
+            throw new Error('Simulated lost acknowledgement of the provider rejection commit.');
+          }
+          return committed;
+        };
+        clock += 120_000;
+        const failedScan = await restarted.scan();
+        assert.equal(failedScan.failed, 1);
+        assert.ok(commitAcknowledgementLost);
+        const failed = await restarted.registry.getRevision(pendingRejection.id);
+        assert.equal(failed?.status, 'failed');
+        assert.equal(failed?.issueCode, 'provider_rejected');
+        assert.equal(failed?.holdsCapacity, 0);
+        assert.equal((await restarted.registry.getAttempt(pendingRejection.id))?.status, 'failed');
+        assert.deepEqual(
+          await store.getWorkflowRunById({
+            runId: pendingRejection.runId,
+            workflowName: DOCUMENT_WORKFLOW_ID,
+          }),
+          savedRun,
+        );
+
+        assert.equal((await restarted.scan()).failed, 0);
+        const settled = await completed(restarted, rejectedFile, 'failed');
+        assert.equal(settled.id, pendingRejection.id);
+        assert.equal(settled.runId, pendingRejection.runId);
+        const terminal = await restarted.worker.getWorkflowRunById(settled.runId);
+        assert.equal(terminal?.status, 'success');
+        assert.deepEqual(terminal?.result, { revisionId: settled.id, status: 'failed', code: 'provider_rejected' });
+        assert.equal(await restarted.registry.findReceipt(settled.id, 'future-archive'), undefined);
+        assert.deepEqual(
+          server.calls
+            .slice(rejectionRequests)
+            .filter(call => ['/upload', '/extract', `/job/${rejectedJobId}`].includes(call.path))
+            .map(call => [call.method, call.path]),
+          [
+            ['POST', '/upload'],
+            ['POST', '/extract'],
+            ['GET', `/job/${rejectedJobId}`],
+            ['GET', `/job/${rejectedJobId}`],
+          ],
+        );
       } finally {
         await restarted.close();
       }
@@ -1168,6 +1268,9 @@ journey('holds_ambiguous_paid_extraction', async ({ root, cwd, env }) => {
         }
         if (upload?.body.includes(pdf('provider returns a signed V3 result'))) {
           return extraction(signedJobId, signedCarrier());
+        }
+        if (upload?.body.includes(pdf('known job that is definitively rejected'))) {
+          return { httpStatus: 504, body: { error: { job_id: rejectedJobId } } };
         }
         const lost = upload?.body.includes(pdf('lost response fixture'));
         const file = files.get(lost ? 'a-unknown.pdf' : 'b-known.pdf')!;
@@ -1207,8 +1310,15 @@ journey('holds_ambiguous_paid_extraction', async ({ root, cwd, env }) => {
         canceledReadResponse = call;
         return stallResponse;
       }
+      if (call.path === `/job/${rejectedJobId}`) {
+        rejectedJobReads++;
+        return { status: rejectedJobReads === 1 ? 'Running' : 'Failed', type: 'Extract' };
+      }
       if (call.path === `/job/${signedJobId}`) {
-        return { status: 'Completed', type: 'Extract', result: extraction(signedJobId, signedCarrier()) };
+        if (++signedJobReads === 1) {
+          return { status: 'Completed', type: 'Extract', result: extraction(signedJobId, signedCarrier()) };
+        }
+        return { status: 'Running', type: 'Extract' };
       }
     },
   ).finally(() => observer.close());

@@ -60,6 +60,27 @@ const migrations = [
     )`,
     'CREATE INDEX document_revision_dispatch ON document_revisions (pipeline_id, status, lease_expires_at)',
   ],
+  [
+    'ALTER TABLE document_revisions ADD COLUMN review_enabled INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE document_review_decisions ADD COLUMN issue_code TEXT',
+    `CREATE TABLE document_review_records (
+      revision_id TEXT PRIMARY KEY NOT NULL REFERENCES document_revisions(id),
+      review_version INTEGER NOT NULL CHECK (review_version >= 0),
+      values_json TEXT NOT NULL,
+      issues_json TEXT NOT NULL,
+      destination_id TEXT
+    )`,
+    `CREATE TABLE document_staged_decisions (
+      id TEXT PRIMARY KEY NOT NULL,
+      revision_id TEXT NOT NULL UNIQUE REFERENCES document_revisions(id),
+      run_id TEXT NOT NULL,
+      review_version INTEGER NOT NULL,
+      reviewer_id TEXT NOT NULL,
+      action TEXT NOT NULL,
+      corrections_json TEXT,
+      decided_at TEXT NOT NULL
+    )`,
+  ],
 ];
 
 export async function migrateRegistry(database: RegistryDatabase): Promise<void> {

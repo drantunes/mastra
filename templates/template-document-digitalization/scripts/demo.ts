@@ -8,6 +8,7 @@ import { Mastra } from '@mastra/core';
 import type { ResolvedPipeline } from '../src/core/contracts.ts';
 import { createDemoConfiguration, evaluateDemoRecord } from '../src/config/demo.ts';
 import { registerPipelines } from '../src/config/registry.ts';
+import { LocalJsonDestination } from '../src/mastra/destinations/local-json.ts';
 import { LocalFolderSource } from '../src/mastra/sources/local-folder.ts';
 import { openDatabase } from '../src/mastra/storage/database.ts';
 import { migrateRegistry } from '../src/mastra/storage/migrations.ts';
@@ -41,15 +42,7 @@ export async function runDemo(workspace: string, env: NodeJS.ProcessEnv) {
     agreements: new LocalFolderSource('agreement-folder', agreementFolder),
     orders: new LocalFolderSource('order-folder', orderFolder),
     provider,
-    destination: {
-      id: 'demo-evaluation',
-      async find() {
-        throw new Error('The offline demo ends at evaluation.');
-      },
-      async deliver() {
-        throw new Error('The offline demo ends at evaluation.');
-      },
-    },
+    destination: new LocalJsonDestination('demo-archive', join(workspace, 'exports')),
   });
   const pipelines = registerPipelines(configuration);
   const database = openDatabase(env);
@@ -81,7 +74,10 @@ export async function runDemo(workspace: string, env: NodeJS.ProcessEnv) {
         const revision = await registry.findRevision(identity);
         if (revision) {
           const run = await extract.getWorkflowRunById(revision.runId);
-          if (run?.status === 'success' && ['extracted', 'duplicate', 'failed', 'held'].includes(revision.status)) {
+          if (
+            (run?.status === 'success' && ['completed', 'duplicate', 'failed', 'held'].includes(revision.status)) ||
+            (run?.status === 'suspended' && revision.status === 'review')
+          ) {
             return revision;
           }
           if (run && ['failed', 'canceled', 'tripwire'].includes(run.status)) {
@@ -106,7 +102,7 @@ export async function runDemo(workspace: string, env: NodeJS.ProcessEnv) {
           const revision = await readRevision(revisionIdentity(pipeline, file));
           const attempt = await registry.getAttempt(revision.id);
           if (
-            revision.status !== 'extracted' ||
+            (revision.status !== 'completed' && revision.status !== 'review') ||
             attempt?.status !== 'completed' ||
             !attempt.values ||
             !attempt.evidence

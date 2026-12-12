@@ -11,6 +11,8 @@ export interface DocumentType {
   readonly version: string;
   readonly schema: ZodType;
   readonly extractionSchema?: JsonObject;
+  /** JSON Pointers an operator may correct in addition to the currently flagged fields. */
+  readonly reviewablePaths?: readonly string[];
 }
 
 export interface FileRevision {
@@ -90,6 +92,7 @@ export interface DestinationRecord {
 export interface DocumentDestination {
   readonly id: string;
   find(record: DestinationRecord): Promise<string | undefined>;
+  /** Publish the same revision idempotently and preserve conflicting destination records. */
   deliver(record: DestinationRecord): Promise<string>;
 }
 

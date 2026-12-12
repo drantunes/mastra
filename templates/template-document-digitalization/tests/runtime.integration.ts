@@ -17,7 +17,11 @@ async function restoreF1Layout(env: NodeJS.ProcessEnv) {
   const database = openDatabase(env);
   try {
     await database.registry.migrate(async tx => {
-      // Keep the populated F1 records while reverting the additive F2 schema for the upgrade test.
+      // Keep the populated F1 records while reverting later additive schemas for the upgrade test.
+      await tx.query('DROP TABLE document_staged_decisions');
+      await tx.query('DROP TABLE document_review_records');
+      await tx.query('ALTER TABLE document_revisions DROP COLUMN review_enabled');
+      await tx.query('ALTER TABLE document_review_decisions DROP COLUMN issue_code');
       await tx.query('DROP INDEX document_revision_dispatch');
       await tx.query('DROP TABLE document_content_claims');
       for (const column of [
@@ -30,7 +34,7 @@ async function restoreF1Layout(env: NodeJS.ProcessEnv) {
         await tx.query(`ALTER TABLE document_revisions DROP COLUMN ${column}`);
       }
       await tx.query('ALTER TABLE document_extraction_attempts DROP COLUMN usage_json');
-      await tx.query('DELETE FROM document_registry_migrations WHERE version = 2');
+      await tx.query('DELETE FROM document_registry_migrations WHERE version > 1');
     });
   } finally {
     await database.close();
@@ -127,8 +131,8 @@ test('reopens_runtime_and_registry_on_both_drivers', { timeout: 150_000 }, async
           }>(directory, env, 'read');
 
           assert.equal(restarted.provider, provider);
-          assert.deepEqual(restarted.claim, winner.claim);
-          assert.deepEqual(restarted.versions, [{ version: 1 }, { version: 2 }]);
+          assert.deepEqual(restarted.claim, { ...winner.claim, reviewEnabled: 0 });
+          assert.deepEqual(restarted.versions, [{ version: 1 }, { version: 2 }, { version: 3 }]);
           assert.equal(restarted.savedRun.status, 'suspended');
           assert.deepEqual(restarted.savedRun.steps.review.suspendPayload, { revisionId: winner.claim.id });
           assert.equal(restarted.resumed.status, 'success');

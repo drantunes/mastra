@@ -54,12 +54,14 @@ test('runs_custom_profile_without_demo', async t => {
               schemaVersion,
             }),
           );
-          if (row?.status !== 'extracted') return;
+          if (row?.status !== 'completed') return;
           const run = await app.worker.getWorkflowRunById(row.runId);
           if (run?.status === 'success') return row;
         }, 'the standalone work order to finish');
 
-        assert.equal(revision.status, 'extracted');
+        assert.equal(revision.status, 'completed');
+        const delivery = JSON.parse(await readFile(join(directory, 'exports', revision.id, 'document.json'), 'utf8'));
+        assert.deepEqual(delivery.values, { ticket: 'MW-4186', equipmentSerial: 'BLOWER-81' });
         assert.deepEqual(await app.registry.getAttempt(revision.id), {
           providerId: 'reducto',
           providerJobId: 'maintenance-4186',

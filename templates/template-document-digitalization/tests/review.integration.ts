@@ -1,0 +1,738 @@
+import assert from 'node:assert/strict';
+import { fork } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { createNodeServer } from '@mastra/deployer/server';
+import { z } from 'zod';
+import type { DocumentValidator, JsonObject } from '../src/core/contracts.ts';
+import { createDocumentServer } from '../src/mastra/server.ts';
+import type { RevisionClaim } from '../src/mastra/storage/registry.ts';
+import { DOCUMENT_WORKFLOW_ID, SCAN_WORKFLOW_ID } from '../src/mastra/workflows/index.ts';
+import { testDatabaseDrivers } from './fixtures/database.ts';
+import { identity, localSource, openIntake, pdf, until } from './fixtures/intake-runtime.ts';
+import { extraction, startReducto } from './fixtures/reducto-server.ts';
+import { recordDiagnostics } from './fixtures/review-diagnostics.ts';
+
+process.env.MASTRA_TELEMETRY_DISABLED = '1';
+
+const mayaToken = 'test-only-document-operator-maya-0123456789';
+const theoToken = 'test-only-document-operator-theo-9876543210';
+const fileName = 'sensitive-test-agreement.pdf';
+const rawContent = 'fixture-file-content-marker';
+const excerpt = 'fixture-citation-excerpt-marker';
+const providerValue = 'fixture-provider-customer-marker';
+const correctionValue = 'fixture-corrected-customer-marker';
+const replacementValue = 'fixture-replacement-customer-marker';
+const initialDate = '2026-01-02';
+const citedDate = '2026-04-20';
+const schema = z.strictObject({ ticket: z.string(), effectiveDate: z.iso.date() });
+const extractionSchema = {
+  type: 'object',
+  properties: { ticket: { type: 'string' }, effectiveDate: { type: 'string' } },
+  required: ['ticket', 'effectiveDate'],
+  additionalProperties: false,
+} as const;
+
+const validation: DocumentValidator = {
+  id: 'agreement-date',
+  validate({ values, evidence }) {
+    return values.effectiveDate === citedDate && evidence['/effectiveDate']?.[0]?.text === excerpt
+      ? []
+      : [{ code: 'date_citation_mismatch', path: '/effectiveDate', severity: 'error' }];
+  },
+};
+
+type Intake = Awaited<ReturnType<typeof openIntake>>;
+type Capture = ReturnType<typeof recordDiagnostics>;
+type Request = (path: string, options?: { token?: string | null; body?: object; method?: string }) => Promise<Response>;
+
+function journey(
+  name: string,
+  prove: (context: {
+    app: Intake;
+    revision: RevisionClaim;
+    request: Request;
+    reviewPath: string;
+    exportRoot: string;
+    diagnostics: Capture;
+    provider: Awaited<ReturnType<typeof startReducto>>;
+  }) => Promise<void>,
+  validator = validation,
+  recoverKnownJob = false,
+) {
+  test(name, async t => {
+    await testDatabaseDrivers(t, async (directory, env) => {
+      const root = join(directory, 'input');
+      const exportRoot = join(directory, 'exports');
+      await mkdir(root);
+      await writeFile(join(root, fileName), pdf(rawContent));
+      const [file] = (await localSource(root).listPage()).revisions;
+      const jobId = 'private-provider-job-reference';
+      const result = extraction(jobId, {
+        ticket: providerValue,
+        effectiveDate: {
+          value: initialDate,
+          citations: [{ content: excerpt, bbox: { page: 1, left: 0, top: 0.1, width: 0.2, height: 0.03 } }],
+        },
+      });
+      const provider = await startReducto(call => {
+        if (call.path === '/extract') {
+          return recoverKnownJob ? { httpStatus: 504, body: { error: { job_id: jobId } } } : result;
+        }
+        if (call.path === `/job/${jobId}`) {
+          return { status: 'Completed', type: 'Extract', result };
+        }
+        return undefined;
+      });
+      try {
+        const diagnostics = recordDiagnostics();
+        let clock = Date.now();
+        const app = await openIntake({
+          root,
+          env,
+          baseURL: provider.baseURL,
+          schema,
+          extractionSchema,
+          validators: [validator],
+          now: () => clock,
+          mastraOptions: { observability: diagnostics.observability },
+          logger: diagnostics.logger,
+          configureServer: runtime => ({
+            ...createDocumentServer({
+              ...runtime,
+              env: { DOCUMENT_OPERATOR_TOKENS: JSON.stringify({ maya: mayaToken, theo: theoToken }) },
+            }),
+            port: 0,
+            handleShutdownSignals: false,
+          }),
+        });
+        try {
+          const server = await createNodeServer(app.mastra, { isDev: true, tools: {} });
+          try {
+            if (!server.listening) await once(server, 'listening');
+            const address = server.address();
+            assert.ok(address && typeof address === 'object');
+            const baseURL = `http://127.0.0.1:${address.port}`;
+            const request: Request = (path, { token = mayaToken, body, method = body ? 'POST' : 'GET' } = {}) => {
+              const headers = new Headers();
+              if (token) headers.set('Authorization', `Bearer ${token}`);
+              if (body) headers.set('Content-Type', 'application/json');
+              return fetch(new URL(path, baseURL), { method, headers, body: body && JSON.stringify(body) });
+            };
+            assert.equal((await request('/document-scans', { method: 'POST' })).status, 202);
+            let held: RevisionClaim | undefined;
+            if (recoverKnownJob) {
+              held = await until(async () => {
+                const row = await app.registry.findRevision(identity(file!));
+                if (row?.status !== 'held') return;
+                const run = await app.worker.getWorkflowRunById(row.runId);
+                const store = await app.database.storage.getStore('workflows');
+                if (run?.status === 'suspended' && !(await store?.getRunOwnership({ runId: row.runId }))?.live)
+                  return row;
+              }, 'the original native run to suspend with a known paid job');
+              assert.equal((await app.registry.getAttempt(held.id))?.providerJobId, jobId);
+              clock += 120_000;
+              assert.equal((await request('/document-scans', { method: 'POST' })).status, 202);
+            }
+            const revision = await until(async () => {
+              const row = await app.registry.findRevision(identity(file!));
+              if (row?.status !== 'review') return;
+              const run = await app.worker.getWorkflowRunById(row.runId);
+              const store = await app.database.storage.getStore('workflows');
+              const owner = await store?.getRunOwnership({ runId: row.runId });
+              if (run?.status === 'suspended' && !owner?.live) return row;
+            }, 'the native run to suspend for review');
+            assert.equal(revision.status, 'review');
+            if (held) {
+              assert.equal(revision.id, held.id);
+              assert.equal(revision.runId, held.runId);
+              assert.deepEqual(
+                provider.calls.map(call => call.path),
+                ['/upload', '/extract', `/job/${jobId}`],
+              );
+            }
+            await prove({
+              app,
+              revision,
+              request,
+              reviewPath: `/document-reviews/${revision.id}`,
+              exportRoot,
+              diagnostics,
+              provider,
+            });
+          } finally {
+            await new Promise<void>((resolve, reject) => {
+              server.close(error => (error ? reject(error) : resolve()));
+              if ('closeAllConnections' in server) server.closeAllConnections();
+            });
+          }
+        } finally {
+          await app.close();
+        }
+      } finally {
+        await provider.close();
+      }
+    });
+  });
+}
+
+function decision(revision: RevisionClaim, action: 'correct' | 'acknowledge' | 'reject', reviewVersion = 0) {
+  return { action, runId: revision.runId, reviewVersion };
+}
+
+async function waitForState(app: Intake, revision: RevisionClaim, state: RevisionClaim['status'], native: string) {
+  return until(async () => {
+    const row = await app.registry.getRevision(revision.id);
+    if (row?.status !== state) return;
+    const run = await app.worker.getWorkflowRunById(revision.runId);
+    const store = await app.database.storage.getStore('workflows');
+    if (run?.status === native && !(await store?.getRunOwnership({ runId: revision.runId }))?.live) return row;
+  }, `revision ${state} and native run ${native}`);
+}
+
+async function waitForSuspension(app: Intake, revision: RevisionClaim, reason: string) {
+  const store = await app.database.storage.getStore('workflows');
+  assert.ok(store);
+  return until(async () => {
+    const run = await app.worker.getWorkflowRunById(revision.runId);
+    const step = run?.steps?.['extract-claimed-revision'] as { suspendPayload?: { reason?: string } } | undefined;
+    if (
+      run?.status === 'suspended' &&
+      step?.suspendPayload?.reason === reason &&
+      !(await store.getRunOwnership({ runId: revision.runId }))?.live
+    )
+      return run;
+  }, `the original native run to suspend with ${reason}`);
+}
+
+async function noExport(app: Intake, revision: RevisionClaim, exportRoot: string) {
+  assert.equal(await app.registry.findReceipt(revision.id, 'future-archive'), undefined);
+  await assert.rejects(readFile(join(exportRoot, revision.id, 'document.json')), { code: 'ENOENT' });
+}
+
+journey(
+  'corrects_and_revalidates_same_run',
+  async ({ app, revision, request, reviewPath, exportRoot, provider }) => {
+    const initial = await request(reviewPath);
+    assert.equal(initial.status, 200);
+    assert.equal(initial.headers.get('cache-control'), 'no-store');
+    const initialEvidence = await initial.json();
+    assert.equal(initialEvidence.original.values.effectiveDate, initialDate);
+    assert.equal(initialEvidence.original.evidence['/effectiveDate'][0].text, excerpt);
+    assert.equal(initialEvidence.review.issues[0].code, 'date_citation_mismatch');
+    const invalidRun = await request(reviewPath + '/decision', {
+      body: {
+        ...decision(revision, 'reject'),
+        runId: randomUUID(),
+      },
+    });
+    assert.equal(invalidRun.status, 404);
+    await noExport(app, revision, exportRoot);
+
+    const response = await request(reviewPath + '/decision', {
+      token: theoToken,
+      body: {
+        ...decision(revision, 'correct'),
+        corrections: [{ path: '/effectiveDate', value: citedDate }],
+      },
+    });
+    assert.equal(response.status, 202);
+    const accepted = await response.json();
+    assert.equal(accepted.runId, revision.runId);
+    await waitForState(app, revision, 'completed', 'success');
+
+    const completed = await (await request(reviewPath)).json();
+    assert.equal(completed.runId, revision.runId);
+    assert.deepEqual(completed.original, initialEvidence.original);
+    assert.deepEqual(completed.review, {
+      version: 1,
+      values: { ticket: providerValue, effectiveDate: citedDate },
+      issues: [],
+    });
+    const [record] = completed.decisions;
+    assert.deepEqual(record && { ...record, decidedAt: undefined }, {
+      action: 'correct',
+      version: 0,
+      correctedPaths: ['/effectiveDate'],
+      operatorId: 'theo',
+      decidedAt: undefined,
+    });
+    assert.equal(new Date(record.decidedAt).toISOString(), record.decidedAt);
+    assert.equal(await app.registry.getStagedDecision(revision.id), undefined);
+    const receipt = await app.registry.findReceipt(revision.id, 'future-archive');
+    assert.equal(receipt?.status, 'confirmed');
+    assert.equal(receipt?.destinationReference, `${revision.id}/document.json`);
+    assert.deepEqual(
+      JSON.parse(await readFile(join(exportRoot, receipt!.destinationReference!), 'utf8')).values,
+      completed.review.values,
+    );
+    assert.equal(provider.calls.filter(({ path }) => path === '/extract').length, 1);
+    assert.equal((await app.worker.listWorkflowRuns()).total, 1);
+  },
+  validation,
+  true,
+);
+
+journey('hard_constraint_survives_acknowledgement', async ({ app, revision, request, reviewPath, exportRoot }) => {
+  assert.equal((await request(reviewPath + '/decision', { body: decision(revision, 'acknowledge') })).status, 202);
+  await until(async () => (await app.registry.getReview(revision.id))?.version === 1 || undefined, 'acknowledgement');
+  assert.equal((await app.registry.getRevision(revision.id))?.status, 'review');
+  assert.equal((await app.registry.getReview(revision.id))?.issues[0]?.code, 'date_citation_mismatch');
+  await noExport(app, revision, exportRoot);
+  await waitForState(app, revision, 'review', 'suspended');
+
+  assert.equal(
+    (
+      await request(reviewPath + '/decision', {
+        body: {
+          ...decision(revision, 'correct', 1),
+          corrections: [{ path: '/effectiveDate', value: '2026-01-03' }],
+        },
+      })
+    ).status,
+    202,
+  );
+  await until(
+    async () => (await app.registry.getReview(revision.id))?.version === 2 || undefined,
+    'incomplete correction',
+  );
+  await waitForState(app, revision, 'review', 'suspended');
+  assert.equal((await app.registry.getReview(revision.id))?.values.effectiveDate, '2026-01-03');
+  assert.equal((await app.registry.getReview(revision.id))?.issues[0]?.severity, 'error');
+  assert.deepEqual(
+    (await app.registry.listReviewDecisions(revision.id)).map(item => item.action),
+    ['acknowledge', 'correct'],
+  );
+  await noExport(app, revision, exportRoot);
+});
+
+journey('rejects_once_without_export', async ({ app, revision, request, reviewPath, exportRoot }) => {
+  const attempts = await Promise.all(
+    [mayaToken, theoToken].map(token =>
+      request(reviewPath + '/decision', { token, body: decision(revision, 'reject') }),
+    ),
+  );
+  assert.deepEqual(attempts.map(response => response.status).sort(), [202, 409]);
+  await waitForState(app, revision, 'rejected', 'success');
+  const stale = await request(reviewPath + '/decision', {
+    body: {
+      ...decision(revision, 'correct'),
+      corrections: [{ path: '/effectiveDate', value: citedDate }],
+    },
+  });
+  assert.equal(stale.status, 409);
+  const records = await app.registry.listReviewDecisions(revision.id);
+  assert.deepEqual(
+    records.map(item => [item.action, item.operatorId]),
+    [['reject', attempts[0].status === 202 ? 'maya' : 'theo']],
+  );
+  assert.equal((await app.registry.getReview(revision.id))?.values.effectiveDate, initialDate);
+  await noExport(app, revision, exportRoot);
+});
+
+journey('protects_evidence_and_direct_resume', async ({ app, revision, request, reviewPath, exportRoot }) => {
+  const native = `/api/workflows/${DOCUMENT_WORKFLOW_ID}`;
+  const runQuery = `?runId=${revision.runId}`;
+  const accesses = [
+    [reviewPath, 'GET'],
+    [reviewPath + '/decision', 'POST'],
+    [`${native}/runs/${revision.runId}`, 'GET'],
+    [native + '/runs', 'GET'],
+    [native + '/start' + runQuery, 'POST'],
+    [native + '/retry' + runQuery, 'POST'],
+    [native + '/resume' + runQuery, 'POST'],
+    [native + '/resume-async' + runQuery, 'POST'],
+    [native + '/resume-no-wait' + runQuery, 'POST'],
+    [native + '/resume-stream' + runQuery, 'POST'],
+    [native + '/restart' + runQuery, 'POST'],
+    [native + '/time-travel' + runQuery, 'POST'],
+    [`${native}/runs/${revision.runId}/steps/execute`, 'POST'],
+    ['/__restart-active-workflow-runs', 'POST'],
+  ];
+  for (const [path, method] of accesses) {
+    for (const token of [null, 'incorrect-test-token']) {
+      const denied = await request(path!, { method, token });
+      assert.equal(denied.status, 401, `${method} ${path}`);
+      const body = await denied.text();
+      assert.equal(body.includes(excerpt) || body.includes(providerValue) || body.includes(revision.id), false);
+    }
+  }
+
+  const signedRead = await request(`${native}/runs/${revision.runId}`);
+  assert.equal(signedRead.status, 200);
+  assert.equal((await signedRead.json()).status, 'suspended');
+  const signedMutation = await request(native + '/resume' + runQuery, { body: { resumeData: {} } });
+  assert.equal(signedMutation.status, 403);
+  assert.deepEqual(await app.registry.getRevision(revision.id), revision);
+  assert.equal((await app.registry.getReview(revision.id))?.version, 0);
+  assert.equal(await app.registry.getStagedDecision(revision.id), undefined);
+  assert.deepEqual(await app.registry.listReviewDecisions(revision.id), []);
+  await noExport(app, revision, exportRoot);
+
+  const store = await app.database.storage.getStore('workflows');
+  assert.ok(store);
+  await store.deleteWorkflowRunById({
+    workflowName: DOCUMENT_WORKFLOW_ID,
+    runId: revision.runId,
+    expectedStatus: 'suspended',
+  });
+  assert.equal(await store.getWorkflowRunById({ workflowName: DOCUMENT_WORKFLOW_ID, runId: revision.runId }), null);
+  const unavailable = await request(reviewPath + '/decision', { body: decision(revision, 'reject') });
+  assert.equal(unavailable.status, 409);
+  assert.deepEqual(await unavailable.json(), { error: 'workflow_reconciliation_required' });
+  assert.equal((await app.scan()).failed, 1);
+  const after = await (await request(reviewPath)).json();
+  assert.equal(after.issueCode, 'workflow_reconciliation_required');
+  assert.equal(after.review.version, 0);
+  assert.deepEqual(after.decisions, []);
+  assert.equal(after.original.evidence['/effectiveDate'][0].text, excerpt);
+  assert.equal(await app.registry.getStagedDecision(revision.id), undefined);
+  assert.equal(await store.getWorkflowRunById({ workflowName: DOCUMENT_WORKFLOW_ID, runId: revision.runId }), null);
+  await noExport(app, revision, exportRoot);
+});
+
+test('reconciles_atomic_json_without_extraction', async t => {
+  await testDatabaseDrivers(t, async (directory, env) => {
+    const root = join(directory, 'input');
+    const exportRoot = join(directory, 'exports');
+    await mkdir(root);
+    await writeFile(join(root, fileName), pdf(rawContent));
+    const [file] = (await localSource(root).listPage()).revisions;
+    const provider = await startReducto();
+    const fixture = fileURLToPath(new URL('./fixtures/run-intake.ts', import.meta.url));
+    const child = fork(fixture, [root, provider.baseURL, '', 'export'], {
+      cwd: directory,
+      env: { PATH: process.env.PATH, MASTRA_TELEMETRY_DISABLED: '1', ...env },
+      stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+    });
+    const exited = once(child, 'exit');
+    let checkpoint: unknown;
+    child.on('message', message => {
+      checkpoint = message;
+    });
+    try {
+      assert.equal(
+        await until(() => {
+          assert.equal(child.exitCode, null, 'the worker exited before the publication checkpoint');
+          return checkpoint;
+        }, 'publication before receipt confirmation'),
+        'export',
+      );
+
+      child.kill('SIGKILL');
+      const [, signal] = await exited;
+      assert.equal(signal, 'SIGKILL');
+
+      let clock = Date.now();
+      const app = await openIntake({ root, env, baseURL: provider.baseURL, now: () => clock });
+      try {
+        const pending = await app.registry.findRevision(identity(file!));
+        assert.ok(pending);
+        assert.equal(pending.status, 'exporting');
+        const receipt = await app.registry.findReceipt(pending.id, 'future-archive');
+        assert.equal(receipt?.status, 'pending');
+        assert.equal(receipt?.destinationReference, null);
+        const destination = join(exportRoot, pending.id, 'document.json');
+        const original = await readFile(destination);
+        assert.deepEqual(await readdir(exportRoot), [pending.id]);
+        assert.deepEqual(await readdir(join(exportRoot, pending.id)), ['document.json']);
+        assert.equal((await stat(destination)).mode & 0o777, 0o600);
+        const values: JsonObject = JSON.parse(original.toString()).values;
+        assert.deepEqual(values, (await app.registry.getReview(pending.id))?.values);
+        assert.equal(provider.calls.filter(call => call.path === '/extract').length, 1);
+
+        const store = await app.database.storage.getStore('workflows');
+        assert.ok(store);
+        const owner = await store.getRunOwnership({ runId: pending.runId });
+        // Simulate expiry of the dead worker's fence while keeping its running snapshot intact.
+        if (owner?.live) assert.equal(await store.releaseRunOwnership(owner), true);
+        await writeFile(destination, '{"different":"external record"}\n');
+        const getRevision = app.registry.getRevision.bind(app.registry);
+        let firstRestartReadFailed = false;
+        app.registry.getRevision = async revisionId => {
+          if (revisionId === pending.id && !firstRestartReadFailed) {
+            firstRestartReadFailed = true;
+            throw new Error('Simulated first registry read failure during native restart.');
+          }
+          return getRevision(revisionId);
+        };
+        await app.mastra.restartAllActiveWorkflowRuns();
+        await waitForSuspension(app, pending, 'storage_unavailable');
+        assert.ok(firstRestartReadFailed);
+        assert.equal((await app.registry.getRevision(pending.id))?.status, 'exporting');
+        assert.equal((await app.registry.findReceipt(pending.id, 'future-archive'))?.status, 'pending');
+        assert.equal(await readFile(destination, 'utf8'), '{"different":"external record"}\n');
+
+        await app.scan();
+        await waitForSuspension(app, pending, 'delivery_pending');
+        assert.equal((await app.registry.getRevision(pending.id))?.issueCode, 'destination_conflict');
+        assert.equal((await app.registry.findReceipt(pending.id, 'future-archive'))?.status, 'pending');
+        assert.equal(await readFile(destination, 'utf8'), '{"different":"external record"}\n');
+
+        await writeFile(destination, original);
+        await app.scan();
+        await waitForState(app, pending, 'completed', 'success');
+        const recovered = await app.registry.findReceipt(pending.id, 'future-archive');
+        assert.equal(recovered?.status, 'confirmed');
+        assert.equal(recovered?.destinationReference, `${pending.id}/document.json`);
+        assert.deepEqual(await readFile(destination), original);
+        assert.deepEqual(await readdir(exportRoot), [pending.id]);
+        assert.deepEqual(
+          provider.calls.map(call => call.path),
+          ['/upload', '/extract'],
+        );
+        assert.equal((await app.worker.listWorkflowRuns()).total, 1);
+
+        const completeDelivery = app.registry.completeDelivery.bind(app.registry);
+        let confirmationAttempts = 0;
+        app.registry.completeDelivery = async (revision, destinationId, reference) => {
+          confirmationAttempts++;
+          if (confirmationAttempts === 1) {
+            const published = JSON.parse(await readFile(join(exportRoot, reference), 'utf8'));
+            assert.equal(published.revisionId, revision.id);
+            throw new Error('Simulated receipt transaction failure after publication.');
+          }
+          const confirmed = await completeDelivery(revision, destinationId, reference);
+          if (confirmed && confirmationAttempts === 2)
+            throw new Error('Simulated lost receipt commit acknowledgement.');
+          return confirmed;
+        };
+        await writeFile(join(root, 'live-storage-retry.pdf'), pdf('second distinct document'));
+        const liveFile = (await localSource(root).listPage()).revisions.find(
+          file => file.fileId === 'live-storage-retry.pdf',
+        );
+        assert.ok(liveFile);
+        assert.equal((await app.scan()).queued, 1);
+        const live = await until(
+          () => app.registry.findRevision(identity(liveFile)),
+          'the newly dispatched live revision',
+        );
+        await waitForSuspension(app, live, 'storage_unavailable');
+        assert.equal(confirmationAttempts, 1);
+        assert.notEqual(live.runId, pending.runId);
+        const liveDestination = join(exportRoot, live.id, 'document.json');
+        const published = await readFile(liveDestination);
+        assert.equal(JSON.parse(published.toString()).revisionId, live.id);
+        assert.equal((await app.registry.findReceipt(live.id, 'future-archive'))?.status, 'pending');
+        assert.deepEqual(
+          provider.calls.map(call => call.path),
+          ['/upload', '/extract', '/upload', '/extract'],
+        );
+        await app.scan();
+        await until(
+          async () => (await app.registry.getRevision(live.id))?.status === 'completed' || undefined,
+          'the receipt commit whose acknowledgement is lost',
+        );
+        await waitForSuspension(app, live, 'storage_unavailable');
+        assert.equal((await app.registry.getRevision(live.id))?.holdsCapacity, 0);
+        assert.equal((await app.registry.findReceipt(live.id, 'future-archive'))?.status, 'confirmed');
+        await app.scan();
+        await waitForState(app, live, 'completed', 'success');
+        assert.equal(confirmationAttempts, 2);
+        const liveReceipt = await app.registry.findReceipt(live.id, 'future-archive');
+        assert.equal(liveReceipt?.status, 'confirmed');
+        assert.equal(liveReceipt?.destinationReference, `${live.id}/document.json`);
+        assert.deepEqual(await readFile(liveDestination), published);
+        assert.deepEqual(await readdir(join(exportRoot, live.id)), ['document.json']);
+        assert.deepEqual(
+          provider.calls.map(call => call.path),
+          ['/upload', '/extract', '/upload', '/extract'],
+        );
+        assert.equal((await app.worker.listWorkflowRuns()).total, 2);
+
+        const finishWork = app.registry.finishWork.bind(app.registry);
+        let extractionAcknowledgementLost = false;
+        app.registry.finishWork = async (...args) => {
+          const persisted = await finishWork(...args);
+          if (persisted && 'result' in args[1] && !extractionAcknowledgementLost) {
+            extractionAcknowledgementLost = true;
+            throw new Error('Simulated lost extraction commit acknowledgement.');
+          }
+          return persisted;
+        };
+        await writeFile(join(root, 'lost-extraction-ack.pdf'), pdf('third distinct document'));
+        const lostFile = (await localSource(root).listPage()).revisions.find(
+          file => file.fileId === 'lost-extraction-ack.pdf',
+        );
+        assert.ok(lostFile);
+        assert.equal((await app.scan()).queued, 1);
+        const lost = await until(
+          () => app.registry.findRevision(identity(lostFile)),
+          'the lost-acknowledgement revision',
+        );
+        await waitForSuspension(app, lost, 'storage_unavailable');
+        assert.ok(extractionAcknowledgementLost);
+        assert.equal((await app.registry.getRevision(lost.id))?.status, 'validation_pending');
+        const extraction = await app.registry.getAttempt(lost.id);
+        assert.equal(extraction?.status, 'completed');
+        await noExport(app, lost, exportRoot);
+        assert.equal(provider.calls.filter(call => call.path === '/extract').length, 3);
+        await app.scan();
+        await waitForState(app, lost, 'completed', 'success');
+        assert.deepEqual(await app.registry.getAttempt(lost.id), extraction);
+        assert.equal((await app.registry.findReceipt(lost.id, 'future-archive'))?.status, 'confirmed');
+        assert.equal(provider.calls.filter(call => call.path === '/extract').length, 3);
+
+        let dispatchReadFailed = false;
+        app.registry.getRevision = async revisionId => {
+          const row = await getRevision(revisionId);
+          if (row?.fileId === 'early-storage-retry.pdf' && !dispatchReadFailed) {
+            dispatchReadFailed = true;
+            throw new Error('Simulated first registry read failure before processing.');
+          }
+          return row;
+        };
+        await writeFile(join(root, 'early-storage-retry.pdf'), pdf('fourth distinct document'));
+        const earlyFile = (await localSource(root).listPage()).revisions.find(
+          file => file.fileId === 'early-storage-retry.pdf',
+        );
+        assert.ok(earlyFile);
+        assert.equal((await app.scan()).queued, 1);
+        const early = await until(() => app.registry.findRevision(identity(earlyFile)), 'the early dispatch revision');
+        await waitForSuspension(app, early, 'storage_unavailable');
+        assert.ok(dispatchReadFailed);
+        assert.equal((await app.registry.getRevision(early.id))?.status, 'dispatching');
+        assert.equal(await app.registry.getAttempt(early.id), undefined);
+        assert.equal((await app.scan()).queued, 0);
+        clock += 120_000;
+        assert.equal((await app.scan()).queued, 1);
+        await waitForState(app, early, 'completed', 'success');
+        assert.equal((await app.registry.findReceipt(early.id, 'future-archive'))?.status, 'confirmed');
+        assert.deepEqual(
+          provider.calls.map(call => call.path),
+          ['/upload', '/extract', '/upload', '/extract', '/upload', '/extract', '/upload', '/extract'],
+        );
+        assert.equal((await app.worker.listWorkflowRuns()).total, 4);
+      } finally {
+        await app.close();
+      }
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      await exited;
+      await provider.close();
+    }
+  });
+});
+
+journey(
+  'keeps_content_out_of_telemetry_and_snapshots',
+  async ({ app, revision, request, reviewPath, diagnostics, exportRoot }) => {
+    const rejectedInput = await request(reviewPath + '/decision', {
+      body: {
+        ...decision(revision, 'correct'),
+        reviewerId: mayaToken,
+        corrections: [{ path: '/ticket', value: correctionValue }],
+      },
+    });
+    assert.equal(rejectedInput.status, 400);
+    const errorBody = await rejectedInput.text();
+    assert.deepEqual(JSON.parse(errorBody), { error: 'invalid_decision' });
+
+    const providerOriginal = await app.registry.getAttempt(revision.id);
+    const accepted = await request(reviewPath + '/decision', {
+      body: {
+        ...decision(revision, 'correct'),
+        corrections: [{ path: '/ticket', value: correctionValue }],
+      },
+    });
+    assert.equal(accepted.status, 202);
+    const decisionReference = (await accepted.json()).decisionId;
+    const store = await app.database.storage.getStore('workflows');
+    assert.ok(store);
+    const snapshot = await until(async () => {
+      const raw = await store.getWorkflowRunById({ workflowName: DOCUMENT_WORKFLOW_ID, runId: revision.runId });
+      const value = JSON.stringify(raw);
+      return value.includes('validation_unavailable') && value.includes(decisionReference) ? value : undefined;
+    }, 'opaque review reference and safe diagnostic in storage');
+    await waitForState(app, revision, 'review', 'suspended');
+    const afterFailure = await app.registry.getReview(revision.id);
+    assert.equal(afterFailure?.version, 1);
+    assert.equal(afterFailure?.values.ticket, providerValue);
+    assert.deepEqual(
+      afterFailure?.issues.map(issue => issue.code),
+      ['ticket_review'],
+    );
+    assert.equal(await app.registry.getStagedDecision(revision.id), undefined);
+    assert.deepEqual(
+      (await app.registry.listReviewDecisions(revision.id)).map(({ decidedAt, ...item }) => item),
+      [{ version: 0, operatorId: 'maya', action: 'correct', correctedPaths: [], issueCode: 'validation_unavailable' }],
+    );
+    const staleDecision = await request(reviewPath + '/decision', { body: decision(revision, 'reject') });
+    assert.equal(staleDecision.status, 409);
+
+    const replacement = await request(reviewPath + '/decision', {
+      token: theoToken,
+      body: {
+        ...decision(revision, 'correct', 1),
+        corrections: [{ path: '/ticket', value: replacementValue }],
+      },
+    });
+    assert.equal(replacement.status, 202);
+    await until(
+      async () => (await app.registry.getReview(revision.id))?.version === 2 || undefined,
+      'replacement decision',
+    );
+    await waitForState(app, revision, 'review', 'suspended');
+    assert.equal((await app.registry.getReview(revision.id))?.values.ticket, replacementValue);
+    assert.deepEqual(await app.registry.getAttempt(revision.id), providerOriginal);
+    await noExport(app, revision, exportRoot);
+
+    assert.equal((await request(reviewPath + '/decision', { body: decision(revision, 'reject', 2) })).status, 202);
+    await waitForState(app, revision, 'rejected', 'success');
+    assert.deepEqual(
+      (await app.registry.listReviewDecisions(revision.id)).map(item => [item.action, item.operatorId]),
+      [
+        ['correct', 'maya'],
+        ['correct', 'theo'],
+        ['reject', 'maya'],
+      ],
+    );
+    assert.deepEqual(await app.registry.getAttempt(revision.id), providerOriginal);
+    const terminalSnapshot = await store.getWorkflowRunById({
+      workflowName: DOCUMENT_WORKFLOW_ID,
+      runId: revision.runId,
+    });
+    const scanRuns = await app.mastra.getWorkflow(SCAN_WORKFLOW_ID).listWorkflowRuns();
+    assert.match(snapshot, new RegExp(revision.id));
+    assert.match(snapshot, new RegExp(revision.runId));
+    assert.ok(diagnostics.logs.some(entry => entry.includes('validation_unavailable') && entry.includes(revision.id)));
+    assert.ok(diagnostics.spans.some(entry => entry.includes('validation_unavailable') && entry.includes(revision.id)));
+    for (const marker of [
+      mayaToken,
+      theoToken,
+      'reducto-test-key',
+      rawContent,
+      fileName,
+      excerpt,
+      providerValue,
+      correctionValue,
+      replacementValue,
+      'private-provider-job-reference',
+    ]) {
+      const captured = JSON.stringify({
+        snapshot,
+        terminalSnapshot,
+        scanRuns,
+        errorBody,
+        logs: diagnostics.logs,
+        spans: diagnostics.spans,
+      });
+      assert.equal(captured.includes(marker), false, 'private application data reached diagnostics');
+    }
+    assert.equal(await app.registry.getStagedDecision(revision.id), undefined);
+    await noExport(app, revision, exportRoot);
+  },
+  {
+    id: 'private-diagnostic-fixture',
+    validate({ values, evidence }) {
+      if (values.ticket === correctionValue) {
+        throw new Error(`Private validation detail: ${values.ticket} ${evidence['/effectiveDate']?.[0]?.text}`);
+      }
+      return [{ code: 'ticket_review', severity: 'error', path: '/ticket' }];
+    },
+  },
+);

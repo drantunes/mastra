@@ -33,7 +33,7 @@ test('demo_profiles_reproduce_labeled_outcomes', async t => {
       const actual = records.get(file);
       assert.ok(actual?.attempt.evidence, file);
       assert.equal(actual.revision.pipelineId, expected.pipeline, file);
-      assert.equal(actual.revision.status, 'extracted', file);
+      assert.equal(actual.revision.status, expected.disposition === 'pass' ? 'completed' : 'review', file);
       assert.equal(actual.attempt.status, 'completed', file);
       assert.deepEqual(actual.attempt.values, expected.values, file);
       assert.deepEqual(
@@ -46,6 +46,12 @@ test('demo_profiles_reproduce_labeled_outcomes', async t => {
         expected.citations,
         file,
       );
+      const path = join(directory, 'exports', actual.revision.id, 'document.json');
+      if (expected.disposition === 'pass') {
+        assert.deepEqual(JSON.parse(await readFile(path, 'utf8')).values, expected.values, file);
+      } else {
+        await assert.rejects(readFile(path), { code: 'ENOENT' });
+      }
       assert.equal(actual.disposition, expected.disposition, file);
       assert.deepEqual(actual.issues, expected.issues, file);
     }

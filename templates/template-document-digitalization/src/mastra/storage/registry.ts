@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { DocumentEvidence, ExtractionResult, JsonObject } from '../../core/contracts.ts';
+import { SqlDocumentReviewStore, type DocumentReviewStore } from './review.ts';
 import type { RegistryDatabase, SqlSession } from './sql.ts';
 
 export type RevisionStatus =
@@ -9,6 +10,12 @@ export type RevisionStatus =
   | 'duplicate'
   | 'failed'
   | 'extracted'
+  | 'validation_pending'
+  | 'review'
+  | 'validated'
+  | 'exporting'
+  | 'completed'
+  | 'rejected'
   | 'held';
 
 export interface RevisionIdentity {
@@ -32,6 +39,7 @@ export interface RevisionClaim extends RevisionClaimInput {
   readonly leaseVersion: number;
   readonly workerVersion: number;
   readonly holdsCapacity: number;
+  readonly reviewEnabled: number;
   readonly canonicalRevisionId: string | null;
   readonly issueCode: string | null;
 }
@@ -55,7 +63,7 @@ export interface DeliveryReceipt {
   readonly destinationReference: string | null;
 }
 
-export interface DocumentRegistry {
+export interface DocumentRegistry extends DocumentReviewStore {
   claimRevision(input: RevisionClaimInput): Promise<{ claim: RevisionClaim; acquired: boolean }>;
   findRevision(identity: RevisionIdentity): Promise<RevisionClaim | undefined>;
   getRevision(id: string): Promise<RevisionClaim | undefined>;
@@ -100,17 +108,15 @@ const revisionColumns = `id, pipeline_id AS "pipelineId", source_id AS "sourceId
   source_revision AS "sourceRevision", schema_version AS "schemaVersion", run_id AS "runId",
   owner_token AS "ownerToken", lease_expires_at AS "leaseExpiresAt", attempts, status,
   lease_version AS "leaseVersion", worker_version AS "workerVersion",
-  holds_capacity AS "holdsCapacity",
+  holds_capacity AS "holdsCapacity", review_enabled AS "reviewEnabled",
   canonical_revision_id AS "canonicalRevisionId", issue_code AS "issueCode"`;
 
 const receiptColumns = `revision_id AS "revisionId", destination_id AS "destinationId", status, attempts,
   destination_reference AS "destinationReference"`;
 
-export class SqlDocumentRegistry implements DocumentRegistry {
-  private readonly sql: RegistryDatabase;
-
+export class SqlDocumentRegistry extends SqlDocumentReviewStore implements DocumentRegistry {
   constructor(sql: RegistryDatabase) {
-    this.sql = sql;
+    super(sql);
   }
 
   async claimRevision(input: RevisionClaimInput): Promise<{ claim: RevisionClaim; acquired: boolean }> {
@@ -124,8 +130,8 @@ export class SqlDocumentRegistry implements DocumentRegistry {
   private async insertRevision(sql: SqlSession, input: RevisionClaimInput, status: 'discovered' | 'dispatching') {
     const [inserted] = await sql.query<RevisionClaim>(
       `INSERT INTO document_revisions
-        (pipeline_id, source_id, file_id, source_revision, schema_version, id, run_id, owner_token, lease_expires_at, attempts, status)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, $10)
+        (pipeline_id, source_id, file_id, source_revision, schema_version, id, run_id, owner_token, lease_expires_at, attempts, status, review_enabled)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, $10, 1)
        ON CONFLICT (pipeline_id, source_id, file_id, source_revision, schema_version) DO NOTHING
        RETURNING ${revisionColumns}`,
       [...revisionKey(input), randomUUID(), input.runId, input.ownerToken, input.leaseExpiresAt, status],
@@ -161,7 +167,9 @@ export class SqlDocumentRegistry implements DocumentRegistry {
     return this.sql.query<RevisionClaim>(
       `SELECT ${revisionColumns} FROM document_revisions
        WHERE pipeline_id = $1 AND (
-         (holds_capacity = 1 AND status IN ('duplicate', 'failed', 'extracted', 'held'))
+         (holds_capacity = 1 AND status IN ('duplicate', 'failed', 'extracted', 'held', 'review', 'completed', 'rejected'))
+         OR (status IN ('validation_pending', 'review', 'validated', 'exporting')
+           AND source_id = $3 AND schema_version = $4)
          OR (holds_capacity = 1 AND status <> 'discovered' AND (source_id <> $3 OR schema_version <> $4))
          OR (lease_expires_at <= $2 AND (status IN ('discovered', 'dispatching', 'processing')
            OR (status = 'held' AND EXISTS (
@@ -324,9 +332,11 @@ export class SqlDocumentRegistry implements DocumentRegistry {
     expectedStatus: 'processing' | 'held' = 'processing',
   ): Promise<boolean> {
     return this.sql.write(async tx => {
-      const status = 'result' in outcome ? 'extracted' : outcome.hold ? 'held' : 'failed';
+      const status = 'result' in outcome ? 'validation_pending' : outcome.hold ? 'held' : 'failed';
       const [updated] = await tx.query<{ id: string }>(
-        `UPDATE document_revisions SET status = $5, issue_code = $6
+        `UPDATE document_revisions SET status = CASE
+           WHEN $5 = 'validation_pending' AND status = 'held' AND review_enabled = 0 THEN 'extracted' ELSE $5 END,
+           issue_code = $6
          WHERE id = $1 AND run_id = $2 AND lease_version = $3 AND worker_version = $4 AND status = $7
            AND (status = 'held' OR holds_capacity = 1) RETURNING id`,
         [...workerKey(claim), status, 'result' in outcome ? null : outcome.issueCode, expectedStatus],

@@ -1,6 +1,6 @@
 # Document Digitalization
 
-Configure a local folder and a versioned document schema to extract structured values and citations from PDFs and images with Reducto. Mastra can scan the folder on demand or on a schedule. It saves extraction results in the application database and links identical documents within each pipeline and schema version.
+Configure a local folder and a versioned document schema to extract structured values and citations from PDFs and images with Reducto. Mastra can scan the folder on demand or on a schedule. It saves extraction results in the application database, links identical documents within a pipeline and schema version, and sends validated records to the configured destination. Project operators can inspect the original evidence and resolve flagged fields before delivery.
 
 ## Why we built this
 
@@ -12,6 +12,7 @@ Different document types often use the same processing steps. Keeping each profi
 - For Turso, use `TURSO_DATABASE_URL` for the database URL and `TURSO_AUTH_TOKEN` for its token. [Turso database setup](https://docs.turso.tech/quickstart)
 - For PostgreSQL or Neon, set `DATABASE_URL` to the connection string. Mastra Platform requires a managed database. Set `DATABASE_PROVIDER` to `turso`, `postgres`, or `neon` to select the connection explicitly.
 - Set `REDUCTO_API_KEY` when configuring a Reducto pipeline. [Reducto API key setup](https://docs.reducto.ai/quickstart).
+- Generate a bearer token for each local operator and set `DOCUMENT_OPERATOR_TOKENS` to enable manual scans and review. [Operator setup](docs/local-intake.md#configure-operator-access)
 - Leave `OPENAI_API_KEY` and `SENTRY_DSN` blank when starting the base runtime.
 
 ## Quickstart 🚀
@@ -22,13 +23,13 @@ Different document types often use the same processing steps. Keeping each profi
 2. **Start the dev server**
    - Run `npm run dev` and open [Mastra Studio](http://localhost:4111).
 3. **Run discovery**
-   - Start `discover-documents` with `{}`. The base configuration reports zero scanned, queued, skipped, and failed items. Follow [local intake setup](docs/local-intake.md) to connect a folder and extract a document.
+   - Send an authenticated `POST /document-scans` and inspect the returned discovery run. The base configuration reports zero scanned, queued, skipped, and failed items. [Local intake and scan commands](docs/local-intake.md#start-and-inspect-a-scan)
 
 ## Try it out
 
-- Run `npm run demo` to process agreements and a purchase order locally and see which results need review. [Offline demo guide](docs/offline-demo.md)
-- Run `npm run test:unit` to see how configuration handles nested Zod constraints and explicit extraction schemas.
-- Set a different absolute `MASTRA_STORAGE_URL` and run setup to initialize a separate local registry. To run the built server with that registry, set `DATABASE_PROVIDER=local`, run `npm run build`, then run `npm start`.
+- Run `npm run demo` to process agreements and a purchase order locally. Open a published record and compare it with the document held for review. [Offline demo guide](docs/offline-demo.md)
+- Configure a local folder and correct a flagged field. Read the same revision again to see the original provider evidence and the reviewer’s changes. [Review a revision](docs/local-intake.md#review-a-revision)
+- Set a different absolute `MASTRA_STORAGE_URL` and run setup to initialize a separate local registry. To run the built server with that registry, set `DATABASE_PROVIDER=local` and `DOCUMENT_AUTH_MODE=local`, run `npm run build`, then run `npm start`.
 - Set `DATABASE_PROVIDER=postgres` and `DATABASE_URL` in `.env` and rerun setup. The setup output identifies the selected driver.
 
 ## Customization

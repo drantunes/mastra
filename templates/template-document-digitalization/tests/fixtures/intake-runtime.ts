@@ -1,9 +1,19 @@
 import { Mastra } from '@mastra/core';
+import type { Config } from '@mastra/core/mastra';
+import type { createDocumentServer } from '../../src/mastra/server.ts';
+import { dirname, join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { z } from 'zod';
-import type { DocumentSource, DocumentType, FileRevision } from '../../src/core/contracts.ts';
+import type {
+  DocumentDestination,
+  DocumentSource,
+  DocumentType,
+  DocumentValidator,
+  FileRevision,
+} from '../../src/core/contracts.ts';
 import { registerPipelines } from '../../src/config/registry.ts';
 import { ReductoProvider } from '../../src/mastra/providers/reducto.ts';
+import { LocalJsonDestination } from '../../src/mastra/destinations/local-json.ts';
 import { LocalFolderSource } from '../../src/mastra/sources/local-folder.ts';
 import { openDatabase } from '../../src/mastra/storage/database.ts';
 import { migrateRegistry } from '../../src/mastra/storage/migrations.ts';
@@ -34,11 +44,17 @@ export async function openIntake({
   cron,
   source = localSource(root),
   schema = z.object({ ticket: z.string() }),
+  extractionSchema,
   schemaVersion = version,
   profileId = pipelineId,
   limit = 2,
   otherSource,
   providerTimeout = 15_000,
+  destination = new LocalJsonDestination('future-archive', join(dirname(root), 'exports')),
+  validators = [],
+  mastraOptions,
+  configureServer,
+  logger = false,
 }: {
   env: NodeJS.ProcessEnv;
   root: string;
@@ -47,11 +63,19 @@ export async function openIntake({
   cron?: string;
   source?: DocumentSource;
   schema?: DocumentType['schema'];
+  extractionSchema?: DocumentType['extractionSchema'];
   schemaVersion?: string;
   profileId?: string;
   limit?: number;
   otherSource?: DocumentSource;
   providerTimeout?: number;
+  destination?: DocumentDestination;
+  validators?: readonly DocumentValidator[];
+  mastraOptions?: Pick<Config, 'observability'>;
+  configureServer?: (
+    runtime: Pick<Parameters<typeof createDocumentServer>[0], 'pipelines' | 'registry' | 'storage' | 'workflows'>,
+  ) => ReturnType<typeof createDocumentServer>;
+  logger?: Config['logger'];
 }) {
   const provider = new ReductoProvider('reducto', { apiKey: 'reducto-test-key', baseURL, timeout: providerTimeout });
   const profile = {
@@ -60,26 +84,16 @@ export async function openIntake({
     source: source.id,
     documentType: { id: 'work-order', version: schemaVersion },
     provider: provider.id,
-    validators: [],
-    destination: 'future-archive',
+    validators: validators.map(validator => validator.id),
+    destination: destination.id,
     limits: { maxBytes: 1_000, maxConcurrentRuns: limit },
   };
   const pipelines = registerPipelines({
     sources: [source, ...(otherSource ? [otherSource] : [])],
     providers: [provider],
-    validators: [],
-    destinations: [
-      {
-        id: 'future-archive',
-        async find() {
-          return undefined;
-        },
-        async deliver() {
-          assertNoDelivery();
-        },
-      },
-    ],
-    documentTypes: [{ id: 'work-order', version: schemaVersion, schema }],
+    validators,
+    destinations: [destination],
+    documentTypes: [{ id: 'work-order', version: schemaVersion, schema, extractionSchema }],
     pipelines: [...(otherSource ? [{ ...profile, id: 'unavailable-pipeline', source: otherSource.id }] : []), profile],
   });
   const database = openDatabase(env);
@@ -90,7 +104,9 @@ export async function openIntake({
   const mastra = new Mastra({
     workflows,
     storage: database.storage,
-    logger: false,
+    logger,
+    ...mastraOptions,
+    server: configureServer?.({ registry, pipelines, workflows, storage: database.storage }),
     recovery: { workflowGraceMs: 0 },
     scheduler: { tickIntervalMs: 50 },
   });
@@ -121,8 +137,4 @@ export async function until<T>(read: () => Promise<T | undefined> | T | undefine
     await setTimeout(25);
   }
   throw new Error(`Timed out waiting for ${description}.`);
-}
-
-function assertNoDelivery(): never {
-  throw new Error('Intake tests do not export documents.');
 }

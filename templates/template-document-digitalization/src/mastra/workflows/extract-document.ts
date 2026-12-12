@@ -5,17 +5,30 @@ import type { DocumentContent, ResolvedPipeline } from '../../core/contracts.ts'
 import { DocumentIssue } from '../../core/issues.ts';
 import type { DatabaseResources } from '../storage/database.ts';
 import type { DocumentRegistry, RevisionClaim } from '../storage/registry.ts';
+import { advanceReview, isReviewPhase, reviewSuspension, type ReviewSuspension } from './review.ts';
 
 export const DOCUMENT_WORKFLOW_ID = 'extract-document';
 export const extractStepId = 'extract-claimed-revision';
 const deferredDispatch = { reason: 'dispatch_capacity_unavailable' } as const;
+const providerPending = 'provider_reconciliation_pending';
+const providerSuspension = z.object({ reason: z.literal(providerPending), revisionId: z.uuid() });
 const dispatchSuspension = z.object({ reason: z.literal(deferredDispatch.reason) });
-const suspendedDispatchStep = z.object({ status: z.literal('suspended'), suspendPayload: dispatchSuspension });
+const storageSuspension = z.object({ reason: z.literal('storage_unavailable'), revisionId: z.uuid() });
+type StorageSuspension = z.infer<typeof storageSuspension>;
+const suspendSchema = z.union([dispatchSuspension, providerSuspension, reviewSuspension, storageSuspension]);
+const suspendedStep = z.object({ status: z.literal('suspended'), suspendPayload: suspendSchema });
+const workflowSnapshot = z.object({
+  status: z.string(),
+  activePaths: z.array(z.unknown()).optional(),
+  context: z.record(z.string(), z.unknown()).optional(),
+  startRequested: z.boolean().optional(),
+});
+const resumeSchema = z.strictObject({ decisionId: z.uuid().optional() }).optional();
 
 const workInput = z.strictObject({ revisionId: z.uuid(), leaseVersion: z.int().positive() });
 const workOutput = z.object({
   revisionId: z.uuid(),
-  status: z.enum(['extracted', 'duplicate', 'failed', 'held', 'skipped']),
+  status: z.enum(['extracted', 'duplicate', 'failed', 'held', 'skipped', 'completed', 'rejected']),
   code: z.string().optional(),
 });
 type WorkOutput = z.infer<typeof workOutput>;
@@ -35,13 +48,51 @@ export function createExtractDocumentWorkflow({
     id: extractStepId,
     inputSchema: workInput,
     outputSchema: workOutput,
-    suspendSchema: dispatchSuspension,
-    execute: async ({ inputData, runId, abortSignal, suspend }) => {
+    suspendSchema,
+    resumeSchema,
+    execute: async ({ inputData, runId, abortSignal, resumeData, suspend, tracingContext, mastra }) => {
+      const { revisionId } = inputData;
+      const parkDocument = (pending: ReviewSuspension | StorageSuspension) => {
+        const code = ('code' in pending && pending.code) || pending.reason;
+        const metadata = { code, revisionId, runId };
+        mastra?.getLogger().info('Document processing is pending.', metadata);
+        tracingContext?.currentSpan?.update({ metadata });
+        return suspend(pending);
+      };
+
       try {
-        const result = await processRevision(registry, pipelines, inputData.revisionId, runId, abortSignal);
-        return 'reason' in result ? await suspend(result) : result;
+        const before = await registry.getRevision(revisionId);
+        const persistedReview = before?.runId === runId && isReviewPhase(before.status);
+        // A resume carrying review inputs must join persisted review state.
+        if (resumeData !== undefined && !persistedReview) throw new DocumentIssue('storage_unavailable');
+        const result = persistedReview
+          ? ({ revisionId, status: 'extracted' } as const)
+          : await processRevision(registry, pipelines, revisionId, runId, abortSignal);
+        if ('reason' in result) return suspend(result);
+        if (
+          result.status === 'held' &&
+          before?.reviewEnabled &&
+          (await registry.getAttempt(revisionId))?.providerJobId
+        ) {
+          return suspend({ reason: providerPending, revisionId });
+        }
+        if (result.status !== 'extracted') return result;
+
+        const revision = persistedReview ? before : await registry.getRevision(revisionId);
+        if (revision?.runId === runId && revision.status === 'extracted') return result;
+        if (!revision || revision.runId !== runId || !isReviewPhase(revision.status)) {
+          throw new DocumentIssue('storage_unavailable');
+        }
+        const pipeline = pipelines.get(revision.pipelineId);
+        if (!pipeline?.enabled || !matchesPipeline(revision, pipeline)) {
+          return parkDocument({ reason: 'validation_unavailable', revisionId });
+        }
+        const reviewed = await advanceReview(registry, pipeline, revision, resumeData?.decisionId);
+        return 'reason' in reviewed ? parkDocument(reviewed) : reviewed;
       } catch {
-        throw new DocumentIssue('storage_unavailable');
+        // The interrupted read or write may have committed on the application database.
+        // Let discovery rejoin this run using the row that is actually persisted.
+        return parkDocument({ reason: 'storage_unavailable', revisionId });
       }
     },
   });
@@ -56,7 +107,7 @@ export function createExtractDocumentWorkflow({
         try {
           if (
             (await registry.authorizeStart(input.revisionId, runId, input.leaseVersion, ...times())) &&
-            (await nativeState(storage, runId)) === 'pre-start'
+            (await nativeState(storage, runId)).status === 'pre-start'
           ) {
             return;
           }
@@ -71,23 +122,21 @@ export function createExtractDocumentWorkflow({
     .commit();
 }
 
-export async function nativeState(storage: DatabaseResources['storage'], runId: string) {
+type NativeState =
+  | { status: 'owned' | 'missing' | 'pre-start' | 'dispatch-deferred' | 'suspended' | 'terminal' }
+  | { status: 'review-deferred'; suspension: ReviewSuspension }
+  | { status: 'storage-deferred' | 'provider-deferred'; revisionId: string };
+
+export async function nativeState(storage: DatabaseResources['storage'], runId: string): Promise<NativeState> {
   const store = await storage.getStore('workflows');
   if (!store || !(await store.supportsRunFencing())) throw new DocumentIssue('storage_unavailable');
 
   // Read the store so a failed lookup or unreadable snapshot is never treated as a missing run.
   const run = await store.getWorkflowRunById({ runId, workflowName: DOCUMENT_WORKFLOW_ID });
   const owner = await store.getRunOwnership({ runId });
-  if (owner?.live) return 'owned';
-  if (!run) return 'missing';
-  const snapshot = z
-    .object({
-      status: z.string(),
-      activePaths: z.array(z.unknown()).optional(),
-      context: z.record(z.string(), z.unknown()).optional(),
-      startRequested: z.boolean().optional(),
-    })
-    .parse(typeof run.snapshot === 'string' ? JSON.parse(run.snapshot) : run.snapshot);
+  if (owner?.live) return { status: 'owned' };
+  if (!run) return { status: 'missing' };
+  const snapshot = workflowSnapshot.parse(decodeSnapshot(run.snapshot));
   if (
     snapshot.status === 'pending' &&
     !snapshot.startRequested &&
@@ -95,12 +144,65 @@ export async function nativeState(storage: DatabaseResources['storage'], runId: 
     snapshot.context &&
     Object.keys(snapshot.context).length === 0
   )
-    return 'pre-start';
-  if (snapshot.status === 'suspended' && suspendedDispatchStep.safeParse(snapshot.context?.[extractStepId]).success)
-    return 'dispatch-deferred';
-  if (snapshot.status === 'suspended' || snapshot.status === 'paused') return 'suspended';
-  if (['success', 'failed', 'tripwire', 'canceled', 'bailed', 'skipped'].includes(snapshot.status)) return 'terminal';
-  return 'owned';
+    return { status: 'pre-start' };
+  if (snapshot.status === 'suspended') {
+    const step = suspendedStep.safeParse(snapshot.context?.[extractStepId]);
+    if (step.success) {
+      const suspension = step.data.suspendPayload;
+      if (suspension.reason === deferredDispatch.reason) return { status: 'dispatch-deferred' };
+      if (suspension.reason === providerPending) {
+        return { status: 'provider-deferred', revisionId: suspension.revisionId };
+      }
+      if (suspension.reason === 'storage_unavailable') {
+        return { status: 'storage-deferred', revisionId: suspension.revisionId };
+      }
+      return { status: 'review-deferred', suspension };
+    }
+  }
+  if (snapshot.status === 'suspended' || snapshot.status === 'paused') return { status: 'suspended' };
+  if (['success', 'failed', 'tripwire', 'canceled', 'bailed', 'skipped'].includes(snapshot.status))
+    return { status: 'terminal' };
+  return { status: 'owned' };
+}
+
+export function canReconcileReview(state: NativeState, revisionId: string) {
+  return (
+    state.status === 'owned' ||
+    state.status === 'review-deferred' ||
+    ((state.status === 'storage-deferred' || state.status === 'provider-deferred') && state.revisionId === revisionId)
+  );
+}
+
+export async function* deferredDocumentRuns(storage: DatabaseResources['storage']) {
+  const store = await storage.getStore('workflows');
+  if (!store) throw new DocumentIssue('storage_unavailable');
+
+  // A terminal application row can release capacity before its native step resumes.
+  // The suspension still identifies the original run when the normal registry scan omits its row.
+  const perPage = 100;
+  for (let page = 0; ; page++) {
+    const { runs, total } = await store.listWorkflowRuns({
+      workflowName: DOCUMENT_WORKFLOW_ID,
+      status: 'suspended',
+      perPage,
+      page,
+    });
+    for (const { runId, snapshot: saved } of runs) {
+      const snapshot = workflowSnapshot.safeParse(decodeSnapshot(saved));
+      if (!snapshot.success || snapshot.data.status !== 'suspended') continue;
+      const step = suspendedStep.safeParse(snapshot.data.context?.[extractStepId]);
+      if (!step.success) continue;
+      const suspension = step.data.suspendPayload;
+      if (suspension.reason === 'storage_unavailable' || suspension.reason === providerPending) {
+        yield { runId, ...suspension };
+      }
+    }
+    if (!runs.length || (page + 1) * perPage >= total) return;
+  }
+}
+
+function decodeSnapshot(saved: unknown): unknown {
+  return typeof saved === 'string' ? JSON.parse(saved) : saved;
 }
 
 async function processRevision(
@@ -154,12 +256,13 @@ async function processRevision(
   const prior = await registry.getAttempt(claim.id);
   if (prior) {
     if (prior.providerJobId && prior.providerId === pipeline.provider.id) {
+      let result;
       try {
-        const result = await pipeline.provider.retrieve?.(prior.providerJobId, signal);
-        if (result && (await registry.finishWork(claim, { result }))) return { revisionId, status: 'extracted' };
+        result = await pipeline.provider.retrieve?.(prior.providerJobId, signal);
       } catch (error) {
         if (error instanceof DocumentIssue && error.code === 'provider_rejected') return fail(error.code);
       }
+      if (result && (await registry.finishWork(claim, { result }))) return { revisionId, status: 'extracted' };
     }
     return fail('provider_outcome_unknown', true);
   }

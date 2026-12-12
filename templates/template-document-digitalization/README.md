@@ -26,6 +26,7 @@ Different document types often use the same processing steps. Keeping each profi
 
 ## Try it out
 
+- Run `npm run demo` to process agreements and a purchase order locally and see which results need review. [Offline demo guide](docs/offline-demo.md)
 - Run `npm run test:unit` to see how configuration handles nested Zod constraints and explicit extraction schemas.
 - Set a different absolute `MASTRA_STORAGE_URL` and run setup to initialize a separate local registry. To run the built server with that registry, set `DATABASE_PROVIDER=local`, run `npm run build`, then run `npm start`.
 - Set `DATABASE_PROVIDER=postgres` and `DATABASE_URL` in `.env` and rerun setup. The setup output identifies the selected driver.

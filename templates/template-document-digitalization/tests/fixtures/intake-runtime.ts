@@ -97,6 +97,7 @@ export async function openIntake({
   const worker = workflows[DOCUMENT_WORKFLOW_ID];
 
   return {
+    pipelines,
     registry,
     worker,
     mastra,

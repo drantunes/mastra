@@ -1,5 +1,8 @@
 import { execFile as execFileCallback } from 'node:child_process';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
@@ -7,6 +10,27 @@ const execFile = promisify(execFileCallback);
 
 export function fileStorage(directory: string): NodeJS.ProcessEnv {
   return { MASTRA_STORAGE_URL: pathToFileURL(join(directory, 'documents.db')).href };
+}
+
+export async function testDatabaseDrivers(
+  t: TestContext,
+  run: (directory: string, env: NodeJS.ProcessEnv, driver: 'local' | 'postgres') => Promise<void>,
+) {
+  for (const driver of ['local', 'postgres'] as const) {
+    await t.test(driver, { timeout: 45_000 }, async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'document-profile-'));
+      try {
+        const postgres = driver === 'postgres' ? await startPostgres(directory) : undefined;
+        try {
+          await run(directory, postgres?.env ?? fileStorage(directory), driver);
+        } finally {
+          await postgres?.stop();
+        }
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    });
+  }
 }
 
 export async function startPostgres(directory: string) {

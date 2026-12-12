@@ -1,0 +1,65 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> /Contents 4 0 R >>
+endobj
+4 0 obj
+<< /Length 1254 >>
+stream
+0.11 0.20 0.34 rg 0 680 612 112 re f 1 1 1 rg
+BT /F2 25 Tf 48 738 Td (Purchase Order) Tj ET
+BT /F1 12 Tf 48 711 Td (Order number: NFW-5317) Tj ET
+0 g
+BT /F1 11 Tf 48 643 Td (Buyer: Northstar Foundry Works) Tj ET
+BT /F1 11 Tf 48 622 Td (Supplier: Cedar Industrial Supply) Tj ET
+BT /F1 11 Tf 48 601 Td (Currency: KWD) Tj ET
+0.91 g 48 534 516 26 re f 0 g
+BT /F2 10 Tf 57 544 Td (SKU) Tj ET
+BT /F2 10 Tf 124 544 Td (Description) Tj ET
+BT /F2 10 Tf 343 544 Td (Qty) Tj ET
+BT /F2 10 Tf 392 544 Td (Unit price) Tj ET
+BT /F2 10 Tf 485 544 Td (Line total) Tj ET
+BT /F1 10 Tf 57 510 Td (CL-140) Tj ET
+BT /F1 11 Tf 124 510 Td (Pressure clamp) Tj ET
+BT /F1 11 Tf 345 510 Td (3) Tj ET
+BT /F1 11 Tf 394 510 Td (8.125) Tj ET
+BT /F1 11 Tf 488 510 Td (24.375) Tj ET
+0.75 G 48 495 m 564 495 l S 0 G
+BT /F1 10 Tf 57 471 Td (SG-210) Tj ET
+BT /F1 11 Tf 124 471 Td (Silicone gasket) Tj ET
+BT /F1 11 Tf 345 471 Td (2) Tj ET
+BT /F1 11 Tf 394 471 Td (0.275) Tj ET
+BT /F1 11 Tf 488 471 Td (0.550) Tj ET
+0.75 G 48 454 m 564 454 l S 0 G
+BT /F1 11 Tf 339 422 Td (Subtotal: 24.925) Tj ET
+BT /F1 11 Tf 339 399 Td (Shipping: 0.000) Tj ET
+BT /F1 11 Tf 339 376 Td (Tax: To be assessed) Tj ET
+0.75 G 339 360 m 564 360 l S 0 G
+BT /F2 12 Tf 339 334 Td (Order total before tax: 24.925) Tj ET
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+6 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+xref
+0 7
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000251 00000 n 
+0000001556 00000 n 
+0000001626 00000 n 
+trailer
+<< /Size 7 /Root 1 0 R >>
+startxref
+1701
+%%EOF

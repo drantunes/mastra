@@ -9,5 +9,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["config", "src", "tests"]
+  "include": ["config", "scripts", "src", "tests"]
 }

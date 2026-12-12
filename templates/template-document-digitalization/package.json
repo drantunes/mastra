@@ -9,6 +9,7 @@
   },
   "scripts": {
     "setup": "node scripts/setup.mjs",
+    "demo": "node scripts/demo.ts",
     "dev": "mastra dev",
     "build": "mastra build",
     "start": "mastra start",

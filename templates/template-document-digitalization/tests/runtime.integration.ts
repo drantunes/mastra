@@ -4,12 +4,38 @@ import { stat, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { openDatabase } from '../src/mastra/storage/database.ts';
 import type { DeliveryReceipt, RevisionClaim } from '../src/mastra/storage/registry.ts';
+import { fileStorage, startPostgres } from './fixtures/database.ts';
 
 const execFile = promisify(execFileCallback);
 const entry = fileURLToPath(new URL('./fixtures/start-runtime.ts', import.meta.url));
+
+async function restoreF1Layout(env: NodeJS.ProcessEnv) {
+  const database = openDatabase(env);
+  try {
+    await database.registry.migrate(async tx => {
+      // Keep the populated F1 records while reverting the additive F2 schema for the upgrade test.
+      await tx.query('DROP INDEX document_revision_dispatch');
+      await tx.query('DROP TABLE document_content_claims');
+      for (const column of [
+        'lease_version',
+        'worker_version',
+        'holds_capacity',
+        'canonical_revision_id',
+        'issue_code',
+      ]) {
+        await tx.query(`ALTER TABLE document_revisions DROP COLUMN ${column}`);
+      }
+      await tx.query('ALTER TABLE document_extraction_attempts DROP COLUMN usage_json');
+      await tx.query('DELETE FROM document_registry_migrations WHERE version = 2');
+    });
+  } finally {
+    await database.close();
+  }
+}
 
 async function scratch(test: TestContext, use: (directory: string) => Promise<void>) {
   const directory = await mkdtemp(join(tmpdir(), 'document-storage-'));
@@ -24,44 +50,6 @@ async function start<T>(cwd: string, env: NodeJS.ProcessEnv, ...args: string[]):
     timeout: 60_000,
   });
   return JSON.parse(stdout.trim().split('\n').at(-1)!) as T;
-}
-
-function fileStorage(directory: string): NodeJS.ProcessEnv {
-  return { MASTRA_STORAGE_URL: pathToFileURL(join(directory, 'documents.db')).href };
-}
-
-async function startPostgres(directory: string) {
-  const data = join(directory, 'postgres');
-  const log = join(directory, 'postgres.log');
-  const commandEnv = { PATH: process.env.PATH, TMPDIR: directory, LC_ALL: 'C' };
-  const command = (name: string, args: string[]) => execFile(name, args, { env: commandEnv, timeout: 35_000 });
-
-  await command('initdb', ['-D', data, '--no-sync', '--auth=trust', '--username=document_test', '--encoding=UTF8']);
-  const quote = (path: string) => `'${path.replaceAll("'", "'\\''")}'`;
-  const serverOptions = [
-    '-D',
-    data,
-    '-l',
-    log,
-    '-w',
-    '-t',
-    '20',
-    '-o',
-    `-h '' -k ${quote(directory)} -c max_connections=24 -c shared_buffers=16MB`,
-  ];
-  await command('pg_ctl', [...serverOptions, 'start']);
-
-  const database = new URL('postgresql://document_test@localhost/postgres');
-  database.searchParams.set('host', directory);
-  return {
-    env: { DATABASE_PROVIDER: 'postgres', DATABASE_URL: database.href },
-    async restart() {
-      await command('pg_ctl', [...serverOptions, '-m', 'fast', 'restart']);
-    },
-    async stop() {
-      await command('pg_ctl', ['-D', data, '-w', '-m', 'fast', 'stop']);
-    },
-  };
 }
 
 test('registers_two_pipeline_profiles', async t => {
@@ -126,6 +114,7 @@ test('reopens_runtime_and_registry_on_both_drivers', { timeout: 150_000 }, async
           assert.equal(winner.claim.sourceRevision, 'file-v1');
           assert.equal(winner.claim.status, 'discovered');
 
+          await restoreF1Layout(env);
           await postgres?.restart();
           const restarted = await start<{
             claim: RevisionClaim;
@@ -139,7 +128,7 @@ test('reopens_runtime_and_registry_on_both_drivers', { timeout: 150_000 }, async
 
           assert.equal(restarted.provider, provider);
           assert.deepEqual(restarted.claim, winner.claim);
-          assert.deepEqual(restarted.versions, [{ version: 1 }]);
+          assert.deepEqual(restarted.versions, [{ version: 1 }, { version: 2 }]);
           assert.equal(restarted.savedRun.status, 'suspended');
           assert.deepEqual(restarted.savedRun.steps.review.suspendPayload, { revisionId: winner.claim.id });
           assert.equal(restarted.resumed.status, 'success');

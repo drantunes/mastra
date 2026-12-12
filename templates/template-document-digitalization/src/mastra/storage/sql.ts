@@ -10,23 +10,26 @@ export interface SqlSession {
 
 export interface RegistryDatabase extends SqlSession {
   migrate<T>(apply: (session: SqlSession) => Promise<T>): Promise<T>;
+  write<T>(apply: (session: SqlSession) => Promise<T>): Promise<T>;
 }
 
 export function postgresRegistryDatabase(db: PostgresStore['db']): RegistryDatabase {
+  const transaction = <T>(apply: (session: SqlSession) => Promise<T>) =>
+    db.tx(async tx => {
+      // Keep registry transactions short. The lock is released with the transaction.
+      await tx.query('SELECT pg_advisory_xact_lock(149197702, 1)');
+      return apply({
+        async query<Row extends object>(sql: string, args: readonly SqlValue[] = []) {
+          return (await tx.query(sql, [...args])).rows as Row[];
+        },
+      });
+    });
   return {
     async query<Row extends object>(sql: string, args: readonly SqlValue[] = []) {
       return (await db.query(sql, [...args])).rows as Row[];
     },
-    migrate: apply =>
-      db.tx(async tx => {
-        // Scope the lock to this application and release it when the migration transaction ends.
-        await tx.query('SELECT pg_advisory_xact_lock(149197702, 1)');
-        return apply({
-          async query<Row extends object>(sql: string, args: readonly SqlValue[] = []) {
-            return (await tx.query(sql, [...args])).rows as Row[];
-          },
-        });
-      }),
+    migrate: transaction,
+    write: transaction,
   };
 }
 
@@ -40,10 +43,9 @@ export function libsqlRegistryDatabase(client: Client, local: boolean): Registry
   });
   const session = connection(client);
 
-  return {
-    query: (sql, args) => retryLocalBusy(local, () => session.query(sql, args)),
-    async migrate(apply) {
-      const transaction = await retryLocalBusy(local, () => client.transaction('write'));
+  const transaction = <T>(apply: (session: SqlSession) => Promise<T>) =>
+    retryLocalBusy(local, async () => {
+      const transaction = await client.transaction('write');
       try {
         const result = await apply(connection(transaction));
         await transaction.commit();
@@ -51,7 +53,11 @@ export function libsqlRegistryDatabase(client: Client, local: boolean): Registry
       } finally {
         transaction.close();
       }
-    },
+    });
+  return {
+    query: (sql, args) => retryLocalBusy(local, () => session.query(sql, args)),
+    migrate: transaction,
+    write: transaction,
   };
 }
 

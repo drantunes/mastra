@@ -54,11 +54,18 @@ export interface ExtractionResult {
   readonly usage?: { readonly pages?: number; readonly credits?: number };
 }
 
+export interface ExtractionExecution {
+  readonly signal?: AbortSignal;
+  /** Save a provider job reference as soon as it is available, before decoding the result. */
+  recordJobId(jobId: string): Promise<void>;
+}
+
 export interface ExtractionProvider {
   readonly id: string;
   /** Return safe descriptions of unsupported schema constraints, with field paths. */
   checkExtractionSchema(schema: JsonObject): readonly string[];
-  extract(content: DocumentContent, schema: JsonObject): Promise<ExtractionResult>;
+  extract(content: DocumentContent, schema: JsonObject, execution?: ExtractionExecution): Promise<ExtractionResult>;
+  retrieve?(jobId: string, signal?: AbortSignal): Promise<ExtractionResult | undefined>;
 }
 
 export interface ValidationIssue {

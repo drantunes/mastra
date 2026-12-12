@@ -44,6 +44,22 @@ const migrations = [
       PRIMARY KEY (revision_id, destination_id)
     )`,
   ],
+  [
+    'ALTER TABLE document_revisions ADD COLUMN lease_version INTEGER NOT NULL DEFAULT 1',
+    'ALTER TABLE document_revisions ADD COLUMN worker_version INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE document_revisions ADD COLUMN holds_capacity INTEGER NOT NULL DEFAULT 1',
+    'ALTER TABLE document_revisions ADD COLUMN canonical_revision_id TEXT REFERENCES document_revisions(id)',
+    'ALTER TABLE document_revisions ADD COLUMN issue_code TEXT',
+    'ALTER TABLE document_extraction_attempts ADD COLUMN usage_json TEXT',
+    `CREATE TABLE document_content_claims (
+      pipeline_id TEXT NOT NULL,
+      schema_version TEXT NOT NULL,
+      content_hash TEXT NOT NULL,
+      revision_id TEXT NOT NULL UNIQUE REFERENCES document_revisions(id),
+      PRIMARY KEY (pipeline_id, schema_version, content_hash)
+    )`,
+    'CREATE INDEX document_revision_dispatch ON document_revisions (pipeline_id, status, lease_expires_at)',
+  ],
 ];
 
 export async function migrateRegistry(database: RegistryDatabase): Promise<void> {

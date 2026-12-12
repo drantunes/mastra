@@ -27,6 +27,7 @@
     "@mastra/pg": "latest",
     "@mastra/server": "latest",
     "pg-connection-string": "^2.14.1",
+    "reductoai": "0.22.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {

@@ -34,7 +34,8 @@ export const tables = {
   issueActions: 'observability_issue_actions',
   queueIndex: 'observability_queue_index',
 };
-const schemas: CollectionSchema[] = Object.values(tables).map(name => ({
+const pollProgressTable = 'observability_poll_progress';
+const schemas: CollectionSchema[] = [...Object.values(tables), pollProgressTable].map(name => ({
   name,
   columns: {
     id: { type: 'text', primaryKey: true },
@@ -95,12 +96,13 @@ export type Incident = {
   decision?: { version: number; brief: Decision };
   history: { version: number; disposition: string; reason: string }[];
   lastScheduledAt?: number;
+  triageHeldByPause?: boolean;
 };
 export type Task = {
   id: string;
   incidentId: string;
   version: number;
-  status: 'pending' | 'running' | 'complete' | 'obsolete' | 'exhausted';
+  status: 'pending' | 'running' | 'complete' | 'obsolete' | 'exhausted' | 'pause_held';
   attempts: number;
   due: number;
   leaseUntil: number;
@@ -110,7 +112,7 @@ export type Task = {
 export type Handoff = {
   incidentId: string;
   version: number;
-  status: 'pending' | 'running' | 'complete' | 'held';
+  status: 'pending' | 'running' | 'complete' | 'held' | 'pause_held';
   application: Application;
   brief: Decision;
   source: { provider: string; connection: string; project: string; incidentId: string };
@@ -176,6 +178,8 @@ export type PollState = {
   paused?: boolean;
 };
 export type PollClaim = { connection: Connection; state: PollState; quota: string };
+type PollCompatibility = { scope: string; cursorKey: string; retryKey: string; interval: number };
+type PollProgress = PollState & Partial<PollCompatibility>;
 type Quota = { retryAt: number; revision: number };
 type Guard = {
   orgId: string;
@@ -199,6 +203,37 @@ function canonical(value: unknown): string {
 }
 export function configurationIdentity(connection: Connection): string {
   return identity(canonical(connection));
+}
+export function pollQuotaIdentity(connection: Connection): string {
+  const { origin, quotaIdentity } = connection.polling!;
+  return identity(connection.provider, origin, 'organization-issues', quotaIdentity || 'shared-caller');
+}
+function pollCompatibility(connection: Connection): PollCompatibility {
+  const { origin, organization, pageSize, tokenEnv, interval } = connection.polling!;
+  const projects = connection.projects;
+  const environments = connection.policy.environments;
+  const selection = (values: string[]) => [...new Set(values)].sort();
+  return {
+    scope: identity(
+      connection.orgId,
+      connection.installation,
+      connection.provider,
+      origin,
+      organization,
+      canonical(selection(projects)),
+      canonical(selection(environments)),
+    ),
+    // Provider cursors belong to the request shape and credential binding.
+    cursorKey: identity(canonical(projects), canonical(environments), String(pageSize), tokenEnv),
+    retryKey: identity(pollQuotaIdentity(connection), tokenEnv),
+    interval,
+  };
+}
+function releasePollLease(state: PollState): void {
+  state.owner = undefined;
+  state.token = undefined;
+  state.leaseUntil = 0;
+  state.claimRevision = undefined;
 }
 function applicationAuthority(application: Application) {
   const { issueCreationAuthorized, verificationCommands, ...base } = application;
@@ -329,6 +364,7 @@ export class IntakeStorage {
     await this.storage.ensureCollections(schemas);
     for (const connection of connections) {
       // Initialize once; an operator pause and budget survive configuration reload/restart.
+      let createdGuard = false;
       if (!(await this.storage.ops.findOne(tables.guards, { id: connection.id }))) {
         try {
           await this.storage.ops.insertOne(tables.guards, {
@@ -345,6 +381,7 @@ export class IntakeStorage {
               revision: 0,
             },
           });
+          createdGuard = true;
         } catch (error) {
           if (!(error instanceof UniqueViolationError)) throw error;
         }
@@ -361,25 +398,9 @@ export class IntakeStorage {
           });
         // The active configuration fences workers from an older replica. A
         // connection's provider/installation identity stays pinned across reloads.
-        const changed = guard.configuration !== configurationIdentity(connection);
-        guard.configuration = configurationIdentity(connection);
-        if (connection.mode !== 'webhook') {
-          const row = await ops.findOne<Row<PollState>>(tables.polls, { id: connection.id });
-          if (!row || changed)
-            await ops.upsertOne(tables.polls, ['id'], {
-              id: connection.id,
-              connection: connection.id,
-              data: {
-                nextDue: 0,
-                retryAt: 0,
-                attempts: 0,
-                leaseUntil: 0,
-                pages: 0,
-                backlog: false,
-                health: 'configured',
-              },
-            });
-        }
+        const configuration = configurationIdentity(connection);
+        await this.initializePoll(ops, connection, createdGuard || guard.configuration !== configuration);
+        guard.configuration = configuration;
         await ops.updateMany(tables.guards, { id: connection.id }, { data: guard });
         for (const row of await ops.findMany<Row<Incident>>(tables.incidents, { connection: connection.id })) {
           await this.reevaluateIncident(ops, connection, guard, row.data);
@@ -387,6 +408,71 @@ export class IntakeStorage {
         }
       });
     }
+  }
+  private async initializePoll(ops: FactoryStorageOps, connection: Connection, changed: boolean) {
+    const id = connection.id;
+    const active = (await ops.findOne<Row<PollProgress>>(tables.polls, { id }))?.data;
+    if (connection.mode === 'webhook') {
+      if (active && changed) {
+        releasePollLease(active);
+        await ops.updateMany(tables.polls, { id }, { data: active });
+      }
+      return;
+    }
+    const keys = pollCompatibility(connection);
+    if (
+      !changed &&
+      active?.scope === keys.scope &&
+      active.cursorKey === keys.cursorKey &&
+      active.retryKey === keys.retryKey &&
+      active.interval === keys.interval
+    )
+      return;
+    let progress = active;
+    if (active?.scope !== keys.scope && (!active || active.scope || changed)) {
+      if (active?.scope) {
+        releasePollLease(active);
+        await ops.upsertOne(pollProgressTable, ['id'], {
+          id: identity(id, active.scope),
+          connection: id,
+          data: active,
+        });
+      }
+      const archiveId = identity(id, keys.scope);
+      progress = (await ops.findOne<Row<PollProgress>>(pollProgressTable, { id: archiveId }))?.data;
+      if (progress) await ops.deleteMany(pollProgressTable, { id: archiveId });
+    }
+    progress ??= {
+      nextDue: 0,
+      retryAt: 0,
+      attempts: 0,
+      leaseUntil: 0,
+      pages: 0,
+      backlog: false,
+      health: 'configured',
+    };
+    if (changed) releasePollLease(progress);
+    if (
+      progress.interval !== undefined &&
+      progress.interval !== keys.interval &&
+      progress.nextDue > 0 &&
+      !progress.backlog &&
+      !progress.windowEnd
+    ) {
+      // An idle deadline is the last completion time plus the saved interval.
+      progress.nextDue = Math.max(0, progress.nextDue - progress.interval + keys.interval);
+    }
+    if (progress.cursor && progress.cursorKey && progress.cursorKey !== keys.cursorKey) {
+      progress.cursor = undefined;
+      progress.pages = 0;
+    }
+    if (progress.retryKey && progress.retryKey !== keys.retryKey) {
+      progress.retryAt = 0;
+      progress.attempts = 0;
+      progress.quota = undefined;
+      progress.health = 'configured';
+    }
+    await ops.upsertOne(tables.polls, ['id'], { id, connection: id, data: { ...progress, ...keys } });
   }
   private async reevaluateIncident(
     ops: FactoryStorageOps,
@@ -420,11 +506,11 @@ export class IntakeStorage {
         ? 'scope_changed'
         : candidate && !destinationMatches
           ? 'routing_changed'
-          : guard.paused
-            ? 'paused'
-            : eligibility(connection, incident);
-    const changed =
-      evidenceChanged || (!statusAcknowledgement && (incident.evaluation ?? incident.eligibility) !== evaluation);
+          : eligibility(connection, incident);
+    // Older versions used "paused" as an evaluation and discarded the claim.
+    // Normalize that value without treating the lost reservation as recoverable.
+    const previous = incident.evaluation ?? incident.eligibility;
+    const changed = evidenceChanged || (!statusAcknowledgement && previous !== 'paused' && previous !== evaluation);
     incident.evaluation = evaluation;
     incident.eligibility = evaluation;
     if (changed) {
@@ -434,7 +520,8 @@ export class IntakeStorage {
     if (changed || evaluation !== 'eligible') {
       await ops.deleteMany(tables.handoffs, { id: incident.id });
       for (const row of await ops.findMany<Row<Task>>(tables.tasks, { incident: incident.id })) {
-        if (row.data.incidentId !== incident.id || !['pending', 'running'].includes(row.data.status)) continue;
+        if (row.data.incidentId !== incident.id || !['pending', 'running', 'pause_held'].includes(row.data.status))
+          continue;
         await ops.updateMany(
           tables.tasks,
           { id: row.id },
@@ -641,6 +728,7 @@ export class IntakeStorage {
     // old rows without this proof remain held during replay and recovery.
     incident.scope ||= { orgId: connection.orgId, installation: connection.installation };
     incident.ingressRevision = guard.revision;
+    if (guard.paused) incident.triageHeldByPause = true;
     await this.reevaluateIncident(
       ops,
       connection,
@@ -649,8 +737,8 @@ export class IntakeStorage {
       meaningful || ambiguous || actionObservation.recurrence,
       actionObservation.confirmation,
     );
-    await this.scheduleTriage(ops, connection, guard, incident, false);
-    const pendingHandoff = await ops.findOne<Row<Record<string, unknown>>>(tables.handoffs, { id: incidentId });
+    await this.scheduleTriage(ops, connection, guard, incident);
+    const pendingHandoff = await ops.findOne<Row<Handoff>>(tables.handoffs, { id: incidentId });
     if (pendingHandoff && pendingHandoff.data.version === incident.version) {
       await ops.updateMany(
         tables.handoffs,
@@ -660,7 +748,9 @@ export class IntakeStorage {
             ...pendingHandoff.data,
             count: incident.count,
             references: incident.signal.references,
-            ...(pendingHandoff.data.count !== incident.count ? { status: 'pending' } : {}),
+            ...(pendingHandoff.data.count !== incident.count
+              ? { status: guard.paused ? 'pause_held' : 'pending' }
+              : {}),
           },
         },
       );
@@ -674,7 +764,7 @@ export class IntakeStorage {
     if (state) {
       const guard = (await this.storage.ops.findOne<Row<Guard>>(tables.guards, { id: connection.id }))?.data;
       state.paused = guard?.paused || guard?.configuration !== configurationIdentity(connection);
-      const quotaId = quota || state.quota;
+      const quotaId = quota || state.quota || (connection.polling && pollQuotaIdentity(connection));
       if (quotaId)
         state.quotaRetryAt = (await this.storage.ops.findOne<Row<Quota>>(tables.quotas, { id: quotaId }))?.data.retryAt;
     }
@@ -781,9 +871,7 @@ export class IntakeStorage {
       state.attempts = 0;
       state.retryAt = 0;
       state.health = 'healthy';
-      state.leaseUntil = 0;
-      state.owner = undefined;
-      state.token = undefined;
+      releasePollLease(state);
       if (!nextCursor) {
         state.watermark = state.windowEnd;
         state.backlog = Boolean(state.catchUpThrough && state.watermark! < state.catchUpThrough);
@@ -809,9 +897,7 @@ export class IntakeStorage {
         state.backlog = true;
       }
       state.health = health;
-      state.owner = undefined;
-      state.token = undefined;
-      state.leaseUntil = 0;
+      releasePollLease(state);
       if (health === 'throttled') {
         const quota = (await ops.findOne<Row<Quota>>(tables.quotas, { id: claim.quota }))?.data;
         await ops.upsertOne(tables.quotas, ['id'], {
@@ -827,9 +913,7 @@ export class IntakeStorage {
     await this.transaction(claim.connection.id, async (ops, guard) => {
       const state = await this.currentPoll(ops, guard, claim);
       if (!state) return;
-      state.owner = undefined;
-      state.token = undefined;
-      state.leaseUntil = 0;
+      releasePollLease(state);
       await ops.updateMany(tables.polls, { id: claim.connection.id }, { data: state });
     });
   }
@@ -869,7 +953,7 @@ export class IntakeStorage {
   }
   async finish(connection: Connection, task: Task, brief?: Decision, retryMs = 5000, maxAttempts = 3): Promise<void> {
     await this.transaction(connection.id, async (ops, guard) => {
-      if (guard.configuration !== configurationIdentity(connection)) return;
+      if (guard.paused || guard.configuration !== configurationIdentity(connection)) return;
       const current = (await ops.findOne<Row<Task>>(tables.tasks, { id: task.id }))?.data;
       if (!current || current.token !== task.token || current.status !== 'running' || current.leaseUntil <= Date.now())
         return;
@@ -878,7 +962,7 @@ export class IntakeStorage {
         await this.reevaluateIncident(ops, connection, guard, incident);
         await ops.updateMany(tables.incidents, { id: incident.id }, { data: incident });
       }
-      if (!incident || incident.version !== task.version || guard.paused || incident.eligibility !== 'eligible')
+      if (!incident || incident.version !== task.version || incident.eligibility !== 'eligible')
         current.status = 'obsolete';
       else if (!brief) {
         current.status = current.attempts >= maxAttempts ? 'exhausted' : 'pending';
@@ -1064,8 +1148,7 @@ export class IntakeStorage {
       for (const row of await this.candidates<Handoff>(ops, tables.handoffs, connection.id)) {
         const handoff = row.data;
         if (
-          handoff.status === 'held' ||
-          handoff.status === 'complete' ||
+          (handoff.status !== 'pending' && handoff.status !== 'running') ||
           (handoff.leaseUntil || 0) > Date.now() ||
           (handoff.due || 0) > Date.now()
         )
@@ -1124,7 +1207,7 @@ export class IntakeStorage {
     result?: { workItemId: string; investigationStarted: boolean },
   ): Promise<void> {
     await this.transaction(connection.id, async (ops, guard) => {
-      if (guard.configuration !== configurationIdentity(connection)) return;
+      if (guard.paused || guard.configuration !== configurationIdentity(connection)) return;
       const row = await ops.findOne<Row<Handoff>>(tables.handoffs, { id: claim.incidentId });
       if (
         !row ||
@@ -1329,38 +1412,66 @@ export class IntakeStorage {
     await this.transaction(connection.id, async (ops, guard) => {
       if (guard.configuration !== configurationIdentity(connection))
         throw new Error('Connection configuration changed');
+      if (guard.paused === paused) return;
       if (paused && connection.mode !== 'webhook') {
         const poll = await ops.findOne<Row<PollState>>(tables.polls, { id: connection.id });
-        if (poll)
-          await ops.updateMany(
-            tables.polls,
-            { id: connection.id },
-            {
-              data: { ...poll.data, token: undefined, owner: undefined, leaseUntil: 0 },
-            },
-          );
+        if (poll) {
+          releasePollLease(poll.data);
+          await ops.updateMany(tables.polls, { id: connection.id }, { data: poll.data });
+        }
       }
       guard.paused = paused;
       await ops.updateMany(tables.guards, { id: connection.id }, { data: guard });
       for (const row of await ops.findMany<Row<Incident>>(tables.incidents, { connection: connection.id })) {
-        await this.reevaluateIncident(ops, connection, guard, row.data);
-        await ops.updateMany(tables.incidents, { id: row.id }, { data: row.data });
+        const incident = row.data;
+        if (paused) await this.suspendWork(ops, incident);
+        else {
+          await this.reevaluateIncident(ops, connection, guard, incident);
+          await this.scheduleTriage(ops, connection, guard, incident, 'resume');
+          delete incident.triageHeldByPause;
+          const handoff = (await ops.findOne<Row<Handoff>>(tables.handoffs, { id: incident.id }))?.data;
+          if (handoff?.status === 'pause_held' && handoff.version === incident.decision?.version)
+            await ops.updateMany(tables.handoffs, { id: incident.id }, { data: { ...handoff, status: 'pending' } });
+          await ops.updateMany(tables.incidents, { id: row.id }, { data: incident });
+        }
       }
     });
+  }
+  private async suspendWork(ops: FactoryStorageOps, incident: Incident) {
+    const id = identity(incident.id, String(incident.version));
+    const task = (await ops.findOne<Row<Task>>(tables.tasks, { id }))?.data;
+    if (task && (task.status === 'pending' || task.status === 'running')) {
+      // A live attempt cancelled by the operator has no result to charge.
+      if (task.status === 'running' && task.leaseUntil > Date.now()) task.attempts = Math.max(0, task.attempts - 1);
+      await ops.updateMany(
+        tables.tasks,
+        { id },
+        { data: { ...task, status: 'pause_held', token: undefined, leaseUntil: 0 } },
+      );
+    }
+    const handoff = (await ops.findOne<Row<Handoff>>(tables.handoffs, { id: incident.id }))?.data;
+    if (handoff && (handoff.status === 'pending' || handoff.status === 'running'))
+      await ops.updateMany(
+        tables.handoffs,
+        { id: incident.id },
+        { data: { ...handoff, status: 'pause_held', token: undefined, leaseUntil: 0 } },
+      );
   }
   private async scheduleTriage(
     ops: FactoryStorageOps,
     connection: Connection,
     guard: Guard,
     incident: Incident,
-    replay: boolean,
+    source: 'intake' | 'resume' | 'replay' = 'intake',
   ) {
-    if (incident.eligibility !== 'eligible' || incident.decision?.version === incident.version) return;
+    if (guard.paused || incident.eligibility !== 'eligible' || incident.decision?.version === incident.version) return;
     const id = identity(incident.id, String(incident.version));
     const existing = (await ops.findOne<Row<Task>>(tables.tasks, { id }))?.data;
     const now = Date.now();
     if (existing) {
-      if (replay && (existing.status === 'exhausted' || existing.status === 'obsolete')) {
+      if (source === 'resume' && existing.status === 'pause_held')
+        await ops.updateMany(tables.tasks, { id }, { data: { ...existing, status: 'pending' } });
+      if (source === 'replay' && (existing.status === 'exhausted' || existing.status === 'obsolete')) {
         await ops.updateMany(
           tables.tasks,
           { id },
@@ -1369,6 +1480,7 @@ export class IntakeStorage {
       }
       return;
     }
+    if (source === 'resume' && !incident.triageHeldByPause) return;
     if (now - guard.budgetStart >= connection.policy.budgetWindowMs) {
       guard.budgetStart = now;
       guard.used = 0;
@@ -1407,7 +1519,7 @@ export class IntakeStorage {
       for (const row of await ops.findMany<Row<Incident>>(tables.incidents, { connection: connection.id })) {
         const incident = row.data;
         await this.reevaluateIncident(ops, connection, guard, incident);
-        await this.scheduleTriage(ops, connection, guard, incident, true);
+        await this.scheduleTriage(ops, connection, guard, incident, 'replay');
         await ops.updateMany(tables.incidents, { id: incident.id }, { data: incident });
       }
       await ops.updateMany(tables.guards, { id: connection.id }, { data: guard });

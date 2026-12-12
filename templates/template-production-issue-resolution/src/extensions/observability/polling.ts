@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { MastraWorker } from '@mastra/core/worker';
-import type { ObservabilityConfiguration, Connection } from '../../core/observability.ts';
+import type { ObservabilityConfiguration } from '../../core/observability.ts';
 import { ProviderReadError, type ProviderAdapter } from './contracts.ts';
-import { identity, IntakeStorage, type PollClaim } from './storage.ts';
+import { IntakeStorage, pollQuotaIdentity, type PollClaim } from './storage.ts';
 
 /** One bounded page per turn allows the earliest due connection to progress. */
 export class PollingWorker extends MastraWorker {
@@ -24,19 +24,10 @@ export class PollingWorker extends MastraWorker {
   get isRunning() {
     return this.running;
   }
-  private quota(connection: Connection) {
-    const settings = connection.polling!;
-    return identity(
-      connection.provider,
-      settings.origin,
-      'organization-issues',
-      settings.quotaIdentity || 'shared-caller',
-    );
-  }
   async start() {
     if (this.running) return;
     for (const connection of this.config.connections.filter(connection => connection.mode !== 'webhook'))
-      await this.store.ensurePollQuota(this.quota(connection));
+      await this.store.ensurePollQuota(pollQuotaIdentity(connection));
     this.running = true;
     if (this.config.connections.some(connection => connection.enabled && connection.mode !== 'webhook'))
       this.schedule(0);
@@ -64,7 +55,7 @@ export class PollingWorker extends MastraWorker {
         .filter(connection => connection.enabled && connection.mode !== 'webhook')
         .map(async connection => ({
           connection,
-          state: await this.store.pollSchedule(connection, this.quota(connection)),
+          state: await this.store.pollSchedule(connection, pollQuotaIdentity(connection)),
         })),
     );
     schedules.sort(
@@ -81,7 +72,7 @@ export class PollingWorker extends MastraWorker {
         nextWake = Math.min(nextWake, due);
         continue;
       }
-      const claim = await this.store.claimPoll(connection, this.owner, this.quota(connection));
+      const claim = await this.store.claimPoll(connection, this.owner, pollQuotaIdentity(connection));
       if (!claim) continue;
       if (!this.running) {
         await this.store.releasePoll(claim);

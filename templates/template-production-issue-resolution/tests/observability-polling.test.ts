@@ -422,3 +422,181 @@ test('daily polling covers missed hours and resumes the committed page with a ne
   assert.equal((await store.snapshot('daily')).occurrences.length, 1);
   assert.equal(await store.claimPoll(connection, 'worker', 'daily'), undefined);
 });
+
+for (const backend of ['libsql', 'postgres'] as const)
+  test(`${backend} policy_updates_preserve_compatible_polling_progress`, async t => {
+    const root = await mkdtemp(join(tmpdir(), 'scoped-poll-progress-'));
+    const storageConfig =
+      backend === 'libsql'
+        ? { provider: 'local' as const, url: `file:${join(root, 'polls.db')}` }
+        : {
+            provider: 'postgres' as const,
+            connectionString: process.env.F3_TEST_POSTGRES_URL || process.env.F2_TEST_POSTGRES_URL!,
+          };
+    const original = new IntakeStorage(createFactoryStorage(storageConfig));
+    const restarted = new IntakeStorage(createFactoryStorage(storageConfig));
+    t.after(async () => {
+      await restarted.storage.close();
+      await original.storage.close();
+    });
+    let now = Date.parse('2026-01-01T00:00:00Z');
+    t.mock.method(Date, 'now', () => now);
+    const connection = connectionSchema.parse({
+      id: `poll-progress-${randomBytes(6).toString('hex')}`,
+      orgId: 'local',
+      provider: 'sentry',
+      installation: 'installation',
+      mode: 'poll',
+      secretEnv: 'UNUSED',
+      projects: ['checkout'],
+      applications: [],
+      polling: { origin: 'https://de.sentry.io', organization: 'shopping', tokenEnv: 'TOKEN', interval: 'day' },
+    });
+    const quota = connection.id;
+    await original.init([connection]);
+    await original.ensurePollQuota(quota);
+    const first = await original.claimPoll(connection, 'first-owner', quota);
+    assert.ok(first);
+    const retainedFrom = new Date(Date.parse(first.state.windowStart!) + 1000).toISOString();
+    assert.equal(await original.completePoll(first, [], undefined, retainedFrom), true);
+    const watermark = first.state.windowEnd;
+    now += 86400000;
+
+    const page = await original.claimPoll(connection, 'first-owner', quota);
+    assert.ok(page);
+    const { windowStart, windowEnd, catchUpThrough } = page.state;
+    const occurrence = signal('scoped-progress', { observedAt: windowStart });
+    assert.equal(await original.completePoll(page, [occurrence], 'committed-next'), true);
+    const throttled = await original.claimPoll(connection, 'first-owner', quota);
+    assert.ok(throttled);
+    const retryAt = now + 60000;
+    await original.failPoll(throttled, 'throttled', retryAt);
+
+    const edited = { ...connection, policy: { ...connection.policy, budget: 2 } };
+    await restarted.init([edited]);
+    const resumed = (await restarted.pollSchedule(edited, quota))!;
+    assert.equal(resumed.watermark, watermark, 'A triage-only edit must preserve the daily watermark');
+    assert.equal(resumed.cursor, 'committed-next');
+    assert.equal(resumed.pages, 1);
+    assert.equal(resumed.windowStart, windowStart);
+    assert.equal(resumed.windowEnd, windowEnd);
+    assert.equal(resumed.catchUpThrough, catchUpThrough);
+    assert.equal(resumed.lastRetentionGap?.end, retainedFrom);
+    assert.equal(resumed.health, 'throttled');
+    assert.equal(resumed.retryAt, retryAt);
+    assert.equal(resumed.quotaRetryAt, retryAt);
+    assert.equal(await restarted.claimPoll(edited, 'second-owner', quota), undefined);
+
+    now = retryAt;
+    const old = await original.claimPoll(edited, 'old-owner', quota);
+    assert.ok(old);
+    const current = { ...edited, policy: { ...edited.policy, cooldownMs: 2000 } };
+    await restarted.init([current]);
+    const successor = await restarted.claimPoll(current, 'new-owner', quota);
+    assert.ok(successor, 'A valid new configuration may claim immediately from the previous owner');
+    assert.equal(successor.state.cursor, 'committed-next');
+    assert.equal(await original.completePoll(old, [signal('stale-owner')]), false);
+    await original.failPoll(old, 'denied', now + 60000);
+    await original.releasePoll(old);
+    assert.equal((await restarted.pollSchedule(current))!.owner, 'new-owner');
+
+    const resized = { ...current, polling: { ...current.polling!, pageSize: 2 } };
+    await restarted.init([resized]);
+    const restartedPage = await restarted.claimPoll(resized, 'resized-owner', quota);
+    assert.ok(restartedPage);
+    assert.equal(restartedPage.state.windowStart, windowStart);
+    assert.equal(restartedPage.state.windowEnd, windowEnd);
+    assert.equal(restartedPage.state.catchUpThrough, catchUpThrough);
+    assert.equal(restartedPage.state.watermark, watermark);
+    assert.equal(restartedPage.state.cursor, undefined, 'An incompatible cursor restarts the fixed window');
+    assert.equal(restartedPage.state.pages, 0);
+    assert.equal(await restarted.completePoll(restartedPage, [occurrence]), true);
+    assert.equal(
+      (await restarted.snapshot(connection.id)).occurrences.length,
+      1,
+      'Restarted page redelivery deduplicates',
+    );
+
+    const initialScope = await restarted.claimPoll(resized, 'initial-scope', quota);
+    assert.ok(initialScope);
+    assert.equal(await restarted.completePoll(initialScope, [], 'initial-next'), true);
+    const otherScope = { ...resized, policy: { ...resized.policy, environments: ['staging'] } };
+    await restarted.init([otherScope]);
+    const independent = await restarted.claimPoll(otherScope, 'other-scope', quota);
+    assert.ok(independent);
+    assert.equal(independent.state.watermark, undefined);
+    assert.equal(independent.state.cursor, undefined);
+    assert.equal(independent.state.lastRetentionGap, undefined);
+    assert.notEqual(independent.state.windowStart, initialScope.state.windowStart);
+    assert.equal(await restarted.completePoll(independent, [], 'other-next'), true);
+
+    await restarted.init([resized]);
+    const returning = await restarted.claimPoll(resized, 'returning-owner', quota);
+    assert.ok(returning);
+    assert.equal(returning.state.watermark, windowEnd);
+    assert.equal(returning.state.windowStart, initialScope.state.windowStart);
+    assert.equal(returning.state.windowEnd, initialScope.state.windowEnd);
+    assert.equal(returning.state.cursor, 'initial-next');
+    await restarted.init([otherScope]);
+    const otherReturning = await restarted.claimPoll(otherScope, 'other-returning', quota);
+    assert.ok(otherReturning);
+    assert.equal(otherReturning.state.cursor, 'other-next');
+    assert.equal(await restarted.completePoll(returning, [signal('wrong-scope')]), false);
+    assert.equal((await restarted.snapshot(connection.id)).occurrences.length, 1);
+
+    const legacy = { ...connection, id: `${connection.id}-legacy` };
+    await restarted.init([legacy]);
+    const legacyState = {
+      nextDue: now,
+      retryAt: 0,
+      attempts: 0,
+      leaseUntil: 0,
+      pages: 1,
+      backlog: true,
+      health: 'healthy',
+      cursor: 'legacy-next',
+      watermark,
+      windowStart,
+      windowEnd,
+      catchUpThrough,
+    };
+    const writeLegacy = () =>
+      restarted.storage.ops.updateMany('observability_polls', { id: legacy.id }, { data: legacyState });
+    await writeLegacy();
+    await restarted.init([legacy]);
+    assert.equal((await restarted.pollSchedule(legacy))!.cursor, 'legacy-next', 'Matching legacy guard proves scope');
+    const legacyEdited = { ...legacy, policy: edited.policy };
+    await restarted.init([legacyEdited]);
+    assert.equal(
+      (await restarted.pollSchedule(legacyEdited))!.cursor,
+      'legacy-next',
+      'Backfilled legacy scope is durable',
+    );
+    await writeLegacy();
+    const unknownLegacy = { ...legacyEdited, policy: current.policy };
+    await restarted.init([unknownLegacy]);
+    assert.equal(
+      (await restarted.pollSchedule(unknownLegacy))!.watermark,
+      undefined,
+      'Unproven legacy scope starts fresh',
+    );
+
+    const daily = { ...connection, id: `${connection.id}-cadence` };
+    await original.init([daily]);
+    const idle = await original.claimPoll(daily, 'daily-owner', quota);
+    assert.ok(idle);
+    assert.equal(await original.completePoll(idle, []), true);
+    const completed = (await original.pollSchedule(daily))!;
+    assert.equal(completed.nextDue, now + daily.polling!.interval);
+
+    const minute = { ...daily, polling: { ...daily.polling!, interval: 60000 } };
+    await restarted.init([minute]);
+    const rescheduled = (await restarted.pollSchedule(minute))!;
+    assert.equal(rescheduled.watermark, completed.watermark);
+    assert.equal(rescheduled.nextDue, now + 60000, 'A shorter interval reschedules an idle completed poll');
+    assert.equal(await restarted.claimPoll(minute, 'minute-owner', quota), undefined);
+    now += 60000;
+    const minuteClaim = await restarted.claimPoll(minute, 'minute-owner', quota);
+    assert.ok(minuteClaim);
+    assert.equal(minuteClaim.state.watermark, completed.watermark);
+  });

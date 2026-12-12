@@ -848,3 +848,128 @@ test('trace changes and aggregate snapshots retain one task and the applicable e
     assert.ok(!newer.signal.references.some(ref => ref.kind === 'event'));
   }
 });
+
+for (const backend of ['libsql', 'postgres'] as const)
+  test(`${backend} resume_requeues_only_work_held_by_pause`, { timeout: 60000 }, async t => {
+    const model = await fixtureModel();
+    t.after(() => model.close());
+    const app = await runtime(backend, model.endpoint);
+    t.after(() => app.close());
+    const send = async (connection: string, id: string) => {
+      const response = await app.send(connection, { installation: 'installation', signal: signal(id) });
+      assert.equal(response.status, 202, await response.text());
+    };
+    const action = (connection: string, name: string) =>
+      app.operator(`/observability/connections/${connection}/${name}`, 'POST');
+    const requestCount = (id: string) =>
+      model.requests.filter(request => JSON.stringify(request.messages).includes(id)).length;
+
+    await app.stop();
+    await app.configurePretriage({ timeoutMs: 5000, leaseMs: 7000 });
+    await app.start();
+    model.setHold(true);
+    await send('replay', 'pause-in-flight');
+    await until(
+      async () => requestCount('pause-in-flight'),
+      count => count === 1,
+      'An active claim reached the model',
+    );
+    await send('generic', 'pending-before-pause');
+    const pending = await app.snapshot('generic');
+    assert.equal(pending.tasks[0].data.status, 'pending');
+    const reserved = pending.tasks[0].id;
+    const version = pending.incidents[0].data.version;
+    await action('generic', 'pause');
+    await action('replay', 'pause');
+    await send('generic', 'arrived-during-pause');
+    await send('generic', 'filtered-during-pause');
+    const paused = await app.snapshot('generic');
+    assert.equal(paused.tasks.length, 1, 'Arrivals do not reserve a task while paused');
+    assert.equal(paused.tasks[0].id, reserved);
+    assert.equal(
+      paused.incidents.find(row => row.data.signal.incidentId === 'pending-before-pause')!.data.version,
+      version,
+      'Administrative pause preserves the incident version',
+    );
+    assert.equal(paused.tasks[0].data.status, 'pause_held');
+    assert.equal(paused.handoffs.length, 0);
+    model.setHold(false);
+    model.release();
+    await send('routes', 'pause-observer');
+    await until(
+      () => app.snapshot('routes'),
+      state => state.handoffs.length === 1,
+      'The model worker completes another incident',
+    );
+    const interrupted = await app.snapshot('replay');
+    assert.equal(interrupted.incidents[0].data.decision, undefined, 'A revoked model claim cannot publish on pause');
+    assert.equal(interrupted.handoffs.length, 0);
+    assert.equal(interrupted.tasks[0].data.status, 'pause_held');
+    assert.equal(interrupted.tasks[0].data.attempts, 0, 'A revoked live claim preserves the retry budget');
+
+    await app.stop();
+    await app.configure('generic', { policy: { budget: 2, cooldownMs: 60000, ignore: ['filtered-during-pause'] } });
+    await app.start();
+    await action('generic', 'resume');
+    const complete = await until(
+      () => app.snapshot('generic'),
+      state =>
+        state.handoffs.length === 2 &&
+        state.tasks.filter(row => row.data.status === 'complete').length === 2 &&
+        state.incidents.filter(row => row.data.decision).length === 2,
+      'The reserved task and one new arrival both complete after resume',
+    );
+    assert.equal(complete.tasks.length, 2);
+    assert.ok(
+      complete.tasks.some(row => row.id === reserved),
+      'Resume reuses the original budget reservation',
+    );
+    assert.ok(complete.tasks.every(row => row.data.status === 'complete' && row.data.attempts === 1));
+    const recovered = complete.incidents.filter(row => row.data.decision);
+    assert.equal(recovered.length, 2);
+    assert.ok(recovered.every(row => row.data.history.length === 1));
+    assert.deepEqual(complete.handoffs.map(row => row.data.incidentId).sort(), recovered.map(row => row.id).sort());
+    assert.equal(
+      complete.incidents.find(row => row.data.signal.incidentId === 'filtered-during-pause')!.data.eligibility,
+      'ignored',
+    );
+    await action('generic', 'resume');
+    await action('generic', 'pause');
+    await action('generic', 'resume');
+    const repeated = await app.snapshot('generic');
+    assert.deepEqual(repeated.incidents, complete.incidents, 'Completed decisions and history survive another pause');
+    assert.deepEqual(repeated.tasks, complete.tasks);
+    assert.deepEqual(
+      repeated.handoffs.map(row => row.id),
+      complete.handoffs.map(row => row.id),
+    );
+
+    model.setInvalid(true);
+    await send('retry', 'exhausted-before-pause');
+    const exhausted = await until(
+      () => app.snapshot('retry'),
+      state => state.tasks[0]?.data.status === 'exhausted',
+      'Exhausted work is durably visible',
+    );
+    model.setInvalid(false);
+    const exhaustedRequests = requestCount('exhausted-before-pause');
+    await action('retry', 'pause');
+    await action('retry', 'resume');
+    const resumed = await app.snapshot('retry');
+    assert.deepEqual(resumed.tasks, exhausted.tasks);
+    assert.equal(resumed.handoffs.length, 0);
+    assert.equal(requestCount('exhausted-before-pause'), exhaustedRequests);
+    await action('retry', 'replay');
+    const replayed = await until(
+      () => app.snapshot('retry'),
+      state => state.handoffs.length === 1 && state.tasks[0]?.data.status === 'complete',
+      'Explicit replay retries the exhausted task',
+    );
+    assert.equal(replayed.tasks.length, 1);
+    assert.equal(replayed.tasks[0].id, exhausted.tasks[0].id);
+    assert.equal(replayed.tasks[0].data.status, 'complete');
+    assert.equal(requestCount('exhausted-before-pause'), exhaustedRequests + 1);
+    assert.equal(requestCount('pending-before-pause'), 1);
+    assert.equal(requestCount('arrived-during-pause'), 1);
+    assert.equal(requestCount('filtered-during-pause'), 0);
+  });

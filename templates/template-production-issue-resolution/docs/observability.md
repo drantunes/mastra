@@ -128,13 +128,15 @@ As an organization administrator, open `GET /observability/connections/<id>` for
 
 For maintenance, send these requests under `/observability/connections/<id>`. Local writes require the configured loopback `Origin` header.
 
-1. `POST /pause` keeps receiving events, stops new claims and revokes pending handoffs.
+1. `POST /pause` keeps receiving signed events, suspends pending pre-triage and handoffs, and revokes active claims. Completed decisions and their history are retained.
 2. Correct the connection or model settings. Restart after configuration edits.
-3. `POST /resume` restarts processing. `POST /replay` retries exhausted tasks and rechecks held incidents against the current policy.
+3. `POST /resume` restores tasks held by pause with their original budget reservations. It evaluates arrivals during the pause using the current policy, budget and cooldown. Repeating resume leaves the recovered work in place.
 
-If a task is `exhausted`, check the model credentials and error reason before replaying. If an incident shows `reconciliation_required`, conflicting updates with the same timestamp held the handoff. A subsequent authoritative poll can reconcile them; webhook-only connections need a newer provider observation. A poll cannot overwrite a conflicting webhook admitted after its request was claimed.
+Use `POST /replay` to retry exhausted tasks or reassess older incidents whose pause records lack a recoverable task. Check the task error and model configuration before replaying. If an incident shows `reconciliation_required`, conflicting updates with the same timestamp held the handoff. A subsequent authoritative poll can reconcile them; webhook-only connections need a newer provider observation. A poll cannot overwrite a conflicting webhook admitted after its request was claimed.
 
 The diagnostic response includes `polling`: next due time, cursor, fixed window, completed watermark, backlog, pages, retry deadline, shared quota deadline, provider health, lease owner/expiry and lag in milliseconds (unknown until a window completes). Pause stops new claims and fences in-flight pages; resume is observed within one second. Shutdown aborts the current read and releases its claim. After a crash, the successor waits for lease expiry.
+
+A triage-only edit preserves polling progress and applicable provider retry deadlines. An interval change reschedules an idle poll from the last completed run. A page size change restarts an open window from its first page, with durable deduplication of previously committed observations. Changing the provider query scope uses an independent watermark and cursor. Returning to a prior scope restores its saved progress. An older unscoped poll row can be carried forward when its saved connection configuration matches at upgrade. If both change at once, the current scope begins with a fresh lookback window.
 
 ## Test locally
 

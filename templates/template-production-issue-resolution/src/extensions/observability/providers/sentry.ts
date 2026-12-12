@@ -144,7 +144,8 @@ function metricPopulation(metric: z.infer<typeof metricAlertSchema>) {
     (rule.query_type === undefined || rule.query_type === 0)
   ) {
     // Sentry's Events subscription defaults to event.type:error when types are omitted.
-    if (types === undefined) return { kind: 'error-count', eventTypes: 'error-only' } as const;
+    if (types === undefined || (Array.isArray(types) && types.length === 1 && types[0] === 'error'))
+      return { kind: 'error-count', eventTypes: 'error-only' } as const;
     if (Array.isArray(types) && types.length === 2 && types.includes('error') && types.includes('default'))
       return { kind: 'error-count', eventTypes: 'default-and-error' } as const;
   }

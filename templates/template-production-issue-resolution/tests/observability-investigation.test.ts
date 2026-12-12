@@ -1885,6 +1885,17 @@ test('sentry_metric_evidence_matches_the_alert_population', { timeout: 120000 },
           baseline: 0,
         },
         {
+          alert: await openAlert('checkout-error-count-with-explicit-error-type', {
+            ...errorRule,
+            event_types: ['error'],
+          }),
+          dataset: 'errors',
+          field: 'count()',
+          query: '(event.type:error) AND (level:error)',
+          current: 1,
+          baseline: 0,
+        },
+        {
           alert: await openAlert('checkout-span-duration', durationRule),
           dataset: 'spans',
           field: 'p95(span.duration)',
@@ -2011,7 +2022,6 @@ test('sentry_metric_evidence_matches_the_alert_population', { timeout: 120000 },
       ];
       for (const [id, rule] of Object.entries({
         'unsafe-query': { ...errorRule, query: 'level:error OR project:other' },
-        'narrowed-error-events': { ...errorRule, event_types: ['error'] },
         'unproven-event-types': { ...errorRule, event_types: ['default', 'error', 'csp'] },
         'grouped-count': { ...errorRule, group_by: ['project'] },
         'relative-change': { ...errorRule, comparison_delta: 60 },

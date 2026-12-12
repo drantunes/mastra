@@ -31,9 +31,11 @@ Precedence is: explicit settings on an individual connection/application, then d
 | `CONNECTION`  | `ID`, `SECRET_ENV`, `ENABLED`, `MODE`, `SIGNALS`                                                                                                                                          |
 | `POLICY`      | `ENVIRONMENTS`, `SERVICES`, `SEVERITIES`, `IGNORE`, `MINIMUM_COUNT`, `MINIMUM_SAMPLES`, `MINIMUM_REGRESSION_RATIO`, `COOLDOWN_MS`, `BUDGET`, `BUDGET_WINDOW_MS`, `ALLOW_SELF_OBSERVATION` |
 | `POLLING`     | `ORIGIN`, `TOKEN_ENV`, `QUOTA_IDENTITY`, `INTERVAL`, `LOOKBACK_MS`, `OVERLAP_MS`, `PAGE_SIZE`, `TIMEOUT_MS`, `LEASE_MS`                                                                   |
-| `PRETRIAGE`   | `MODEL`, `ENDPOINT`, `TIMEOUT_MS`, `LEASE_MS`, `RETRY_MS`, `MAX_ATTEMPTS`, `INTERVAL_MS`                                                                                                  |
+| `PRETRIAGE`   | `MODEL`, `FALLBACK_MODEL`, `ENDPOINT`, `TIMEOUT_MS`, `LEASE_MS`, `RETRY_MS`, `MAX_ATTEMPTS`, `INTERVAL_MS`                                                                                |
 
 [`.env.example`](../.env.example) shows the essential setup and a few optional overrides. Lease durations must exceed their corresponding timeouts, and polling overlap must be shorter than lookback. The schema rejects invalid settings before monitoring storage initializes.
+
+Pre-triage uses `openai/gpt-6.2-sol` first and `openai/gpt-6-luna` as its fallback. Both use the configured OpenAI credential and share the task's timeout. Override either model, or set `pretriage.fallbackModel` to `null` in the TypeScript configuration to use a single model.
 
 ### Multiple connections
 

@@ -153,6 +153,7 @@ test('every operational default and editable application default accepts typed e
   });
   assert.deepEqual(configuration.pretriage, {
     model: 'openai/gpt-5',
+    fallbackModel: 'openai/gpt-6-luna',
     endpoint: 'http://127.0.0.1:8000/v1',
     timeoutMs: 500,
     leaseMs: 1500,

@@ -134,7 +134,11 @@ export const connectionSchema = z
   });
 const pretriageSchema = z
   .object({
-    model: identifier.default('openai/gpt-5-mini'),
+    model: identifier.default('openai/gpt-6.2-sol'),
+    fallbackModel: identifier
+      .regex(/^openai\/[^/]+$/)
+      .nullable()
+      .default('openai/gpt-6-luna'),
     endpoint: z.url().optional(),
     timeoutMs: z.number().int().min(100).max(120000).default(30000),
     leaseMs: z.number().int().min(1000).max(300000).default(60000),

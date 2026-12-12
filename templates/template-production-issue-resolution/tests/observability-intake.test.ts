@@ -255,6 +255,40 @@ for (const backend of ['libsql', 'postgres'] as const)
       assert.equal(handoff.application.factoryProjectId, 'trusted-project');
       assert.equal(handoff.application.remediation, 'report-only');
       assert.equal(handoff.brief.disposition, 'forward');
+
+      const primary = 'gpt-6.2-sol';
+      const fallback = 'gpt-6-luna';
+      assert.deepEqual(
+        model.requests
+          .filter(request => JSON.stringify(request.messages).includes('plausible-defect'))
+          .map(request => request.model),
+        [primary],
+      );
+      try {
+        for (const [index, status] of [404, 500].entries()) {
+          const id = `fallback-defect-${status}`;
+          model.setModelError(primary, status);
+          await send('routes', id);
+          const recovered = await until(
+            () => app.snapshot('routes'),
+            result =>
+              result.handoffs.length === 2 + index &&
+              result.incidents.some(row => row.data.signal.incidentId === id && row.data.decision),
+            `Primary model HTTP ${status} must fall back and create one handoff`,
+          );
+          const incident = recovered.incidents.find(row => row.data.signal.incidentId === id)!;
+          assert.equal(incident.data.decision?.brief.disposition, 'forward');
+          assert.equal(recovered.tasks.find(row => row.data.incidentId === incident.id)?.data.attempts, 1);
+          assert.deepEqual(
+            model.requests
+              .filter(request => JSON.stringify(request.messages).includes(id))
+              .map(request => request.model),
+            [primary, fallback],
+          );
+        }
+      } finally {
+        model.setModelError(primary);
+      }
     });
     await t.test('pretriage_retries_without_premature_or_stale_handoff', async () => {
       model.setInvalid(true);

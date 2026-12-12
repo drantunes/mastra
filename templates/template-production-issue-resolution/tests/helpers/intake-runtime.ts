@@ -56,6 +56,7 @@ export async function fixtureModel() {
   let hold = false;
   let invalid = false;
   let timeout = false;
+  const modelErrors = new Map<string, number>();
   let briefFields: Record<string, unknown> = {};
   function respond(response: ServerResponse, body: Record<string, any>, disposition = 'forward') {
     const text = JSON.stringify(
@@ -108,6 +109,16 @@ export async function fixtureModel() {
     for await (const chunk of request) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString());
     requests.push(body);
+    const modelError = modelErrors.get(body.model);
+    if (modelError) {
+      response.writeHead(modelError, { 'content-type': 'application/json' });
+      response.end(
+        JSON.stringify({
+          error: { message: 'Model unavailable', code: modelError === 404 ? 'model_not_found' : 'server_error' },
+        }),
+      );
+      return;
+    }
     const text = JSON.stringify(body.messages);
     const label = /expected-validation/.test(text)
       ? 'dismiss'
@@ -134,6 +145,10 @@ export async function fixtureModel() {
     },
     setTimeout(value: boolean) {
       timeout = value;
+    },
+    setModelError(model: string, status?: number) {
+      if (status) modelErrors.set(model, status);
+      else modelErrors.delete(model);
     },
     setHold(value: boolean) {
       hold = value;
@@ -265,7 +280,6 @@ export async function runtime(
     })),
     pretriage: {
       endpoint,
-      model: 'openai/gpt-5-mini',
       timeoutMs: 800,
       leaseMs: 1500,
       retryMs: 1500,

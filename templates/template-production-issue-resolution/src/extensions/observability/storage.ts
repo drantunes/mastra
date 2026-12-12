@@ -29,6 +29,7 @@ export const tables = {
   investigations: 'observability_investigations',
   bindings: 'observability_card_bindings',
   approvals: 'observability_build_approvals',
+  buildIntents: 'observability_build_intents',
   dispositions: 'observability_dispositions',
   issueActions: 'observability_issue_actions',
   queueIndex: 'observability_queue_index',
@@ -48,6 +49,9 @@ const schemas: CollectionSchema[] = Object.values(tables).map(name => ({
         }
       : {}),
     ...(name === bindingTable ? { cardId: { type: 'text' as const, nullable: true } } : {}),
+    ...(name === tables.buildIntents
+      ? { incident: { type: 'text' as const }, version: { type: 'bigint' as const } }
+      : {}),
     data: { type: 'json' },
   },
   indexes: [
@@ -57,6 +61,9 @@ const schemas: CollectionSchema[] = Object.values(tables).map(name => ({
       ? [{ name: `${name}_ready`, columns: ['connection', 'runnable', 'readyAt', 'id'] }]
       : []),
     ...(name === bindingTable ? [{ name: `${name}_card`, columns: ['cardId', 'id'] }] : []),
+    ...(name === tables.buildIntents
+      ? [{ name: `${name}_incident_version`, columns: ['incident', 'version', 'id'] }]
+      : []),
     ...([tables.occurrences, tables.tasks].includes(name) ? [{ name: `${name}_incident`, columns: ['incident'] }] : []),
   ],
 }));
@@ -144,6 +151,9 @@ export type Investigation = {
   changeRequest?: { url: string; commit: string; reviewBindingId?: string };
 };
 type Row<T> = Record<string, unknown> & { id: string; connection: string; data: T };
+type LegacyBuildApproval = { cardId: string; userId: string; transitionId: string; version: number };
+type BuildIntent = { cardId: string; userId: string; ingressId: string; version: number };
+type RecordedBuildIntent = BuildIntent & { transitionId: string; expectedRevision: number };
 export type PollState = {
   nextDue: number;
   retryAt: number;
@@ -211,6 +221,9 @@ export function sameApplication(left: Application, right: Application): boolean 
   } catch {
     return false;
   }
+}
+export function applicationFor(connection: Connection, signal: Pick<Signal, 'project' | 'service'>) {
+  return connection.applications.find(app => app.project === signal.project && app.service === signal.service);
 }
 function matchesDestination(application: Application, destination: string): boolean {
   const base = applicationAuthority(application);
@@ -383,9 +396,7 @@ export class IntakeStorage {
     evidenceChanged = false,
     statusAcknowledgement = false,
   ): Promise<void> {
-    const candidate = connection.applications.find(
-      app => app.project === incident.signal.project && app.service === incident.signal.service,
-    );
+    const candidate = applicationFor(connection, incident.signal);
     // Preserve the first trusted destination; a later configuration or provider
     // update cannot silently move an existing incident to another repository.
     if (!incident.destination && incident.application) incident.destination = destinationIdentity(incident.application);
@@ -912,38 +923,56 @@ export class IntakeStorage {
       await ops.updateMany(tables.tasks, { id: task.id }, { data: current });
     });
   }
-  async approveBuild(
+  async recordBuildIntent(
     connection: Connection,
     incidentId: string,
-    cardId: string,
-    userId: string,
-    transitionId: string,
-    version: number,
+    intent: BuildIntent & { expectedRevision: number },
   ) {
-    await this.transaction(connection.id, async (ops, guard) => {
-      if (guard.paused || guard.configuration !== configurationIdentity(connection))
-        throw new Error('Build approval unavailable');
-      await ops.upsertOne(tables.approvals, ['id'], {
+    return this.transaction(connection.id, async (ops, guard) => {
+      if (guard.paused || guard.configuration !== configurationIdentity(connection)) return;
+      const incident = await ops.findOne<Row<Incident>>(tables.incidents, {
         id: incidentId,
         connection: connection.id,
-        data: { cardId, userId, transitionId, version },
       });
+      if (incident?.data.version !== intent.version) return;
+      // A stale Factory revision can be retried under the same ingress. Give
+      // each submitted version, revision and actor its own native transition ID.
+      const id = identity(
+        incidentId,
+        intent.ingressId,
+        String(intent.version),
+        String(intent.expectedRevision),
+        intent.userId,
+      );
+      const previous = await ops.findOne<Row<RecordedBuildIntent>>(tables.buildIntents, { id });
+      if (previous) return previous.data;
+      const data = { ...intent, transitionId: randomUUID() };
+      await ops.insertOne(tables.buildIntents, {
+        id,
+        connection: connection.id,
+        incident: incidentId,
+        version: intent.version,
+        data,
+      });
+      return data;
     });
   }
-  async revokeBuild(connection: Connection, incidentId: string) {
-    await this.transaction(connection.id, async ops => {
-      await ops.deleteMany(tables.approvals, { id: incidentId });
-    });
-  }
-  async buildApproval(
-    incidentId: string,
-  ): Promise<{ cardId: string; userId: string; transitionId: string; version: number } | undefined> {
-    return (
-      await this.storage.ops.findOne<Row<{ cardId: string; userId: string; transitionId: string; version: number }>>(
-        tables.approvals,
-        { id: incidentId },
-      )
-    )?.data;
+  async *buildIntents(incidentId: string, version: number): AsyncGenerator<BuildIntent | RecordedBuildIntent> {
+    let cursor: string | undefined;
+    do {
+      const rows = await this.storage.ops.findMany<Row<RecordedBuildIntent>>(
+        tables.buildIntents,
+        { incident: incidentId, version },
+        { orderBy: [['id', 'asc']], limit: 100, ...(cursor ? { cursor: { values: [cursor] } } : {}) },
+      );
+      for (const row of rows) yield row.data;
+      cursor = rows.length === 100 ? rows.at(-1)!.id : undefined;
+    } while (cursor);
+    const legacy = (await this.storage.ops.findOne<Row<LegacyBuildApproval>>(tables.approvals, { id: incidentId }))
+      ?.data;
+    // Older rows called the ingress identity `transitionId`.
+    if (legacy?.version === version)
+      yield { cardId: legacy.cardId, userId: legacy.userId, version, ingressId: legacy.transitionId };
   }
   async connectionActive(connection: Connection): Promise<boolean> {
     const guard = (await this.storage.ops.findOne<Row<Guard>>(tables.guards, { id: connection.id }))?.data;

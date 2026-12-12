@@ -28,8 +28,16 @@ import { redact, type ProviderAdapter } from './contracts.ts';
 import { githubRequest, repositoryAccess, repositoryEvidence, scopedRepositoryPath } from './repository.ts';
 import { checkoutBoundaryScript, checkoutDiffScript, checkoutFileScript } from './checkout-boundary.ts';
 import { disposition, type DispositionMember, type FinalDisposition, type IssueAction } from './reconciliation.ts';
-import { tables, configurationIdentity } from './storage.ts';
-import { identity, sameApplication, IntakeStorage, type Incident, type Investigation } from './storage.ts';
+import {
+  applicationFor,
+  configurationIdentity,
+  identity,
+  IntakeStorage,
+  sameApplication,
+  tables,
+  type Incident,
+  type Investigation,
+} from './storage.ts';
 
 const classification = z.enum([
   'confirmed_defect',
@@ -105,6 +113,7 @@ export class ObservabilityGovernance {
     const owned = await this.store.cardBinding(source.externalId);
     const connection = this.config.connections.find(connection => connection.id === incident?.connection);
     const app = owned?.application;
+    const currentApplication = connection && incident && applicationFor(connection, incident.signal);
     if (
       !incident ||
       !owned ||
@@ -115,7 +124,10 @@ export class ObservabilityGovernance {
       card.factoryProjectId !== app.factoryProjectId ||
       card.board !== app.board ||
       source.workspaceId !== JSON.stringify([incident.provider, incident.connection, incident.signal.project]) ||
-      !connection.applications.some(candidate => sameApplication(candidate, app)) ||
+      !currentApplication ||
+      !sameApplication(currentApplication, app) ||
+      !incident.application ||
+      !sameApplication(incident.application, app) ||
       incident.scope?.orgId !== connection.orgId ||
       incident.scope.installation !== connection.installation ||
       incident.provider !== connection.provider ||
@@ -186,20 +198,25 @@ export class ObservabilityGovernance {
   // The intent is stored before delegation. Only the accepted native transition
   // for the same card makes that version-specific intent effective.
   private async buildAuthorized(bound: Pick<Bound, 'incident' | 'card'>) {
-    const approved = await this.store.buildApproval(bound.incident.id);
-    if (
-      !approved ||
-      approved.cardId !== bound.card.id ||
-      approved.version !== bound.incident.version ||
-      bound.incident.application!.remediation !== 'direct'
-    )
-      return false;
-    const accepted = await this.context?.runtime?.workItems.getTransitionResultByIngress(
-      bound.card.orgId,
-      bound.card.factoryProjectId,
-      approved.transitionId,
-    );
-    return accepted?.status === 'accepted' && accepted.itemId === bound.card.id && accepted.stage === 'building';
+    const runtime = this.context?.runtime;
+    if (!runtime || bound.incident.application?.remediation !== 'direct') return false;
+    for await (const intent of this.store.buildIntents(bound.incident.id, bound.incident.version)) {
+      if (intent.cardId !== bound.card.id) continue;
+      const accepted = await runtime.workItems.getTransitionResultByIngress(
+        bound.card.orgId,
+        bound.card.factoryProjectId,
+        intent.ingressId,
+      );
+      if (
+        accepted?.status === 'accepted' &&
+        accepted.itemId === bound.card.id &&
+        accepted.stage === 'building' &&
+        (!('transitionId' in intent) ||
+          (accepted.transitionId === intent.transitionId && accepted.revision === intent.expectedRevision + 1))
+      )
+        return true;
+    }
+    return false;
   }
   async allowed(bound: Bound, name: string) {
     if (buildTools.has(name)) {
@@ -441,6 +458,7 @@ export class ObservabilityGovernance {
         }
         const app = bound.incident.application!;
         if (
+          request.factoryProjectId !== app.factoryProjectId ||
           request.board !== app.board ||
           request.toBoard ||
           request.reenter ||
@@ -498,15 +516,16 @@ export class ObservabilityGovernance {
                 report?.version !== bound.incident.version)) &&
             request.actor.type === 'system' &&
             request.actor.id === 'observability';
-          const approval = await this.store.buildApproval(bound.incident.id);
-          const recovery = mayRefreshDirectInvestigation({
-            stage,
-            direct: app.remediation === 'direct',
-            human: request.actor.type === 'human' && request.ingress.type === 'human',
-            currentReport: reported,
-            currentApproval: approval?.version === bound.incident.version,
-          });
-          if (!intake && !recovery)
+          if (
+            !intake &&
+            !mayRefreshDirectInvestigation({
+              stage,
+              direct: app.remediation === 'direct',
+              human: request.actor.type === 'human' && request.ingress.type === 'human',
+              currentReport: reported,
+              currentApproval: (stage === 'building' || stage === 'review') && (await this.buildAuthorized(bound)),
+            })
+          )
             return reject('Only intake or a human refreshing superseded direct evidence starts investigation');
         } else if (request.stage === 'building') {
           const transition = buildTransition(card, request, report, eligibleForApproval);
@@ -514,6 +533,20 @@ export class ObservabilityGovernance {
             return reject(
               'Direct implementation requires human approval for the current defect or a bound request for revision',
             );
+          if (transition === 'initial-approval' && request.actor.type === 'human') {
+            const intent = await this.store.recordBuildIntent(bound.connection, bound.incident.id, {
+              cardId: card.id,
+              userId: request.actor.id,
+              ingressId: request.ingress.identity,
+              version: bound.incident.version,
+              expectedRevision: request.expectedRevision,
+            });
+            if (!intent) return reject('Current build approval unavailable');
+            return delegate.requestMove({
+              ...request,
+              ingress: { ...request.ingress, transitionId: intent.transitionId },
+            });
+          }
         } else if (request.stage === 'awaiting-approval') {
           if (stage !== 'investigating' || !eligibleForApproval)
             return reject('Approval is for a confirmed direct remediation only');
@@ -560,19 +593,7 @@ export class ObservabilityGovernance {
               return reject('Publish the governed investigation and authorized issue outcome first');
           } else return reject('Unsupported observability completion');
         } else return reject('Unsupported observability phase');
-        if (request.stage === 'investigating' && stage !== 'received')
-          await this.store.revokeBuild(bound.connection, bound.incident.id);
-        if (request.stage === 'building' && stage === 'awaiting-approval' && request.actor.type === 'human')
-          await this.store.approveBuild(
-            bound.connection,
-            bound.incident.id,
-            card.id,
-            request.actor.id,
-            request.ingress.identity,
-            bound.incident.version,
-          );
-        const result = await delegate.requestMove(request);
-        return result;
+        return delegate.requestMove(request);
       },
       requestPlacement: async placement =>
         placement.item.externalSource?.integrationId === 'observability'

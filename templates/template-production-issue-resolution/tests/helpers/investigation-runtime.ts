@@ -17,7 +17,13 @@ import { RequestContext } from '@mastra/core/request-context';
 import { LocalSandbox } from '@mastra/core/workspace';
 import { MastraFactory } from '@mastra/factory';
 import { Hono } from 'hono';
-import type { Card, FactoryIntegration } from '@mastra/factory';
+import type {
+  Card,
+  FactoryBoardEngineContext,
+  FactoryIntegration,
+  FactoryTransitionRequest,
+  FactoryTransitionResult,
+} from '@mastra/factory';
 import { CustomProvidersStorage } from '@mastra/factory/storage/domains/custom-providers/base';
 import { createFactoryOutcomeTools } from '@mastra/factory/rules/tools';
 import { createSourceControlTools } from '@mastra/factory/session/source-control-tools';
@@ -26,11 +32,12 @@ import type { AuditStorage } from '@mastra/factory/storage/domains/audit/base';
 import { factoryProjectSettingsUserId } from '@mastra/factory/storage/domains/projects/base';
 import { createFactoryStorage } from '../../src/core/storage.ts';
 import { loadObservabilityConfiguration } from '../../src/core/observability.ts';
+import type { Connection } from '../../src/core/observability.ts';
 import { registerObservabilityBoard } from '../../src/configs/observability-board.ts';
 import { ObservabilityIntegration } from '../../src/extensions/observability/integration.ts';
 import { HandoffWorker } from '../../src/extensions/observability/handoff.ts';
 import { PollingWorker } from '../../src/extensions/observability/polling.ts';
-import type { ProviderAdapter } from '../../src/extensions/observability/contracts.ts';
+import type { ProviderAdapter, Signal } from '../../src/extensions/observability/contracts.ts';
 import { providerRegistry } from '../../src/extensions/observability/providers/index.ts';
 import { observabilityInvestigation } from '../../src/extensions/observability/skill.ts';
 import { githubRequest } from '../../src/extensions/observability/repository.ts';
@@ -201,14 +208,19 @@ export async function investigationRuntime(
     hybridSentry?: boolean;
     sentryRemediation?: 'report-only' | 'direct';
     reconciliation?: boolean;
+    alternateRoute?: boolean;
+    transition?: (
+      request: FactoryTransitionRequest,
+      native: () => Promise<FactoryTransitionResult>,
+    ) => Promise<FactoryTransitionResult>;
   } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), 'investigation-factory-'));
-  const storage = createFactoryStorage(
+  const storageConfig =
     options.backend === 'postgres'
-      ? { provider: 'postgres', connectionString: process.env.F4_TEST_POSTGRES_URL! }
-      : { provider: 'local', url: `file:${join(root, 'factory.db')}` },
-  );
+      ? { provider: 'postgres' as const, connectionString: process.env.F4_TEST_POSTGRES_URL! }
+      : { provider: 'local' as const, url: `file:${join(root, 'factory.db')}` };
+  const storage = createFactoryStorage(storageConfig);
   const env = {
     OPENAI_API_KEY: 'fixture-only',
     SIGNING_0: `whsec_${Buffer.alloc(32, 1).toString('base64')}`,
@@ -240,7 +252,9 @@ export async function investigationRuntime(
   };
   const config = await loadObservabilityConfiguration(env, { connections: [] });
   const adapters = [...providerRegistry().values(), ...(options.monitor ? [options.monitor] : [])];
-  const integration = new ObservabilityIntegration(config, storage, env, adapters, github);
+  let integration = new ObservabilityIntegration(config, storage, env, adapters, github);
+  let boardContext: FactoryBoardEngineContext;
+  let reopenedStorage: typeof storage | undefined;
   await integration.prepare();
   const factory = new MastraFactory({
     storage,
@@ -250,7 +264,19 @@ export async function investigationRuntime(
     integrations: [github, integration],
     sandbox: () => new LocalSandbox({ workingDirectory: root, env: { PATH: process.env.PATH } }),
     skills: [observabilityInvestigation],
-    boardEngine: integration.boardEngine,
+    boardEngine: context => {
+      const intercept = options.transition;
+      boardContext = intercept
+        ? {
+            ...context,
+            transitionService: {
+              transition: (request, runState) =>
+                intercept(request, () => context.transitionService.transition(request, runState)),
+            },
+          }
+        : context;
+      return integration.boardEngine(boardContext);
+    },
     idleSessionUnload: false,
   });
   const prepared = await factory.prepare();
@@ -291,6 +317,9 @@ export async function investigationRuntime(
             issueCreationAuthorized: remediation === 'issue-driven',
             verificationCommands: [{ command: 'node', args: ['--test', 'regression.test.cjs'] }],
           },
+          ...(options.alternateRoute && remediation === 'direct'
+            ? [{ ...base, service: 'billing', repository: 'example/billing', remediation }]
+            : []),
         ],
         policy: { cooldownMs: 0, budget: 100 },
       })),
@@ -371,7 +400,10 @@ export async function investigationRuntime(
     return { connection, incidentId: claim.incident.id };
   }
   let receiver: ReturnType<typeof httpServer> | undefined;
-  async function sentryReceiver() {
+  async function webhookReceiver(
+    connection: Connection,
+    sign: (body: Buffer, delivery: string, resource: string) => Record<string, string>,
+  ) {
     const app = new Hono();
     const route = integration
       .routes(ctx)
@@ -394,7 +426,6 @@ export async function investigationRuntime(
     await once(receiver, 'listening');
     const address = receiver.address();
     assert.ok(address && typeof address === 'object');
-    const connection = config.connections.find(connection => connection.provider === 'sentry')!;
     return {
       connection,
       send(payload: unknown, delivery: string, resource = 'issue') {
@@ -408,9 +439,7 @@ export async function investigationRuntime(
               method: 'POST',
               headers: {
                 'content-type': 'application/json',
-                'sentry-hook-resource': resource,
-                'sentry-hook-request-id': delivery,
-                'sentry-hook-signature': createHmac('sha256', env.SENTRY_SIGNING).update(body).digest('hex'),
+                ...sign(body, delivery, resource),
               },
             },
             response => {
@@ -425,6 +454,32 @@ export async function investigationRuntime(
           request.end(body);
         });
       },
+    };
+  }
+  async function sentryReceiver() {
+    const connection = config.connections.find(connection => connection.provider === 'sentry')!;
+    return webhookReceiver(connection, (body, delivery, resource) => ({
+      'sentry-hook-resource': resource,
+      'sentry-hook-request-id': delivery,
+      'sentry-hook-signature': createHmac('sha256', env.SENTRY_SIGNING).update(body).digest('hex'),
+    }));
+  }
+  async function directReceiver() {
+    const connection = config.connections.find(value => value.id === `${project.id}-direct`)!;
+    const receiver = await webhookReceiver(connection, (body, delivery) => {
+      const timestamp = Math.floor(Date.now() / 1000).toString();
+      const key = Buffer.from(env.SIGNING_2.slice(6), 'base64');
+      const signature = createHmac('sha256', key).update(`${delivery}.${timestamp}.`).update(body).digest('base64');
+      return {
+        'webhook-id': delivery,
+        'webhook-timestamp': timestamp,
+        'webhook-signature': `v1,${signature}`,
+      };
+    });
+    return {
+      connection,
+      send: (observation: Signal) =>
+        receiver.send({ installation: connection.installation, signal: observation }, randomUUID()),
     };
   }
   const polling = () => new PollingWorker(integration.store, config, providerRegistry(adapters), env);
@@ -584,6 +639,7 @@ export async function investigationRuntime(
     actor: any = { type: 'human', id: 'local' },
     bindingId?: string,
     ingress = randomUUID(),
+    expectedRevision?: number,
   ) {
     const card = await ctx.runtime!.workItems.get({ orgId: 'local', id: cardId });
     assert.ok(card);
@@ -593,7 +649,7 @@ export async function investigationRuntime(
       workItemId: card.id,
       board: 'observability',
       stage,
-      expectedRevision: card.revision,
+      expectedRevision: expectedRevision ?? card.revision,
       actor,
       activeBindingId: bindingId,
       ingress: { type: actor.type === 'human' ? 'human' : 'agent', identity: ingress },
@@ -606,7 +662,9 @@ export async function investigationRuntime(
     factory,
     mastra,
     ctx,
-    integration,
+    get integration() {
+      return integration;
+    },
     project,
     config,
     source,
@@ -614,6 +672,7 @@ export async function investigationRuntime(
     worker,
     forward,
     sentryReceiver,
+    directReceiver,
     polling,
     admit,
     deliver,
@@ -622,12 +681,22 @@ export async function investigationRuntime(
     approveRuns,
     completeInvokedPhase,
     move,
+    async restartObservability() {
+      await reopenedStorage?.close();
+      reopenedStorage = createFactoryStorage(storageConfig);
+      const replacement = new ObservabilityIntegration(config, reopenedStorage, env, adapters, github);
+      await replacement.prepare();
+      replacement.routes(ctx);
+      replacement.boardEngine(boardContext);
+      integration = replacement;
+    },
     async close() {
       if (receiver) {
         receiver.closeAllConnections();
         await new Promise<void>(resolve => receiver!.close(() => resolve()));
       }
       await factory.shutdown();
+      await reopenedStorage?.close();
       await storage.close();
     },
   };

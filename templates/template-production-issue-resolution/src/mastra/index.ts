@@ -3,7 +3,13 @@ import { receiverPath, ObservabilityIntegration } from '../extensions/observabil
 import { observabilityConfiguration } from '../configs/observability.ts';
 import { loadObservabilityConfiguration } from '../core/observability.ts';
 import { MastraFactory } from '@mastra/factory';
-import { factoryConfiguration, isHostedExecution, projectScope, serverAddress } from '../configs/factory.ts';
+import {
+  factoryConfiguration,
+  hostedGithubAppConfiguration,
+  isHostedExecution,
+  projectScope,
+  serverAddress,
+} from '../configs/factory.ts';
 import { registerObservabilityBoard } from '../configs/observability-board.ts';
 import { loadProjectEnvironment } from '../core/environment.ts';
 import { configuredGithub } from '../configs/source-control.ts';
@@ -11,6 +17,7 @@ import { observabilityInvestigation } from '../extensions/observability/skill.ts
 import { createFactoryStorage, selectStorageConfiguration } from '../core/storage.ts';
 
 loadProjectEnvironment();
+const hostedGithubApp = hostedGithubAppConfiguration(process.env);
 const scope = projectScope(process.env);
 // Validate configuration before opening a database. Errors never include connection values.
 const address = serverAddress(process.env);
@@ -21,7 +28,7 @@ const github = configuredGithub(process.env);
 const observability = new ObservabilityIntegration(monitoring, storage, process.env, undefined, github);
 await observability.prepare();
 export const factory = new MastraFactory({
-  ...factoryConfiguration(storage, process.env),
+  ...factoryConfiguration(storage, process.env, hostedGithubApp),
   integrations: [...(github ? [github] : []), observability],
   skills: [observabilityInvestigation],
   boardEngine: observability.boardEngine,

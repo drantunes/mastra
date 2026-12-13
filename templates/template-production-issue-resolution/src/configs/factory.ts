@@ -4,9 +4,34 @@ import type { MastraFactoryConfig, StoredBoardScope } from '@mastra/factory';
 import type { FactoryStorage } from '@mastra/core/storage';
 import { isMastraPlatform } from '../core/storage.ts';
 import { localOperatorAuth } from '../core/local-auth.ts';
+import { dedicatedGithubAppId } from './source-control.ts';
 
 export function isHostedExecution(env: NodeJS.ProcessEnv): boolean {
   return isMastraPlatform(env) || (env.NODE_ENV === 'production' && env.MASTRA_DEV !== 'true');
+}
+
+export function hostedGithubAppConfiguration(
+  env: NodeJS.ProcessEnv,
+): Pick<MastraFactoryConfig, 'publicUrl' | 'stateSecret'> {
+  if (!isHostedExecution(env) || !dedicatedGithubAppId(env)) return {};
+
+  const publicUrl = env.FACTORY_PUBLIC_URL;
+  const stateSecret = env.FACTORY_STATE_SECRET;
+  if (publicUrl === undefined && stateSecret === undefined) return {};
+
+  // Check the original value because URL parsing normalizes separators and paths.
+  const origin = publicUrl && /^https:\/\/([^/\\@?#\s\p{Cc}]+)\/?/iu.exec(publicUrl);
+  const url = origin && origin[0] === publicUrl && !origin[1].endsWith(':') ? URL.parse(publicUrl) : null;
+  if (!url) {
+    throw new Error(
+      'Set FACTORY_PUBLIC_URL to an HTTPS API origin without credentials, a query, a fragment or a non-root path.',
+    );
+  }
+  if (!stateSecret?.trim()) {
+    throw new Error('Set FACTORY_STATE_SECRET to a nonblank server-side secret for the hosted GitHub App.');
+  }
+
+  return { publicUrl: url.origin, stateSecret };
 }
 
 export function localOrigin(env: NodeJS.ProcessEnv): string {
@@ -52,7 +77,11 @@ export function sandboxEnvironment(env: NodeJS.ProcessEnv): Record<string, strin
   );
 }
 
-export function factoryConfiguration(storage: FactoryStorage, env: NodeJS.ProcessEnv): MastraFactoryConfig {
+export function factoryConfiguration(
+  storage: FactoryStorage,
+  env: NodeJS.ProcessEnv,
+  hostedGithubApp = hostedGithubAppConfiguration(env),
+): MastraFactoryConfig {
   const key = env.FACTORY_CREDENTIAL_ENCRYPTION_KEY?.trim();
   if (!key || !/^[A-Za-z0-9+/]{43}=$/.test(key) || Buffer.from(key, 'base64').length !== 32) {
     throw new Error(
@@ -65,7 +94,7 @@ export function factoryConfiguration(storage: FactoryStorage, env: NodeJS.Proces
     storage,
     secretEncryption: createFactorySecretEncryption({ primary: { id: 'v1', key: Buffer.from(key, 'base64') } }),
     ...(managed
-      ? {}
+      ? hostedGithubApp
       : {
           auth: localOperatorAuth(localOrigin(env)),
           allowedOrigins: [localOrigin(env)],

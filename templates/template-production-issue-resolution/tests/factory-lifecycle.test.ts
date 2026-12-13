@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
-import { request as httpRequest } from 'node:http';
+import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -57,8 +57,9 @@ async function stop(child?: ChildProcess): Promise<void> {
   clearTimeout(kill);
 }
 
-async function start(root: string, port: number, configured: NodeJS.ProcessEnv) {
-  const child = spawn(executable, [entry], { cwd: root, env: environment(root, port, configured), stdio: 'pipe' });
+async function start(root: string, port: number, configured: NodeJS.ProcessEnv, args = [entry]) {
+  const child = spawn(executable, args, { cwd: root, env: environment(root, port, configured), stdio: 'pipe' });
+  const closed = once(child, 'close');
   let output = '';
   child.stdout!.on('data', chunk => (output += chunk));
   child.stderr!.on('data', chunk => (output += chunk));
@@ -74,7 +75,10 @@ async function start(root: string, port: number, configured: NodeJS.ProcessEnv) 
     return text ? JSON.parse(text) : undefined;
   };
   for (let attempt = 0; attempt < 300; attempt++) {
-    if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Factory startup failed: ${output}`);
+    if (child.exitCode !== null || child.signalCode !== null) {
+      const [code, signal] = await closed;
+      throw new Error(`Factory startup failed (code=${code}, signal=${signal}): ${output}`);
+    }
     try {
       await fetch(`${base}/api/health`, { signal: AbortSignal.timeout(1000) });
       return { child, request, output: () => output, base };
@@ -272,4 +276,236 @@ test('managed_configuration_fails_without_local_fallback', { timeout: 120_000 },
     assert.match(output, /Configure Turso|requires|Invalid PostgreSQL|Both Turso/);
     assert.ok(!(await readdir(root)).some(name => name.endsWith('.db')), 'No local database may be created');
   }
+});
+
+const publicOrigin = 'https://factory-api.example.test';
+const explicitOrigin = 'https://existing-api.example.test';
+const callbackPath = '/auth/github/callback';
+const connectPath = '/auth/github/connect';
+const operatorHeaders = { Authorization: 'Bearer lifecycle-operator' };
+const githubApp = {
+  GITHUB_APP_ID: '731',
+  GITHUB_APP_CLIENT_ID: 'lifecycle-client',
+  GITHUB_APP_CLIENT_SECRET: 'lifecycle-client-secret',
+  GITHUB_APP_PRIVATE_KEY: 'unused-fixture-private-key',
+  GITHUB_APP_SLUG: 'lifecycle-app',
+  GITHUB_WEBHOOK_SECRET: 'lifecycle-webhook-secret',
+};
+
+async function githubLifecycle(t: TestContext) {
+  const databaseUrl = process.env.F1_TEST_POSTGRES_URL;
+  assert.ok(databaseUrl?.trim(), 'The hosted GitHub lifecycle tests require an isolated F1_TEST_POSTGRES_URL');
+  const root = await mkdtemp(join(tmpdir(), 'production-issues-github-'));
+  const orgId = randomUUID();
+  const exchanges: Array<{ code: string; redirectUri: string }> = [];
+  const platformOrigins: Array<string | null> = [];
+  const children = new Set<ChildProcess>();
+  const platformInstallUrl = 'https://platform-github.example.test/install';
+  const edge = createHttpServer(async (request, response) => {
+    const url = new URL(request.url ?? '/', 'http://127.0.0.1');
+    const reply = (body: unknown, status = 200) => {
+      response.writeHead(status, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify(body));
+    };
+    switch (`${request.method} ${url.pathname}`) {
+      case 'GET /auth/verify':
+        if (request.headers.authorization !== operatorHeaders.Authorization)
+          return reply({ error: 'unauthorized' }, 401);
+        return reply({
+          user: { id: 'user-lifecycle', email: 'operator@example.test' },
+          organizationId: orgId,
+          role: 'admin',
+        });
+      case 'POST /login/oauth/access_token': {
+        let text = '';
+        for await (const chunk of request) text += chunk;
+        const { code, redirect_uri: redirectUri } = JSON.parse(text);
+        exchanges.push({ code, redirectUri });
+        return reply({ access_token: 'fixture-user-token' });
+      }
+      case 'GET /user/installations':
+        if (request.headers.authorization !== 'token fixture-user-token') return reply({ error: 'unauthorized' }, 401);
+        return reply({
+          total_count: 1,
+          installations: [{ id: 4182, account: { login: 'checkout', type: 'Organization' } }],
+        });
+      case 'GET /v1/server/github-app/install-url':
+        if (request.headers.authorization !== 'Bearer lifecycle-platform-token')
+          return reply({ error: 'unauthorized' }, 401);
+        platformOrigins.push(url.searchParams.get('originator'));
+        return reply({ url: platformInstallUrl });
+      default:
+        return reply({ error: 'Unexpected fixture request' }, 404);
+    }
+  });
+  t.after(async () => {
+    await Promise.all([...children].map(stop));
+    edge.closeAllConnections();
+    if (edge.listening)
+      await new Promise<void>((resolve, reject) => edge.close(error => (error ? reject(error) : resolve())));
+    await rm(root, { recursive: true, force: true });
+  });
+  edge.listen(0, '127.0.0.1');
+  await once(edge, 'listening');
+  const address = edge.address();
+  assert.ok(address && typeof address === 'object');
+  const edgeUrl = `http://127.0.0.1:${address.port}`;
+  const managed = {
+    MASTRA_ENVIRONMENT_ID: 'hosted-github-lifecycle',
+    DATABASE_PROVIDER: 'postgres',
+    DATABASE_URL: databaseUrl,
+    MASTRA_SHARED_API_URL: edgeUrl,
+  };
+  const transport = fileURLToPath(new URL('./fixtures/github-oauth-transport.mjs', import.meta.url));
+  const boot = async (configured: NodeJS.ProcessEnv, startupEntry = entry) => {
+    const server = await start(root, await freePort(), { ...configured, OAUTH_TEST_EDGE: edgeUrl }, [
+      '--import',
+      transport,
+      startupEntry,
+    ]);
+    children.add(server.child);
+    return server;
+  };
+  return { boot, root, managed, edgeUrl, exchanges, platformOrigins, platformInstallUrl };
+}
+
+async function githubRedirect(base: string, path: string, headers: HeadersInit): Promise<string> {
+  const response = await fetch(`${base}${path}`, { headers, redirect: 'manual', signal: AbortSignal.timeout(5000) });
+  const location = response.headers.get('location');
+  assert.ok(
+    response.status === 302 && location,
+    `${path.split('?')[0]} returned ${response.status}: ${await response.text()}`,
+  );
+  return location;
+}
+
+test('hosted_github_app_uses_stable_environment_configuration', { timeout: 120_000 }, async t => {
+  const { boot, root, managed, exchanges } = await githubLifecycle(t);
+  const secret = `  state-key-${randomUUID()}  `;
+  const callbackUrl = `${publicOrigin}${callbackPath}`;
+  // Exercise the actual project environment loader, including whitespace in the signing key.
+  await writeFile(
+    join(root, '.env'),
+    `FACTORY_PUBLIC_URL=${publicOrigin}/\nFACTORY_STATE_SECRET=${JSON.stringify(secret)}\n`,
+  );
+  const configured = { ...managed, ...githubApp };
+  const first = await boot(configured);
+  const authorization = new URL(await githubRedirect(first.base, connectPath, operatorHeaders));
+  assert.equal(`${authorization.origin}${authorization.pathname}`, 'https://github.com/login/oauth/authorize');
+  assert.equal(authorization.searchParams.get('client_id'), githubApp.GITHUB_APP_CLIENT_ID);
+  assert.equal(authorization.searchParams.get('redirect_uri'), callbackUrl);
+  const state = authorization.searchParams.get('state');
+  assert.ok(state, 'GitHub authorization must carry state');
+  assert.ok(!authorization.href.includes(secret.trim()), 'The signing key must stay out of the browser redirect');
+
+  await stop(first.child);
+  const callback = (code: string, state: string) => `${callbackPath}?${new URLSearchParams({ code, state })}`;
+  const changedKey = await boot({ ...configured, FACTORY_STATE_SECRET: secret.trim() });
+  assert.equal(
+    await githubRedirect(changedKey.base, callback('different-key', state), operatorHeaders),
+    '/?github=error',
+  );
+  assert.deepEqual(exchanges, [], 'Changing the signing key must prevent the code exchange');
+  await stop(changedKey.child);
+
+  const restarted = await boot(configured);
+  const invalidState = state.slice(0, -1) + (state.endsWith('A') ? 'B' : 'A');
+  assert.equal(
+    await githubRedirect(restarted.base, callback('invalid-state', invalidState), operatorHeaders),
+    '/?github=error',
+  );
+  assert.deepEqual(exchanges, [], 'Invalid state must be rejected before the code exchange');
+  assert.equal(
+    await githubRedirect(restarted.base, callback('valid-code', state), operatorHeaders),
+    '/?github=connected',
+  );
+  assert.deepEqual(exchanges, [{ code: 'valid-code', redirectUri: callbackUrl }]);
+  const status = await fetch(`${restarted.base}/web/github/status`, { headers: operatorHeaders });
+  assert.equal(status.status, 200);
+  const connection = await status.json();
+  assert.equal(connection.connected, true);
+  assert.deepEqual(connection.installations, [
+    { installationId: 4182, accountLogin: 'checkout', accountType: 'Organization' },
+  ]);
+  assert.ok(
+    !JSON.stringify(connection).includes(secret.trim()),
+    'The signing key must stay out of the connection response',
+  );
+});
+
+test('hosted_github_app_rejects_invalid_environment_configuration', { timeout: 120_000 }, async t => {
+  const { boot, managed } = await githubLifecycle(t);
+  const secret = 'state-value-must-be-redacted';
+  const valid = { FACTORY_PUBLIC_URL: publicOrigin, FACTORY_STATE_SECRET: secret };
+  const invalid: Array<{ name: string; overrides: NodeJS.ProcessEnv; diagnostic: RegExp }> = [
+    { name: 'missing origin', overrides: { FACTORY_PUBLIC_URL: undefined }, diagnostic: /FACTORY_PUBLIC_URL/ },
+    { name: 'missing secret', overrides: { FACTORY_STATE_SECRET: undefined }, diagnostic: /FACTORY_STATE_SECRET/ },
+    { name: 'blank origin', overrides: { FACTORY_PUBLIC_URL: '   ' }, diagnostic: /FACTORY_PUBLIC_URL/ },
+    { name: 'blank secret', overrides: { FACTORY_STATE_SECRET: '   ' }, diagnostic: /FACTORY_STATE_SECRET/ },
+    ...[
+      'not-a-url',
+      'http://invalid-origin.example.test',
+      'https://operator:password@invalid-origin.example.test',
+      'https://invalid-origin.example.test/path',
+      'https://invalid-origin.example.test/?query=private',
+      'https://invalid-origin.example.test/#private',
+    ].map(value => ({
+      name: 'invalid origin',
+      overrides: { FACTORY_PUBLIC_URL: value },
+      diagnostic: /FACTORY_PUBLIC_URL/,
+    })),
+  ];
+  for (const { name, overrides, diagnostic } of invalid) {
+    const configured = { ...valid, ...overrides };
+    await assert.rejects(
+      async () => {
+        const running = await boot({ ...managed, ...githubApp, ...configured });
+        await stop(running.child);
+      },
+      error => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, /Factory startup failed \(code=[1-9]\d*, signal=null\)/);
+        assert.match(error.message, diagnostic);
+        for (const value of Object.values(configured)) {
+          if (value?.trim())
+            assert.ok(!error.message.includes(value), 'Startup diagnostics must omit configuration values');
+        }
+        return true;
+      },
+      `${name} must prevent hosted GitHub App startup`,
+    );
+  }
+  const corrected = await boot({ ...managed, ...githubApp, ...valid });
+  const authorization = new URL(await githubRedirect(corrected.base, connectPath, operatorHeaders));
+  assert.equal(authorization.searchParams.get('redirect_uri'), `${publicOrigin}${callbackPath}`);
+});
+
+test('github_app_configuration_preserves_existing_boot_modes', { timeout: 120_000 }, async t => {
+  const { boot, managed, edgeUrl, platformOrigins, platformInstallUrl } = await githubLifecycle(t);
+  const explicitEntry = fileURLToPath(new URL('./fixtures/explicit-hosted-factory.ts', import.meta.url));
+  const explicit = await boot({ ...managed, ...githubApp, EXPLICIT_FACTORY_ORIGIN: explicitOrigin }, explicitEntry);
+  const explicitAuth = new URL(await githubRedirect(explicit.base, connectPath, operatorHeaders));
+  assert.equal(explicitAuth.searchParams.get('redirect_uri'), `${explicitOrigin}${callbackPath}`);
+  const status = await fetch(`${explicit.base}/web/github/status`, { headers: operatorHeaders });
+  assert.equal(status.status, 200);
+  assert.equal((await status.json()).diagnostics.stateSecretConfigured, true);
+  await stop(explicit.child);
+
+  const local = await boot({ FACTORY_PUBLIC_URL: publicOrigin });
+  const identity = await local.request('/auth/me');
+  assert.equal(identity.authenticated, true);
+  const foreignOrigin = await fetch(`${local.base}/web/factory/projects`, { headers: { Origin: publicOrigin } });
+  assert.ok([401, 403].includes(foreignOrigin.status), 'Local operator access must stay bound to the loopback origin');
+  await stop(local.child);
+
+  const platform = await boot({
+    ...managed,
+    MASTRA_PLATFORM_ACCESS_TOKEN: 'lifecycle-platform-token',
+    MASTRA_INTEGRATIONS_API_URL: edgeUrl,
+    MASTRA_PLATFORM_GITHUB_POLLING_ENABLED: 'false',
+    MASTRA_PLATFORM_GITHUB_RECONCILE_ENABLED: 'false',
+    FACTORY_PUBLIC_URL: publicOrigin,
+  });
+  assert.equal(await githubRedirect(platform.base, connectPath, operatorHeaders), platformInstallUrl);
+  assert.deepEqual(platformOrigins, ['http://localhost:4111'], 'Platform GitHub must keep its existing Factory origin');
 });

@@ -2,11 +2,16 @@ import { GithubIntegration } from '@mastra/factory/integrations/github/integrati
 import { PlatformGithubIntegration } from '@mastra/factory/integrations/platform/github/integration';
 import type { FactoryIntegration } from '@mastra/factory';
 
+export function dedicatedGithubAppId(env: NodeJS.ProcessEnv): string | undefined {
+  return env.GITHUB_APP_ID?.trim() || undefined;
+}
+
 /** The same integration supplies Factory repository access and authorized issue filing. */
 export function configuredGithub(env: NodeJS.ProcessEnv): FactoryIntegration | undefined {
-  if (env.GITHUB_APP_ID?.trim())
+  const appId = dedicatedGithubAppId(env);
+  if (appId)
     return new GithubIntegration({
-      appId: env.GITHUB_APP_ID.trim(),
+      appId,
       privateKey: env.GITHUB_APP_PRIVATE_KEY || '',
       clientId: env.GITHUB_APP_CLIENT_ID || '',
       clientSecret: env.GITHUB_APP_CLIENT_SECRET || '',

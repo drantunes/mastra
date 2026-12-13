@@ -332,7 +332,7 @@ export class ObservabilityIntegration implements FactoryIntegration {
     return [
       new PretriageWorker(this.store, this.config, this.agent),
       new PollingWorker(this.store, this.config, this.registry, this.env),
-      new HandoffWorker(this.store, this.config, ctx.runtime, () => this.governance.engine),
+      new HandoffWorker(this.store, this.config, ctx.runtime, () => this.governance.engine, ctx.factoryStorage),
       new ReconciliationWorker(this.store, this.config, this.registry, this.env, ctx),
     ];
   }

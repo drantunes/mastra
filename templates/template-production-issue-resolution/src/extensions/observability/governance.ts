@@ -271,6 +271,8 @@ export class ObservabilityGovernance {
     const stage = bound.card.stages.length === 1 ? bound.card.stages[0] : '';
     if (name === 'observability_record_investigation' || name === 'observability_finalize_no_remediation')
       return stage === 'investigating';
+    if (name === 'observability_repository' && (stage === 'building' || stage === 'review'))
+      return this.buildAuthorized(bound);
     if (commonTools.has(name)) return stage === 'investigating' || stage === 'building' || stage === 'review';
     if (name === 'observability_file_issue')
       return (
@@ -522,7 +524,86 @@ export class ObservabilityGovernance {
     });
   }
   readonly boardEngine: FactoryBoardEngineFactory = context => {
-    const delegate = createDispatcherBoardEngine(context);
+    const delegate = createDispatcherBoardEngine({
+      ...context,
+      transitionService: {
+        ...context.transitionService,
+        transition: async (...args) => {
+          const [transitionRequest, runState] = args;
+          let pending:
+            | {
+                connection: ObservabilityConfiguration['connections'][number];
+                incidentId: string;
+                intent: Extract<Awaited<ReturnType<IntakeStorage['recordBuildIntent']>>, object>;
+                cardId: string;
+              }
+            | undefined;
+          if (
+            transitionRequest.stage === 'building' &&
+            transitionRequest.actor.type === 'human' &&
+            transitionRequest.ingress.type === 'human'
+          ) {
+            const card = await context.workItems.get({
+              orgId: transitionRequest.orgId,
+              id: transitionRequest.workItemId,
+            });
+            const source = card?.externalSource;
+            if (card && source?.integrationId === 'observability' && source.type === 'incident') {
+              const incident = await this.store.incident(source.externalId);
+              const connection = this.config.connections.find(value => value.id === incident?.connection);
+              const transitionId = transitionRequest.ingress.transitionId;
+              if (incident && connection && transitionId) {
+                const intent = await this.store.buildIntentByTransition(connection, incident.id, transitionId);
+                if (
+                  intent?.cardId === card.id &&
+                  intent.ingressId === transitionRequest.ingress.identity &&
+                  intent.userId === transitionRequest.actor.id &&
+                  intent.expectedRevision === transitionRequest.expectedRevision
+                ) {
+                  pending = { connection, incidentId: incident.id, intent, cardId: card.id };
+                  await this.store.setBuildIntentTransitionPending(connection, incident.id, intent.transitionId, true);
+                }
+              }
+            }
+          }
+          try {
+            const result = await context.transitionService.transition(transitionRequest, runState);
+            if (pending && result.status === 'accepted')
+              await this.store.settleBuildIntentIfCurrent(
+                pending.connection,
+                pending.incidentId,
+                pending.intent.transitionId,
+                pending.intent.version,
+                pending.cardId,
+              );
+            else if (pending && result.status === 'rejected')
+              await this.store.setBuildIntentTransitionPending(
+                pending.connection,
+                pending.incidentId,
+                pending.intent.transitionId,
+                false,
+              );
+            return result;
+          } catch (error) {
+            const receipt = pending
+              ? await context.workItems.getTransitionResultByIngress?.(
+                  transitionRequest.orgId,
+                  transitionRequest.factoryProjectId,
+                  transitionRequest.ingress.identity,
+                )
+              : undefined;
+            if (pending && receipt?.status === 'rejected')
+              await this.store.setBuildIntentTransitionPending(
+                pending.connection,
+                pending.incidentId,
+                pending.intent.transitionId,
+                false,
+              );
+            throw error;
+          }
+        },
+      },
+    });
     const engine: FactoryBoardEngine = {
       requestMove: async request => {
         const card = await context.workItems.get({ orgId: request.orgId, id: request.workItemId });
@@ -541,6 +622,90 @@ export class ObservabilityGovernance {
           request.ingress.identity,
         );
         if (recorded) return recorded as unknown as Awaited<ReturnType<FactoryBoardEngine['requestMove']>>;
+        if (request.stage === 'approval-superseded') {
+          if (
+            request.actor.type !== 'system' ||
+            request.actor.id !== 'observability' ||
+            request.ingress.type !== 'rule' ||
+            request.board !== card.board ||
+            request.expectedRevision !== card.revision ||
+            card.stages.length !== 1 ||
+            card.stages[0] !== 'building' ||
+            request.cause !== 'Superseded approval is no longer current'
+          )
+            return reject('Superseded approval recovery requires the current accepted Building visit');
+          const source = card.externalSource;
+          if (source?.integrationId !== 'observability' || source.type !== 'incident')
+            return reject('Superseded approval is not bound to an observability incident');
+          let intent:
+            | {
+                cardId: string;
+                ingressId: string;
+                version: number;
+                transitionId: string;
+                expectedRevision: number;
+              }
+            | undefined;
+          let connectionId: string | undefined;
+          for (const connection of this.config.connections) {
+            for await (const candidate of this.store.buildIntentsForConnection(connection)) {
+              if (
+                candidate.incidentId === source.externalId &&
+                candidate.intent.cardId === card.id &&
+                identity('approval-recovery', candidate.intent.transitionId, String(card.revision)) ===
+                  request.ingress.identity
+              ) {
+                intent = candidate.intent;
+                connectionId = connection.id;
+                break;
+              }
+            }
+            if (intent) break;
+          }
+          if (!intent || !connectionId) return reject('Accepted approval recovery intent unavailable');
+          const accepted = await context.workItems.getTransitionResultByIngress?.(
+            request.orgId,
+            request.factoryProjectId,
+            intent.ingressId,
+          );
+          if (
+            accepted?.status !== 'accepted' ||
+            accepted.itemId !== card.id ||
+            accepted.stage !== 'building' ||
+            accepted.transitionId !== intent.transitionId ||
+            accepted.revision !== intent.expectedRevision + 1
+          )
+            return reject('Original Building approval was not durably accepted');
+          const connection = this.config.connections.find(value => value.id === connectionId);
+          let currentApproval = false;
+          try {
+            const bound = await this.authorizeCard(card);
+            const report = await this.store.investigation(bound.incident.id);
+            currentApproval = Boolean(
+              report?.version === bound.incident.version &&
+              report.workItemId === card.id &&
+              actionable(report) &&
+              (await this.buildAuthorized({ incident: bound.incident, card })),
+            );
+          } catch (error) {
+            if (
+              !(error instanceof Error) ||
+              !/Observability authority mismatch|Observability connection paused/.test(error.message)
+            )
+              throw error;
+            // A missing, paused or changed route makes the previous approval ineffective.
+          }
+          if (currentApproval) {
+            await this.store.setBuildIntentTransitionPending(
+              connection!,
+              source.externalId,
+              intent.transitionId,
+              false,
+            );
+            return reject('A current approval protects this Building visit');
+          }
+          return delegate.requestMove(request);
+        }
         let bound: Omit<Bound, 'binding'>;
         try {
           bound = await this.authorizeCard(card);
@@ -638,10 +803,43 @@ export class ObservabilityGovernance {
               expectedRevision: request.expectedRevision,
             });
             if (!intent) return reject('Current build approval unavailable');
-            return delegate.requestMove({
+            const nativeRequest = {
               ...request,
               ingress: { ...request.ingress, transitionId: intent.transitionId },
-            });
+            };
+            try {
+              const result = await delegate.requestMove(nativeRequest);
+              if (result.status === 'accepted')
+                await this.store.settleBuildIntentIfCurrent(
+                  bound.connection,
+                  bound.incident.id,
+                  intent.transitionId,
+                  bound.incident.version,
+                  card.id,
+                );
+              else
+                await this.store.setBuildIntentTransitionPending(
+                  bound.connection,
+                  bound.incident.id,
+                  intent.transitionId,
+                  false,
+                );
+              return result;
+            } catch (error) {
+              const accepted = await context.workItems.getTransitionResultByIngress?.(
+                request.orgId,
+                request.factoryProjectId,
+                request.ingress.identity,
+              );
+              if (accepted?.status === 'rejected')
+                await this.store.setBuildIntentTransitionPending(
+                  bound.connection,
+                  bound.incident.id,
+                  intent.transitionId,
+                  false,
+                );
+              throw error;
+            }
           }
         } else if (request.stage === 'awaiting-approval') {
           if (stage !== 'investigating' || !eligibleForApproval)

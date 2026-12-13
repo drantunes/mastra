@@ -1,10 +1,13 @@
 import { MastraWorker } from '@mastra/core/worker';
+import type { FactoryStorage } from '@mastra/core/storage';
 import { toBoardSource } from '@mastra/factory/boards/project-boards';
 import type { Card, FactoryBoardEngine, IntegrationContext } from '@mastra/factory';
+import type { AuditStorage } from '@mastra/factory/storage/domains/audit/base';
+import { actionable } from './approval-policy.ts';
 import { githubRepository, isFactoryProjectId } from '../../core/observability.ts';
 import type { ObservabilityConfiguration, Connection } from '../../core/observability.ts';
 import { redact } from './contracts.ts';
-import { identity, IntakeStorage, type Handoff } from './storage.ts';
+import { applicationFor, identity, IntakeStorage, sameApplication, type Handoff } from './storage.ts';
 
 export function incidentSource(handoff: Handoff) {
   return {
@@ -38,6 +41,7 @@ export class HandoffWorker extends MastraWorker {
     private readonly config: ObservabilityConfiguration,
     private readonly runtime: IntegrationContext['runtime'],
     private readonly engine: () => FactoryBoardEngine | undefined,
+    private readonly factoryStorage?: FactoryStorage,
   ) {
     super();
   }
@@ -63,6 +67,7 @@ export class HandoffWorker extends MastraWorker {
   async tick() {
     if (!this.runtime || !this.engine()) return;
     for (const connection of this.config.connections) {
+      await this.recoverSupersededApprovals(connection);
       await this.store.workerHealth.process(
         'handoff',
         connection.id,
@@ -75,6 +80,213 @@ export class HandoffWorker extends MastraWorker {
           }
         },
       );
+    }
+  }
+  private async showPendingApprovalRecovery(
+    application: Handoff['application'],
+    incidentVersion: number | undefined,
+    intent: { transitionId: string; version: number },
+    attempts: number,
+    nextAt: number,
+    cardId: string,
+  ) {
+    if (!this.runtime) return;
+    const card = await this.runtime.workItems.getForProject(application.orgId, application.factoryProjectId, cardId);
+    if (!card) return;
+    const audit = this.factoryStorage?.getDomain<AuditStorage>('audit');
+    await audit?.recordOnce({
+      idempotencyKey: identity('approval-recovery-pending', intent.transitionId),
+      orgId: application.orgId,
+      factoryProjectId: application.factoryProjectId,
+      actorId: 'observability',
+      actorType: 'system',
+      action: 'factory.work_item.needs_attention',
+      targets: [{ type: 'work_item', id: card.id }],
+      metadata: {
+        reason: 'observability_approval_recovery_pending',
+        detail: 'Factory has not returned a native approval result. Recovery checks will retry automatically.',
+        intentId: intent.transitionId,
+        approvalVersion: intent.version,
+        incidentVersion,
+        attempts,
+        nextAttemptAt: new Date(nextAt).toISOString(),
+      },
+    });
+  }
+  private async recoverSupersededApprovals(connection: Connection) {
+    const runtime = this.runtime;
+    const engine = this.engine();
+    if (!runtime || !engine) return;
+    for await (const { incidentId, intent } of this.store.buildIntentsForConnection(connection)) {
+      if (intent.transitionPending !== true) continue;
+      const binding = await this.store.cardBinding(incidentId);
+      if (!binding || binding.cardId !== intent.cardId) {
+        const retry = await this.store.deferBuildIntentRecovery(connection, incidentId, intent.transitionId);
+        if (retry && binding)
+          await this.showPendingApprovalRecovery(
+            binding.application,
+            undefined,
+            intent,
+            retry.attempts,
+            retry.nextAt,
+            intent.cardId,
+          );
+        continue;
+      }
+      const original = await runtime.workItems.getTransitionResultByIngress(
+        binding.application.orgId,
+        binding.application.factoryProjectId,
+        intent.ingressId,
+      );
+      if (
+        original?.status !== 'accepted' ||
+        original.itemId !== intent.cardId ||
+        original.stage !== 'building' ||
+        original.transitionId !== intent.transitionId ||
+        original.revision !== intent.expectedRevision + 1
+      ) {
+        if (original?.status === 'rejected')
+          await this.store.setBuildIntentTransitionPending(connection, incidentId, intent.transitionId, false);
+        else {
+          const retry = await this.store.deferBuildIntentRecovery(connection, incidentId, intent.transitionId);
+          if (retry)
+            await this.showPendingApprovalRecovery(
+              binding.application,
+              (await this.store.incident(incidentId))?.version,
+              intent,
+              retry.attempts,
+              retry.nextAt,
+              intent.cardId,
+            );
+        }
+        continue;
+      }
+      const card = await runtime.workItems.getForProject(
+        binding.application.orgId,
+        binding.application.factoryProjectId,
+        intent.cardId,
+      );
+      if (!card) {
+        const retry = await this.store.deferBuildIntentRecovery(connection, incidentId, intent.transitionId);
+        if (retry)
+          await this.showPendingApprovalRecovery(
+            binding.application,
+            (await this.store.incident(incidentId))?.version,
+            intent,
+            retry.attempts,
+            retry.nextAt,
+            intent.cardId,
+          );
+        continue;
+      }
+      if (card.stages.length !== 1 || card.stages[0] !== 'building') {
+        await this.store.setBuildIntentTransitionPending(connection, incidentId, intent.transitionId, false);
+        continue;
+      }
+      if (!card.board) {
+        const retry = await this.store.deferBuildIntentRecovery(connection, incidentId, intent.transitionId);
+        if (retry)
+          await this.showPendingApprovalRecovery(
+            binding.application,
+            (await this.store.incident(incidentId))?.version,
+            intent,
+            retry.attempts,
+            retry.nextAt,
+            intent.cardId,
+          );
+        continue;
+      }
+      const incident = await this.store.incident(incidentId);
+      const currentReport = incident && (await this.store.investigation(incidentId));
+      const currentRoute = incident && applicationFor(connection, incident.signal);
+      const currentApproval = Boolean(
+        connection.enabled &&
+        (await this.store.connectionActive(connection)) &&
+        incident?.version === intent.version &&
+        currentRoute &&
+        sameApplication(currentRoute, binding.application) &&
+        incident.application &&
+        sameApplication(incident.application, binding.application) &&
+        currentReport?.version === incident.version &&
+        currentReport.workItemId === card.id &&
+        actionable(currentReport),
+      );
+      if (currentApproval) {
+        await this.store.settleBuildIntentIfCurrent(
+          connection,
+          incidentId,
+          intent.transitionId,
+          intent.version,
+          card.id,
+        );
+        continue;
+      }
+      const board = (await toBoardSource(runtime.boards).load(binding.application)).get(card.board);
+      if (!board?.phases['approval-superseded']) {
+        const recoveryReason = {
+          status: 'blocked',
+          reason:
+            'This approval was superseded by newer incident evidence or changed routing. Restore a trusted route, return the card to investigation, and request fresh human approval.',
+          approvalVersion: intent.version,
+          incidentVersion: incident?.version,
+          intentId: intent.transitionId,
+        };
+        const previous = card.metadata?.observabilityApprovalRecovery as typeof recoveryReason | undefined;
+        const notePrefix = 'Observability approval recovery status:';
+        const description = card.description || '';
+        const baseDescription = description.includes(notePrefix)
+          ? description.slice(0, description.indexOf(notePrefix)).trimEnd()
+          : description.trimEnd();
+        const blockedDescription = `${baseDescription}\n\n${notePrefix} BLOCKED\n${recoveryReason.reason}\nApproval version ${intent.version}; current incident version ${incident?.version ?? 'unavailable'}.`;
+        if (
+          previous?.status !== recoveryReason.status ||
+          previous?.intentId !== recoveryReason.intentId ||
+          previous?.incidentVersion !== recoveryReason.incidentVersion ||
+          !description.includes(notePrefix)
+        ) {
+          const updated = await runtime.workItems.update({
+            orgId: binding.application.orgId,
+            id: card.id,
+            userId: binding.application.userId,
+            expectedRevision: card.revision,
+            patch: {
+              description: blockedDescription,
+              metadata: { ...card.metadata, observabilityApprovalRecovery: recoveryReason },
+            },
+          });
+          if (!updated) continue;
+        }
+        await this.store.setBuildIntentTransitionPending(connection, incidentId, intent.transitionId, false);
+        continue;
+      }
+      const ingressId = identity('approval-recovery', intent.transitionId, String(card.revision));
+      const prior = await runtime.workItems.getTransitionResultByIngress(
+        binding.application.orgId,
+        binding.application.factoryProjectId,
+        ingressId,
+      );
+      if (prior?.status === 'accepted') {
+        await this.store.setBuildIntentTransitionPending(connection, incidentId, intent.transitionId, false);
+        continue;
+      }
+      try {
+        const result = await engine.requestMove({
+          orgId: binding.application.orgId,
+          factoryProjectId: binding.application.factoryProjectId,
+          workItemId: card.id,
+          board: card.board,
+          stage: 'approval-superseded',
+          expectedRevision: card.revision,
+          actor: { type: 'system', id: 'observability' },
+          ingress: { type: 'rule', identity: ingressId },
+          cause: 'Superseded approval is no longer current',
+        });
+        if (result.status === 'accepted')
+          await this.store.setBuildIntentTransitionPending(connection, incidentId, intent.transitionId, false);
+      } catch {
+        // A transient native Factory failure leaves the durable approval intent
+        // eligible for the next worker tick.
+      }
     }
   }
   async deliver(connection: Connection, claim: Handoff) {

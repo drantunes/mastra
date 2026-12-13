@@ -58,7 +58,15 @@ const schemas: CollectionSchema[] = [...Object.values(tables), pollProgressTable
       : {}),
     ...(name === bindingTable ? { cardId: { type: 'text' as const, nullable: true } } : {}),
     ...(name === tables.buildIntents
-      ? { incident: { type: 'text' as const }, version: { type: 'bigint' as const } }
+      ? {
+          incident: { type: 'text' as const },
+          version: { type: 'bigint' as const },
+          transitionId: { type: 'text' as const, nullable: true },
+          recoveryPending: { type: 'boolean' as const, default: false },
+          recoveryPendingAt: { type: 'bigint' as const, nullable: true },
+          recoveryAttempts: { type: 'bigint' as const, default: 0 },
+          recoveryNextAt: { type: 'bigint' as const, default: 0 },
+        }
       : {}),
     data: { type: 'json' },
   },
@@ -73,7 +81,11 @@ const schemas: CollectionSchema[] = [...Object.values(tables), pollProgressTable
       ? [{ name: `${name}_connection_incident`, columns: ['connection', 'incident'] }]
       : []),
     ...(name === tables.buildIntents
-      ? [{ name: `${name}_incident_version`, columns: ['incident', 'version', 'id'] }]
+      ? [
+          { name: `${name}_incident_version`, columns: ['incident', 'version', 'id'] },
+          { name: `${name}_recovery_pending`, columns: ['connection', 'recoveryPending', 'recoveryNextAt', 'id'] },
+          { name: `${name}_transition`, columns: ['connection', 'transitionId'] },
+        ]
       : []),
     ...([tables.occurrences, tables.tasks].includes(name) ? [{ name: `${name}_incident`, columns: ['incident'] }] : []),
   ],
@@ -200,7 +212,12 @@ export type Investigation = {
 type Row<T> = Record<string, unknown> & { id: string; connection: string; data: T };
 type LegacyBuildApproval = { cardId: string; userId: string; transitionId: string; version: number };
 type BuildIntent = { cardId: string; userId: string; ingressId: string; version: number };
-type RecordedBuildIntent = BuildIntent & { transitionId: string; expectedRevision: number };
+type RecordedBuildIntent = BuildIntent & {
+  transitionId: string;
+  expectedRevision: number;
+  transitionPending?: boolean;
+  transitionPendingAt?: number;
+};
 export type PollState = {
   nextDue: number;
   retryAt: number;
@@ -1194,12 +1211,16 @@ export class IntakeStorage {
       );
       const previous = await ops.findOne<Row<RecordedBuildIntent>>(tables.buildIntents, { id });
       if (previous) return previous.data;
-      const data = { ...intent, transitionId: randomUUID() };
+      const data = { ...intent, transitionId: randomUUID(), transitionPending: false };
       await ops.insertOne(tables.buildIntents, {
         id,
         connection: connection.id,
         incident: incidentId,
         version: intent.version,
+        transitionId: data.transitionId,
+        recoveryPending: false,
+        recoveryAttempts: 0,
+        recoveryNextAt: 0,
         data,
       });
       return data;
@@ -1208,12 +1229,19 @@ export class IntakeStorage {
   async *buildIntents(incidentId: string, version: number): AsyncGenerator<BuildIntent | RecordedBuildIntent> {
     let cursor: string | undefined;
     do {
-      const rows = await this.storage.ops.findMany<Row<RecordedBuildIntent>>(
+      const rows = await this.storage.ops.findMany<Row<RecordedBuildIntent> & { incident: string }>(
         tables.buildIntents,
         { incident: incidentId, version },
         { orderBy: [['id', 'asc']], limit: 100, ...(cursor ? { cursor: { values: [cursor] } } : {}) },
       );
-      for (const row of rows) yield row.data;
+      for (const row of rows) {
+        const {
+          transitionPending: _transitionPending,
+          transitionPendingAt: _transitionPendingAt,
+          ...intent
+        } = row.data;
+        yield intent;
+      }
       cursor = rows.length === 100 ? rows.at(-1)!.id : undefined;
     } while (cursor);
     const legacy = (await this.storage.ops.findOne<Row<LegacyBuildApproval>>(tables.approvals, { id: incidentId }))
@@ -1221,6 +1249,185 @@ export class IntakeStorage {
     // Older rows called the ingress identity `transitionId`.
     if (legacy?.version === version)
       yield { cardId: legacy.cardId, userId: legacy.userId, version, ingressId: legacy.transitionId };
+  }
+  async buildIntentByTransition(
+    connection: Connection,
+    incidentId: string,
+    transitionId: string,
+  ): Promise<RecordedBuildIntent | undefined> {
+    const row = await this.storage.ops.findOne<Row<RecordedBuildIntent>>(tables.buildIntents, {
+      connection: connection.id,
+      incident: incidentId,
+      transitionId,
+    });
+    return row && 'transitionId' in row.data && row.data.transitionId === transitionId ? row.data : undefined;
+  }
+  async *buildIntentsForConnection(connection: Connection): AsyncGenerator<{
+    incidentId: string;
+    intent: RecordedBuildIntent;
+    pendingAt: number;
+    attempts: number;
+    nextAt: number;
+  }> {
+    const now = Date.now();
+    const rows = await this.storage.ops.findMany<
+      Row<RecordedBuildIntent> & {
+        incident: string;
+        recoveryPendingAt?: number;
+        recoveryAttempts?: number;
+        recoveryNextAt?: number;
+      }
+    >(
+      tables.buildIntents,
+      { connection: connection.id, recoveryPending: true },
+      {
+        orderBy: [
+          ['recoveryNextAt', 'asc'],
+          ['id', 'asc'],
+        ],
+        limit: 25,
+      },
+    );
+    for (const row of rows) {
+      const nextAt = Number(row.recoveryNextAt) || 0;
+      if (nextAt > now) break;
+      if ('transitionId' in row.data && typeof row.incident === 'string')
+        yield {
+          incidentId: row.incident,
+          intent: row.data,
+          pendingAt: Number(row.recoveryPendingAt) || 0,
+          attempts: Number(row.recoveryAttempts) || 0,
+          nextAt,
+        };
+    }
+  }
+  async deferBuildIntentRecovery(connection: Connection, incidentId: string, transitionId: string) {
+    return this.transaction(connection.id, async ops => {
+      const row = await ops.findOne<Row<RecordedBuildIntent> & { recoveryAttempts?: number }>(tables.buildIntents, {
+        connection: connection.id,
+        incident: incidentId,
+        transitionId,
+      });
+      if (!row || row.recoveryPending !== true) return;
+      const attempts = Math.min((Number(row.recoveryAttempts) || 0) + 1, 30);
+      const delayMs = Math.min(1000 * 2 ** Math.min(attempts, 8), 300_000);
+      const nextAt = Date.now() + delayMs;
+      const data = {
+        ...row.data,
+        transitionPending: true,
+        transitionPendingAt: row.data.transitionPendingAt ?? Date.now(),
+      };
+      await ops.updateMany(
+        tables.buildIntents,
+        { id: row.id },
+        {
+          data,
+          recoveryAttempts: attempts,
+          recoveryNextAt: nextAt,
+        },
+      );
+      return { attempts, nextAt };
+    });
+  }
+  async setBuildIntentTransitionPending(
+    connection: Connection,
+    incidentId: string,
+    transitionId: string,
+    pending: boolean,
+  ) {
+    return this.transaction(connection.id, async ops => {
+      const row = await ops.findOne<Row<RecordedBuildIntent>>(tables.buildIntents, {
+        connection: connection.id,
+        incident: incidentId,
+        transitionId,
+      });
+      if (!row) return false;
+      const pendingAt = pending
+        ? row.data.transitionPending
+          ? (row.data.transitionPendingAt ?? Date.now())
+          : Date.now()
+        : undefined;
+      const data = {
+        ...row.data,
+        transitionPending: pending,
+        ...(pendingAt ? { transitionPendingAt: pendingAt } : {}),
+      };
+      if (!pending) delete data.transitionPendingAt;
+      const attempts = pending ? Number(row.recoveryAttempts) || 0 : 0;
+      const nextAt = pending ? Number(row.recoveryNextAt) || Date.now() : 0;
+      await ops.updateMany(
+        tables.buildIntents,
+        { id: row.id },
+        {
+          data,
+          recoveryPending: pending,
+          recoveryPendingAt: pendingAt ?? null,
+          recoveryAttempts: attempts,
+          recoveryNextAt: nextAt,
+        },
+      );
+      return true;
+    });
+  }
+  async settleBuildIntentIfCurrent(
+    connection: Connection,
+    incidentId: string,
+    transitionId: string,
+    version: number,
+    cardId: string,
+  ) {
+    return this.transaction(connection.id, async (ops, guard) => {
+      if (!connection.enabled || guard.paused || guard.configuration !== configurationIdentity(connection))
+        return false;
+      const incidentRow = await ops.findOne<Row<Incident>>(tables.incidents, {
+        id: incidentId,
+        connection: connection.id,
+      });
+      const bindingRow = await ops.findOne<Row<CardBinding>>(tables.bindings, {
+        id: incidentId,
+        connection: connection.id,
+      });
+      const reportRow = await ops.findOne<Row<Investigation>>(tables.investigations, {
+        id: incidentId,
+        connection: connection.id,
+      });
+      const intentRow = await ops.findOne<Row<RecordedBuildIntent>>(tables.buildIntents, {
+        connection: connection.id,
+        incident: incidentId,
+        transitionId,
+      });
+      const incident = incidentRow?.data;
+      const binding = bindingRow?.data;
+      const report = reportRow?.data;
+      const currentApplication = incident && applicationFor(connection, incident.signal);
+      if (
+        !incident ||
+        incident.version !== version ||
+        !binding ||
+        binding.cardId !== cardId ||
+        !currentApplication ||
+        !sameApplication(currentApplication, binding.application) ||
+        !incident.application ||
+        !sameApplication(incident.application, binding.application) ||
+        !report ||
+        report.version !== version ||
+        report.workItemId !== cardId ||
+        !intentRow
+      )
+        return false;
+      const data = { ...intentRow.data, transitionPending: false };
+      delete data.transitionPendingAt;
+      await ops.updateMany(
+        tables.buildIntents,
+        { id: intentRow.id },
+        {
+          data,
+          recoveryPending: false,
+          recoveryPendingAt: null,
+        },
+      );
+      return true;
+    });
   }
   async connectionActive(connection: Connection): Promise<boolean> {
     const guard = (await this.storage.ops.findOne<Row<Guard>>(tables.guards, { id: connection.id }))?.data;

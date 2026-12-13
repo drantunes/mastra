@@ -18,7 +18,10 @@ export function mayRefreshDirectInvestigation({
 }) {
   if (!direct || !human) return false;
   if (stage === 'awaiting-approval') return !currentReport;
-  return (stage === 'building' || stage === 'review') && (!currentReport || !currentApproval);
+  return (
+    (stage === 'building' || stage === 'review' || stage === 'approval-superseded') &&
+    (!currentReport || !currentApproval)
+  );
 }
 
 /** An initial approval establishes authority. Returning from review requires

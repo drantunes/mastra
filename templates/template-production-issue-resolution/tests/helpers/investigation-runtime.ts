@@ -34,7 +34,7 @@ import { factoryProjectSettingsUserId } from '@mastra/factory/storage/domains/pr
 import { createFactoryStorage } from '../../src/core/storage.ts';
 import { loadObservabilityConfiguration } from '../../src/core/observability.ts';
 import type { Connection } from '../../src/core/observability.ts';
-import { registerObservabilityBoard } from '../../src/configs/observability-board.ts';
+import { observabilityBoard, registerObservabilityBoard } from '../../src/configs/observability-board.ts';
 import { ObservabilityIntegration } from '../../src/extensions/observability/integration.ts';
 import { HandoffWorker } from '../../src/extensions/observability/handoff.ts';
 import { PollingWorker } from '../../src/extensions/observability/polling.ts';
@@ -213,6 +213,7 @@ export async function investigationRuntime(
     repository?: string;
     hybridSentry?: boolean;
     sentryEnvironments?: string[];
+    customBoard?: boolean;
     sentryRemediation?: 'report-only' | 'direct';
     reconciliation?: boolean;
     alternateRoute?: boolean;
@@ -308,6 +309,7 @@ export async function investigationRuntime(
     path: '.',
     language: 'TypeScript',
     applicationType: 'web',
+    ...(options.customBoard ? { board: 'operator-observability' } : {}),
   };
   const configured = await loadObservabilityConfiguration(env, {
     connections: [
@@ -366,6 +368,23 @@ export async function investigationRuntime(
   config.connections.push(...configured.connections);
   await integration.prepare();
   await registerObservabilityBoard(factory, undefined, config, ctx.runtime, ctx.storage.projects);
+  if (options.customBoard)
+    await factory.upsertBoard(
+      {
+        ...observabilityBoard,
+        key: 'operator-observability',
+        name: 'Operator observability',
+        description: 'Operator-owned incident board.',
+        phases: observabilityBoard.phases
+          .filter(phase => phase.key !== 'approval-superseded')
+          .map(phase =>
+            phase.key === 'building'
+              ? { ...phase, nextPhases: phase.nextPhases?.filter(next => next !== 'approval-superseded') }
+              : phase,
+          ),
+      },
+      { projects: [{ orgId: 'local', factoryProjectId: project.id }] },
+    );
   const source = ctx.storage.sourceControls.find(value => value.integrationId === 'github')!;
   const installation = await source.installations.upsert({
     orgId: 'local',
@@ -393,7 +412,8 @@ export async function investigationRuntime(
     repositoryId: repository.id,
     branch: 'main',
   });
-  const worker = () => new HandoffWorker(integration.store, config, ctx.runtime, () => integration.governance.engine);
+  const worker = () =>
+    new HandoffWorker(integration.store, config, ctx.runtime, () => integration.governance.engine, ctx.factoryStorage);
   async function forward(connection: (typeof config.connections)[number]) {
     const claim = await integration.store.claim(connection, 60000, 3);
     assert.ok(claim, 'The current eligible incident must be claimed');
@@ -668,7 +688,7 @@ export async function investigationRuntime(
       orgId: 'local',
       factoryProjectId: project.id,
       workItemId: card.id,
-      board: 'observability',
+      board: card.board || 'observability',
       stage,
       expectedRevision: expectedRevision ?? card.revision,
       actor,

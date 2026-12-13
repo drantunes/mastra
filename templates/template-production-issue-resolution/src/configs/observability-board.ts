@@ -9,7 +9,7 @@ import { investigationInstructions } from '../extensions/observability/skill.ts'
 export const observabilityBoard: StoredBoardInput = {
   key: 'observability',
   name: 'Production issues',
-  description: 'Template-managed production incident investigation and remediation.',
+  description: 'Template-managed production incident investigation, remediation and approval recovery.',
   phases: [
     { key: 'received', name: 'Received', kind: 'resting', nextPhases: ['investigating'] },
     {
@@ -31,6 +31,12 @@ export const observabilityBoard: StoredBoardInput = {
       nextPhases: ['building', 'investigating', 'closed'],
     },
     {
+      key: 'approval-superseded',
+      name: 'Approval superseded',
+      kind: 'resting',
+      nextPhases: ['investigating'],
+    },
+    {
       key: 'building',
       name: 'Building',
       kind: 'working',
@@ -41,7 +47,7 @@ export const observabilityBoard: StoredBoardInput = {
         instructions:
           'A person authorized the confirmed remediation. Load observability-investigation. Read the stored investigation via observability_evidence. Use observability_checkout to read/write/diff/commit scoped files; general shell and file tools are unavailable. Implement and commit the regression fix; run observability_verify on the final clean commit. Push the verified commit using native source_control_push_branch. Report review after verification. The independent reviewer opens the change request after approval. Do not merge.',
       },
-      nextPhases: ['review', 'investigating'],
+      nextPhases: ['review', 'investigating', 'approval-superseded'],
       outcomes: [{ key: 'review', label: 'Verified change needs human review', to: 'review' }],
     },
     {

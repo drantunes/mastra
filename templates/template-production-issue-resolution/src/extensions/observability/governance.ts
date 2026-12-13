@@ -1,4 +1,5 @@
 import { actionable, buildTransition, mayRefreshDirectInvestigation } from './approval-policy.ts';
+import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { comparisonBase, mappedComparisonTarget, publishedPatch, type Run } from './review-diff.ts';
 import { preserveInputHistoryOrder } from './thread-history.ts';
@@ -38,6 +39,7 @@ import {
   tables,
   type Incident,
   type Investigation,
+  type ReviewVerification,
 } from './storage.ts';
 
 const classification = z.enum([
@@ -58,6 +60,15 @@ const reportSchema = z
   })
   .strict();
 const empty = z.object({}).strict();
+const pullRequestRef = z.object({ ref: z.string(), repo: z.object({ full_name: z.string() }).nullable() });
+const pullRequestRecord = z.object({
+  html_url: z.string(),
+  state: z.enum(['open', 'closed']),
+  merged: z.boolean().optional(),
+  head: pullRequestRef.extend({ sha: z.string() }),
+  base: pullRequestRef,
+});
+const pullRequestHistory = z.array(pullRequestRecord);
 const commonTools = new Set([
   'skill',
   'skill_read',
@@ -83,6 +94,65 @@ type Bound = {
   binding: NonNullable<Awaited<ReturnType<typeof findSessionRunBinding>>>;
   connection: ObservabilityConfiguration['connections'][number];
 };
+type ChangeScope = { repository: string; branch: string; base: string; commit: string };
+type ReviewLease = 'reviewVerdict' | 'reviewPublication';
+type NativeVerdictResult = { verdict?: unknown; reviewedHeadSha?: unknown; reviewedAt?: unknown };
+const reviewVerificationRequired = 'Current reviewer verification is required';
+const publicationPending = 'Review publication is in progress or needs reconciliation';
+const verdictPending = 'Review verdict is in progress';
+const reviewLeaseMs = 120000;
+
+function currentReviewVerification(
+  bound: Pick<Bound, 'incident' | 'card'>,
+  bindingId: string,
+  report?: Investigation,
+): ReviewVerification | undefined {
+  const receipt = report?.reviewVerification;
+  const commands = bound.incident.application?.verificationCommands;
+  if (
+    receipt &&
+    commands?.length &&
+    receipt.attemptId === report?.reviewVerificationAttemptId &&
+    receipt.version === bound.incident.version &&
+    receipt.version === report?.version &&
+    receipt.workItemId === bound.card.id &&
+    receipt.workItemId === report?.workItemId &&
+    receipt.bindingId === bindingId &&
+    receipt.commit === report?.verification?.commit &&
+    isDeepStrictEqual(receipt.commands, commands)
+  )
+    return receipt;
+}
+
+function approvedReview(report: Investigation, receipt: ReviewVerification) {
+  return (
+    report.reviewApproval?.bindingId === receipt.bindingId &&
+    report.reviewApproval.commit === receipt.commit &&
+    report.reviewApproval.verificationAttemptId === receipt.attemptId
+  );
+}
+
+function verdictInProgress(report?: Investigation) {
+  return (report?.reviewVerdict?.leaseUntil ?? 0) > Date.now();
+}
+
+function changeScope(bound: Bound, commit: string): ChangeScope {
+  const app = bound.incident.application!;
+  const branch = bound.card.sessions.work?.branch;
+  if (!branch) throw new Error('Recorded work branch unavailable');
+  return { repository: githubRepository(app.repository), branch, base: app.branch, commit };
+}
+
+function matchesChangeScope(pr: z.infer<typeof pullRequestRecord>, scope: ChangeScope) {
+  return (
+    pr.head.sha === scope.commit &&
+    pr.head.repo?.full_name === scope.repository &&
+    pr.head.ref === scope.branch &&
+    pr.base.repo?.full_name === scope.repository &&
+    pr.base.ref === scope.base
+  );
+}
+
 export class ObservabilityGovernance {
   context?: IntegrationContext;
   engine?: FactoryBoardEngine;
@@ -144,6 +214,17 @@ export class ObservabilityGovernance {
     if (!report || report.workItemId !== bound.card.id || report.version !== bound.incident.version)
       throw new Error('Current bound investigation required');
     return report;
+  }
+  private async recheckReviewBinding(bound: Bound, requestContext?: RequestContext) {
+    const current = await this.bound(requestContext);
+    if (
+      current.binding.id !== bound.binding.id ||
+      current.card.id !== bound.card.id ||
+      current.card.stages[0] !== 'review' ||
+      current.incident.version !== bound.incident.version
+    )
+      throw new Error('Review binding or incident version changed');
+    return current;
   }
   private async evidence(bound: Bound, citation: string, status: string) {
     await this.store.updateInvestigation(bound.connection, bound.incident.id, bound.incident.version, current => ({
@@ -542,6 +623,7 @@ export class ObservabilityGovernance {
           )
             return reject('Only intake or a human refreshing superseded direct evidence starts investigation');
         } else if (request.stage === 'building') {
+          if (stage === 'review' && verdictInProgress(report)) return reject(verdictPending);
           const transition = buildTransition(card, request, report, eligibleForApproval);
           if (!transition || (transition === 'revision' && !(await this.buildAuthorized(bound))))
             return reject(
@@ -576,18 +658,24 @@ export class ObservabilityGovernance {
           )
             return reject('Verified final commit required before human review');
         } else if (request.stage === 'human-review') {
+          const receipt =
+            request.actor.type === 'agent' && currentReviewVerification(bound, request.actor.bindingId, report);
           if (
             stage !== 'review' ||
             !reported ||
             !(await this.buildAuthorized(bound)) ||
-            !report?.verification ||
-            request.actor.type !== 'agent' ||
+            !report ||
+            !receipt ||
+            verdictInProgress(report) ||
+            report.reviewPublication ||
             request.ingress.type !== 'agent' ||
             card.metadata?.selfReviewVerdict !== 'approve' ||
-            card.metadata.selfReviewedHeadSha !== report.verification.commit ||
-            report.reviewApproval?.bindingId !== request.actor.bindingId ||
-            report.changeRequest?.reviewBindingId !== request.actor.bindingId ||
-            report.changeRequest.commit !== report.verification.commit
+            card.metadata.selfReviewedHeadSha !== receipt.commit ||
+            !approvedReview(report, receipt) ||
+            report.changeRequest?.reviewBindingId !== receipt.bindingId ||
+            report.changeRequest.closed ||
+            report.changeRequest.commit !== receipt.commit ||
+            report.changeRequest.verificationAttemptId !== receipt.attemptId
           )
             return reject('Approved verified change request required before human review');
         } else if (request.stage === 'closed') {
@@ -688,15 +776,8 @@ export class ObservabilityGovernance {
                       )
                     )
                       throw new Error('Skill outside observability policy');
-                    if (name === 'factory_record_review_verdict') {
-                      const report = await this.report(current);
-                      if (
-                        !report.verification ||
-                        input.reviewedHeadSha?.toLowerCase() !== report.verification.commit.toLowerCase()
-                      )
-                        throw new Error('Review must cover the verified commit');
-                      if (input.verdict === 'approve') await this.verifyHead(current, execution, true);
-                    }
+                    if (name === 'factory_record_review_verdict')
+                      return this.recordReviewVerdict(current, input, execution, () => tool.execute!(input, execution));
                     if (name.startsWith('source_control_')) {
                       if (
                         (input.repository &&
@@ -704,89 +785,16 @@ export class ObservabilityGovernance {
                         input.workItem
                       )
                         throw new Error('Source-control target denied');
-                      await this.verifyHead(current, execution, name === 'source_control_create_change_request');
-                      if (
-                        name === 'source_control_create_change_request' &&
-                        (await this.report(current)).reviewApproval?.bindingId !== current.binding.id
-                      )
-                        throw new Error('Current review must approve this revision');
-                      if (
-                        name === 'source_control_create_change_request' &&
-                        (current.card.metadata?.selfReviewVerdict !== 'approve' ||
-                          current.card.metadata?.selfReviewedHeadSha !==
-                            (await this.report(current)).verification?.commit)
-                      )
-                        throw new Error('Native self-review must approve the tested commit');
+                      const sourceInput = {
+                        ...input,
+                        repository: githubRepository(current.incident.application!.repository),
+                      };
+                      if (name === 'source_control_create_change_request')
+                        return this.publishChange(current, execution, () => tool.execute!(sourceInput, execution));
+                      await this.verifyHead(current, execution);
+                      return tool.execute!(sourceInput, execution);
                     }
-                    const existing =
-                      name === 'source_control_create_change_request'
-                        ? (await this.report(current)).changeRequest
-                        : undefined;
-                    const result = existing
-                      ? await this.existingChange(current, existing.url, execution)
-                      : await tool.execute!(
-                          name.startsWith('source_control_')
-                            ? { ...input, repository: githubRepository(current.incident.application!.repository) }
-                            : input,
-                          execution,
-                        );
-                    if (name === 'factory_record_review_verdict') {
-                      await this.store.updateInvestigation(
-                        current.connection,
-                        current.incident.id,
-                        current.incident.version,
-                        report => {
-                          if (
-                            !report?.verification ||
-                            report.version !== current.incident.version ||
-                            report.verification.commit !== input.reviewedHeadSha?.toLowerCase()
-                          )
-                            throw new Error('Verified report changed');
-                          return {
-                            value: {
-                              ...report,
-                              reviewApproval:
-                                input.verdict === 'approve'
-                                  ? { bindingId: current.binding.id, commit: report.verification.commit }
-                                  : undefined,
-                            },
-                            result: undefined,
-                          };
-                        },
-                      );
-                    }
-                    if (name === 'source_control_create_change_request') {
-                      const head = await this.verifyHead(current, execution);
-                      const url = (result as any)?.url;
-                      if (
-                        typeof url !== 'string' ||
-                        !url.startsWith(
-                          `https://github.com/${githubRepository(current.incident.application!.repository)}/pull/`,
-                        )
-                      )
-                        throw new Error('Change request scope mismatch');
-                      await this.store.updateInvestigation(
-                        current.connection,
-                        current.incident.id,
-                        current.incident.version,
-                        report => {
-                          if (
-                            !report?.verification ||
-                            report.verification.commit !== head ||
-                            report.reviewApproval?.bindingId !== current.binding.id
-                          )
-                            throw new Error('Verified report changed');
-                          return {
-                            value: {
-                              ...report,
-                              changeRequest: { url, commit: head, reviewBindingId: current.binding.id },
-                            },
-                            result: undefined,
-                          };
-                        },
-                      );
-                    }
-                    return result;
+                    return tool.execute!(input, execution);
                   },
                 }
               : raw;
@@ -918,29 +926,308 @@ export class ObservabilityGovernance {
       throw new Error('Session checkout does not match the authorized repository');
     return { root, run, boundary };
   }
-  private async existingChange(bound: Bound, url: string, execution: ToolExecutionContext) {
+  private async changeReviewLease(bound: Bound, operation: ReviewLease, token: string, leaseUntil?: number) {
+    await this.store.updateInvestigation(bound.connection, bound.incident.id, bound.incident.version, report => {
+      const reservation = report?.[operation];
+      if (!report || reservation?.token !== token || (leaseUntil && reservation.leaseUntil <= Date.now()))
+        throw new Error('Review reservation changed');
+      return {
+        value: {
+          ...report,
+          [operation]: leaseUntil === undefined ? undefined : { ...reservation, leaseUntil },
+        },
+        result: undefined,
+      };
+    });
+  }
+  private renewReviewLease(bound: Bound, operation: ReviewLease, token: string) {
+    return setInterval(() => {
+      void this.changeReviewLease(bound, operation, token, Date.now() + reviewLeaseMs).catch(() => {});
+    }, reviewLeaseMs / 4).unref();
+  }
+  private async recordReviewVerdict(
+    bound: Bound,
+    input: { verdict: 'approve' | 'request changes'; reviewedHeadSha: string },
+    execution: ToolExecutionContext,
+    record: () => Promise<NativeVerdictResult>,
+  ) {
+    const { verdict } = input;
+    const head = input.reviewedHeadSha?.toLowerCase();
+    const approving = verdict === 'approve';
+    const previous = await this.report(bound);
+    if (!head || previous.verification?.commit !== head) throw new Error('Review must cover the verified commit');
+    if (verdictInProgress(previous)) throw new Error(verdictPending);
+    if (previous.reviewPublication) {
+      if (approving) throw new Error(publicationPending + '. Run verification to reconcile the previous publication.');
+      await this.reconcilePendingPublication(bound, execution.requestContext);
+    }
+    if (approving && (await this.verifyHead(bound, execution, true)) !== head)
+      throw new Error(reviewVerificationRequired);
+    const reviewer = await this.recheckReviewBinding(bound, execution.requestContext);
+    const token = randomUUID();
+    const receipt = await this.store.updateInvestigation(
+      reviewer.connection,
+      reviewer.incident.id,
+      reviewer.incident.version,
+      report => {
+        if (
+          report?.verification?.commit !== head ||
+          report.version !== reviewer.incident.version ||
+          report.workItemId !== reviewer.card.id
+        )
+          throw new Error('Verified report changed');
+        if (verdictInProgress(report)) throw new Error(verdictPending);
+        if (report.reviewPublication) throw new Error(publicationPending);
+        const receipt = approving ? currentReviewVerification(reviewer, reviewer.binding.id, report) : undefined;
+        if (approving && !receipt) throw new Error(reviewVerificationRequired);
+        return {
+          value: {
+            ...report,
+            reviewApproval: undefined,
+            reviewVerdict: {
+              token,
+              leaseUntil: Date.now() + reviewLeaseMs,
+              bindingId: reviewer.binding.id,
+              commit: head,
+              verificationAttemptId: receipt?.attemptId,
+            },
+          },
+          result: receipt,
+        };
+      },
+    );
+    const heartbeat = this.renewReviewLease(reviewer, 'reviewVerdict', token);
+    let completed = false;
+    try {
+      const result = await record();
+      const latest = await this.recheckReviewBinding(reviewer, execution.requestContext);
+      if (
+        result?.verdict !== verdict ||
+        result.reviewedHeadSha !== head ||
+        typeof result.reviewedAt !== 'string' ||
+        latest.card.metadata?.selfReviewVerdict !== verdict ||
+        latest.card.metadata.selfReviewedHeadSha !== head ||
+        latest.card.metadata.selfReviewedAt !== result.reviewedAt
+      )
+        throw new Error('The current native verdict does not match the recorded verdict');
+      await this.store.updateInvestigation(latest.connection, latest.incident.id, latest.incident.version, report => {
+        const pending = report?.reviewVerdict;
+        if (
+          !report ||
+          pending?.token !== token ||
+          pending.leaseUntil <= Date.now() ||
+          pending.bindingId !== latest.binding.id ||
+          pending.commit !== head ||
+          pending.verificationAttemptId !== receipt?.attemptId ||
+          report.verification?.commit !== head ||
+          report.workItemId !== latest.card.id ||
+          report.version !== latest.incident.version ||
+          report.reviewPublication
+        )
+          throw new Error('Review verdict reservation changed');
+        if (receipt && currentReviewVerification(latest, latest.binding.id, report)?.attemptId !== receipt.attemptId)
+          throw new Error(reviewVerificationRequired);
+        return {
+          value: {
+            ...report,
+            reviewVerdict: undefined,
+            reviewApproval: receipt && {
+              bindingId: receipt.bindingId,
+              commit: receipt.commit,
+              verificationAttemptId: receipt.attemptId,
+            },
+          },
+          result: undefined,
+        };
+      });
+      completed = true;
+      return result;
+    } finally {
+      clearInterval(heartbeat);
+      if (!completed) await this.changeReviewLease(reviewer, 'reviewVerdict', token).catch(() => {});
+    }
+  }
+  private async publishChange(bound: Bound, execution: ToolExecutionContext, create: () => Promise<{ url?: unknown }>) {
+    const head = await this.verifyHead(bound, execution, true);
+    const reviewer = await this.recheckReviewBinding(bound, execution.requestContext);
+    const scope = changeScope(reviewer, head);
+    const previous = await this.report(reviewer);
+    if (verdictInProgress(previous)) throw new Error(verdictPending);
+    if (previous.reviewPublication) {
+      const receipt = currentReviewVerification(reviewer, reviewer.binding.id, previous);
+      if (!receipt || receipt.commit !== head) throw new Error(reviewVerificationRequired);
+      if (!approvedReview(previous, receipt)) throw new Error('Current review must approve this revision');
+      await this.reconcilePendingPublication(reviewer, execution.requestContext);
+    }
+    const token = randomUUID();
+    const { receipt, existing } = await this.store.updateInvestigation(
+      reviewer.connection,
+      reviewer.incident.id,
+      reviewer.incident.version,
+      report => {
+        if (verdictInProgress(report)) throw new Error(verdictPending);
+        const receipt = currentReviewVerification(reviewer, reviewer.binding.id, report);
+        if (!receipt || !report || receipt.commit !== head) throw new Error(reviewVerificationRequired);
+        if (!approvedReview(report, receipt)) throw new Error('Current review must approve this revision');
+        if (
+          reviewer.card.metadata?.selfReviewVerdict !== 'approve' ||
+          reviewer.card.metadata?.selfReviewedHeadSha !== head
+        )
+          throw new Error('Native self-review must approve the tested commit');
+        if (report.reviewPublication) throw new Error(publicationPending);
+        return {
+          value: {
+            ...report,
+            reviewPublication: {
+              token,
+              leaseUntil: Date.now() + reviewLeaseMs,
+              bindingId: reviewer.binding.id,
+              verificationAttemptId: receipt.attemptId,
+              commit: head,
+              branch: scope.branch,
+              base: scope.base,
+            },
+          },
+          result: { receipt, existing: report.changeRequest },
+        };
+      },
+    );
+    // The lease transfers ownership of recovery. Even after expiry, the durable
+    // reservation pins the verification until the provider outcome is reconciled.
+    const heartbeat = this.renewReviewLease(reviewer, 'reviewPublication', token);
+    let completed = false;
+    let uncertain = false;
+    try {
+      const active = await this.recheckReviewBinding(reviewer, execution.requestContext);
+      const known = existing && (await this.readPublishedChange(active, scope, existing.url));
+      const closed = known && !known.open;
+      if (!known) {
+        await this.changeReviewLease(active, 'reviewPublication', token, Date.now() + reviewLeaseMs);
+        // A takeover can reconcile the same approved SHA if the caller loses the response.
+        uncertain = true;
+      }
+      const published = known ? { url: known.url, headSha: head, existing: true } : await create();
+      const url = published?.url;
+      if (
+        typeof url !== 'string' ||
+        !url.startsWith(`https://github.com/${githubRepository(active.incident.application!.repository)}/pull/`)
+      )
+        throw new Error('Change request scope mismatch');
+      const latestHead = await this.verifyHead(active, execution);
+      const latest = await this.recheckReviewBinding(reviewer, execution.requestContext);
+      await this.store.updateInvestigation(latest.connection, latest.incident.id, latest.incident.version, report => {
+        if (
+          report?.reviewPublication?.token !== token ||
+          latestHead !== head ||
+          currentReviewVerification(latest, latest.binding.id, report)?.attemptId !== receipt.attemptId ||
+          !approvedReview(report, receipt) ||
+          latest.card.metadata?.selfReviewVerdict !== 'approve' ||
+          latest.card.metadata.selfReviewedHeadSha !== head
+        )
+          throw new Error('Verified report changed');
+        return {
+          value: {
+            ...report,
+            reviewPublication: undefined,
+            changeRequest: closed
+              ? { url, commit: head, closed: true }
+              : { url, commit: head, reviewBindingId: receipt.bindingId, verificationAttemptId: receipt.attemptId },
+          },
+          result: undefined,
+        };
+      });
+      completed = true;
+      if (closed) throw new Error('The verified change request is closed or merged');
+      return published;
+    } finally {
+      clearInterval(heartbeat);
+      // Release ownership for retry. Preserve the pending write until a retry checks the provider.
+      if (!completed)
+        await this.changeReviewLease(reviewer, 'reviewPublication', token, uncertain ? 0 : undefined).catch(() => {});
+    }
+  }
+  private async reconcilePendingPublication(bound: Bound, requestContext?: RequestContext) {
+    const report = await this.report(bound);
+    const pending = report.reviewPublication;
+    if (!pending) return;
+    const scope = changeScope(bound, pending.commit);
+    const receipt = currentReviewVerification(bound, pending.bindingId, report);
+    if (
+      pending.leaseUntil > Date.now() ||
+      receipt?.attemptId !== pending.verificationAttemptId ||
+      receipt.commit !== pending.commit ||
+      scope.branch !== pending.branch ||
+      scope.base !== pending.base
+    )
+      throw new Error(publicationPending);
+    const confirmed = report.changeRequest
+      ? await this.readPublishedChange(bound, scope, report.changeRequest.url)
+      : await this.findPublishedChange(bound, scope);
+    const reviewer = await this.recheckReviewBinding(bound, requestContext);
+    await this.store.updateInvestigation(
+      reviewer.connection,
+      reviewer.incident.id,
+      reviewer.incident.version,
+      current => {
+        if (
+          current?.reviewPublication?.token !== pending.token ||
+          current.reviewPublication.leaseUntil > Date.now() ||
+          currentReviewVerification(reviewer, pending.bindingId, current)?.attemptId !== receipt.attemptId ||
+          reviewer.card.sessions.work?.branch !== pending.branch ||
+          reviewer.incident.application?.branch !== pending.base
+        )
+          throw new Error('Publication reservation changed');
+        // A readback preserves the provider result without authorizing handoff.
+        return {
+          value: {
+            ...current,
+            reviewPublication: undefined,
+            changeRequest: confirmed
+              ? { url: confirmed.url, commit: scope.commit, ...(confirmed.open ? {} : { closed: true }) }
+              : current.changeRequest,
+          },
+          result: undefined,
+        };
+      },
+    );
+  }
+  private async findPublishedChange(bound: Bound, scope: ChangeScope) {
     const app = bound.incident.application!;
-    const repo = githubRepository(app.repository);
-    const prefix = 'https://github.com/' + repo + '/pull/';
+    const { repository, branch, base } = scope;
+    const pageSize = 10;
+    const query = new URLSearchParams({
+      head: repository.split('/')[0] + ':' + branch,
+      base,
+      state: 'all',
+      per_page: String(pageSize),
+    });
+    const access = await repositoryAccess(this.context!, this.github, app);
+    let url: string | undefined;
+    for (let page = 1; page <= 10; page++) {
+      query.set('page', String(page));
+      const response = await githubRequest(access, '/repos/' + repository + '/pulls?' + query);
+      const history = pullRequestHistory.safeParse(response);
+      if (!history.success || history.data.length > pageSize) throw new Error('Change request history unavailable');
+      for (const pr of history.data) {
+        if (!matchesChangeScope(pr, scope)) continue;
+        if (url) throw new Error('Change request history is ambiguous');
+        url = pr.html_url;
+      }
+      if (history.data.length < pageSize) return url ? await this.readPublishedChange(bound, scope, url) : undefined;
+    }
+    throw new Error('Change request history exceeds the recovery limit');
+  }
+  private async readPublishedChange(bound: Bound, scope: ChangeScope, url: string) {
+    const app = bound.incident.application!;
+    const prefix = 'https://github.com/' + scope.repository + '/pull/';
     const number = url.startsWith(prefix) ? url.slice(prefix.length) : '';
     if (!/^[1-9][0-9]*$/.test(number)) throw new Error('Recorded change request scope mismatch');
     const token = await repositoryAccess(this.context!, this.github, app);
-    const pr = await githubRequest(token, '/repos/' + repo + '/pulls/' + number);
-    const head = await this.verifyHead(bound, execution);
-    const branch = bound.card.sessions.work?.branch;
-    if (
-      !branch ||
-      pr.html_url !== url ||
-      pr.state !== 'open' ||
-      pr.merged ||
-      pr.head?.sha !== head ||
-      pr.head?.repo?.full_name !== repo ||
-      pr.head.ref !== branch ||
-      pr.base?.repo?.full_name !== repo ||
-      pr.base.ref !== app.branch
-    )
-      throw new Error('The open change request must match the verified branch, base and commit');
-    return { url, headSha: head, existing: true };
+    const response = await githubRequest(token, '/repos/' + scope.repository + '/pulls/' + number);
+    const pr = pullRequestRecord.safeParse(response);
+    if (!pr.success || pr.data.html_url !== url || !matchesChangeScope(pr.data, scope))
+      throw new Error('The change request must match the verified branch, base and commit');
+    return { url, open: pr.data.state === 'open' && !pr.data.merged };
   }
   private async verifyHead(bound: Bound, execution: ToolExecutionContext, requireComparison = false) {
     if (!(await this.buildAuthorized(bound))) throw new Error('Human build authorization required');
@@ -1227,26 +1514,82 @@ export class ObservabilityGovernance {
       observability_verify: createTool({
         id: 'observability_verify',
         description:
-          'Run the operator-configured checks on the final clean commit, retain the tested SHA, then permit native branch/PR publication for human review.',
+          'Run and record the operator-configured checks on the final clean commit. Building verification permits push. Review verification permits approval of the tested SHA.',
         inputSchema: empty,
         execute: async (_, execution) => {
           const bound = await resolve(execution, 'observability_verify');
           if (!(await this.buildAuthorized(bound))) throw new Error('Human build authorization required');
-          const review = bound.card.stages[0] === 'review';
-          const reviewedHead = review ? await this.verifyHead(bound, execution) : undefined;
-          const commands = bound.incident.application!.verificationCommands || [];
+          const attemptId = bound.card.stages[0] === 'review' ? randomUUID() : undefined;
+          const commands = structuredClone(bound.incident.application!.verificationCommands || []);
+          if (attemptId) await this.reconcilePendingPublication(bound, execution.requestContext || requestContext);
+          // Make the latest attempt durable before touching the checkout. Any failure or interruption
+          // leaves the previous receipt readable, but publication only accepts the latest attempt.
+          const reviewedHead = attemptId
+            ? await this.store.updateInvestigation(
+                bound.connection,
+                bound.incident.id,
+                bound.incident.version,
+                report => {
+                  if (
+                    !report?.verification ||
+                    report.version !== bound.incident.version ||
+                    report.workItemId !== bound.card.id
+                  )
+                    throw new Error('Current bound Building verification required');
+                  if (verdictInProgress(report)) throw new Error(verdictPending);
+                  if (report.reviewPublication) throw new Error(publicationPending);
+                  return {
+                    value: { ...report, reviewVerificationAttemptId: attemptId },
+                    result: report.verification.commit,
+                  };
+                },
+              )
+            : undefined;
           if (!commands.length) throw new Error('Operator verification commands are required');
           const { run } = await this.sandbox(bound, execution);
           const head = await run('git', ['rev-parse', 'HEAD']);
-          if (await run('git', ['status', '--porcelain']))
+          if (await run('git', ['status', '--porcelain'])) {
+            if (attemptId) throw new Error('Verify the final clean commit before publishing');
             throw new Error('Commit the final change before verification');
-          if (review && head !== reviewedHead) throw new Error('Review must check the verified commit');
+          }
+          if (attemptId && head !== reviewedHead) throw new Error('Review must check the verified commit');
           for (const command of commands) await run(command.command, command.args, true, [], true);
           if (head !== (await run('git', ['rev-parse', 'HEAD'])) || (await run('git', ['status', '--porcelain'])))
             throw new Error('Verification changed the tested checkout');
-          await this.comparisonFor(bound, head, run, review ? 'review' : 'building');
-          if (review) {
+          await this.comparisonFor(bound, head, run, attemptId ? 'review' : 'building');
+          if (attemptId) {
             if (head !== (await this.verifyHead(bound, execution))) throw new Error('Reviewed commit changed');
+            const reviewer = await this.recheckReviewBinding(bound, execution.requestContext || requestContext);
+            await this.store.updateInvestigation(
+              reviewer.connection,
+              reviewer.incident.id,
+              reviewer.incident.version,
+              report => {
+                if (
+                  report?.reviewVerificationAttemptId !== attemptId ||
+                  report.version !== reviewer.incident.version ||
+                  report.workItemId !== reviewer.card.id ||
+                  report.verification?.commit !== head ||
+                  !isDeepStrictEqual(commands, reviewer.incident.application?.verificationCommands)
+                )
+                  throw new Error('Review verification attempt changed');
+                return {
+                  value: {
+                    ...report,
+                    reviewVerification: {
+                      attemptId,
+                      version: reviewer.incident.version,
+                      workItemId: reviewer.card.id,
+                      bindingId: reviewer.binding.id,
+                      commit: head,
+                      commands,
+                      verifiedAt: new Date().toISOString(),
+                    },
+                  },
+                  result: undefined,
+                };
+              },
+            );
             return { verified: true, commit: head, next: 'Review this commit and record the native verdict.' };
           }
           await this.store.updateInvestigation(bound.connection, bound.incident.id, bound.incident.version, current => {

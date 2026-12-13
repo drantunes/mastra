@@ -26,6 +26,7 @@ import type {
 } from '@mastra/factory';
 import { CustomProvidersStorage } from '@mastra/factory/storage/domains/custom-providers/base';
 import { createFactoryOutcomeTools } from '@mastra/factory/rules/tools';
+import { findSessionRunBinding } from '@mastra/factory/rules/binding-context';
 import { createSourceControlTools } from '@mastra/factory/session/source-control-tools';
 import { AuditDomain } from '@mastra/factory/storage/domains/audit/domain';
 import type { AuditStorage } from '@mastra/factory/storage/domains/audit/base';
@@ -261,6 +262,7 @@ export async function investigationRuntime(
   let integration = new ObservabilityIntegration(config, storage, env, adapters, github);
   let boardContext: FactoryBoardEngineContext;
   let reopenedStorage: typeof storage | undefined;
+  const concurrentStores: (typeof storage)[] = [];
   await integration.prepare();
   const factory = new MastraFactory({
     storage,
@@ -562,6 +564,11 @@ export async function investigationRuntime(
         branch,
         baseBranch: 'main',
       });
+    return connectBound(requestContext);
+  }
+  async function connectBound(requestContext: RequestContext) {
+    const binding = await findSessionRunBinding(requestContext, ctx.runtime!.workItems);
+    assert.ok(binding);
     const audit = new AuditDomain({
       auth: ctx.auth,
       audit: storage.getDomain<AuditStorage>('audit'),
@@ -589,7 +596,7 @@ export async function investigationRuntime(
     } as any)) as any;
     const tools = processed.tools as Record<string, any>;
     return {
-      binding: result.binding,
+      binding,
       requestContext,
       tools,
       call: (name: string, input: unknown, extra = {}) => {
@@ -691,12 +698,14 @@ export async function investigationRuntime(
     admit,
     deliver,
     bind,
+    connectBound,
     startDispatcher,
     approveRuns,
     completeInvokedPhase,
     move,
-    async restartObservability() {
-      await reopenedStorage?.close();
+    async restartObservability({ keepPrevious = false } = {}) {
+      if (reopenedStorage && keepPrevious) concurrentStores.push(reopenedStorage);
+      else await reopenedStorage?.close();
       reopenedStorage = createFactoryStorage(storageConfig);
       const replacement = new ObservabilityIntegration(config, reopenedStorage, env, adapters, github);
       await replacement.prepare();
@@ -708,6 +717,7 @@ export async function investigationRuntime(
       await closeReceiver();
       await factory.shutdown();
       await reopenedStorage?.close();
+      await Promise.all(concurrentStores.map(store => store.close()));
       await storage.close();
     },
   };

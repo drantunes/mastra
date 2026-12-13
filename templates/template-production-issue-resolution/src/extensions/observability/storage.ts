@@ -138,6 +138,15 @@ export type Handoff = {
   reason?: string;
   investigationStarted?: boolean;
 };
+export type ReviewVerification = {
+  attemptId: string;
+  version: number;
+  workItemId: string;
+  bindingId: string;
+  commit: string;
+  commands: NonNullable<Application['verificationCommands']>;
+  verifiedAt: string;
+};
 export type Investigation = {
   incidentId: string;
   workItemId: string;
@@ -161,8 +170,32 @@ export type Investigation = {
   comparisonTarget?: string;
   comparisonBase?: string;
   verification?: { bindingId: string; commit: string; commands: string[] };
-  reviewApproval?: { bindingId: string; commit: string };
-  changeRequest?: { url: string; commit: string; reviewBindingId?: string };
+  reviewVerificationAttemptId?: string;
+  reviewVerification?: ReviewVerification;
+  reviewApproval?: { bindingId: string; commit: string; verificationAttemptId?: string };
+  reviewVerdict?: {
+    token: string;
+    leaseUntil: number;
+    bindingId: string;
+    commit: string;
+    verificationAttemptId?: string;
+  };
+  reviewPublication?: {
+    token: string;
+    leaseUntil: number;
+    bindingId: string;
+    verificationAttemptId: string;
+    commit: string;
+    branch: string;
+    base: string;
+  };
+  changeRequest?: {
+    url: string;
+    commit: string;
+    closed?: true;
+    reviewBindingId?: string;
+    verificationAttemptId?: string;
+  };
 };
 type Row<T> = Record<string, unknown> & { id: string; connection: string; data: T };
 type LegacyBuildApproval = { cardId: string; userId: string; transitionId: string; version: number };

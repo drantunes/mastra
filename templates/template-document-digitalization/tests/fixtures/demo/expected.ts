@@ -1,6 +1,6 @@
 import type { JsonObject, ValidationIssue } from '../../../src/core/contracts.ts';
 
-type LabeledExample = {
+export type LabeledExample = {
   pipeline: 'agreements' | 'purchase-orders';
   disposition: 'pass' | 'review';
   values: JsonObject;

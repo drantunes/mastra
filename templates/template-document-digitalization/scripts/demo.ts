@@ -15,6 +15,7 @@ import { migrateRegistry } from '../src/mastra/storage/migrations.ts';
 import { SqlDocumentRegistry, type RevisionIdentity } from '../src/mastra/storage/registry.ts';
 import { createDocumentWorkflows, DOCUMENT_WORKFLOW_ID, SCAN_WORKFLOW_ID } from '../src/mastra/workflows/index.ts';
 import { createDemoProvider } from '../tests/fixtures/demo/provider.ts';
+import { reportDemoQuality } from './demo-quality.ts';
 
 const agreementFiles = ['harbor-maintenance-agreement.pdf', 'orchard-service-agreement.pdf', 'summit-scan.png'];
 const orderFiles = ['northstar-purchase-order.pdf'];
@@ -28,7 +29,7 @@ async function copyExample(name: string, folder: string) {
   );
 }
 
-export async function runDemo(workspace: string, env: NodeJS.ProcessEnv) {
+export async function runDemo(workspace: string, env: NodeJS.ProcessEnv, fixture = createDemoProvider()) {
   const agreementFolder = join(workspace, 'agreements');
   const orderFolder = join(workspace, 'orders');
   await Promise.all([mkdir(agreementFolder), mkdir(orderFolder)]);
@@ -37,12 +38,19 @@ export async function runDemo(workspace: string, env: NodeJS.ProcessEnv) {
     ...orderFiles.map(name => copyExample(name, orderFolder)),
   ]);
 
-  const { provider, submitted } = createDemoProvider();
+  const { provider, submitted } = fixture;
+  const archive = join(workspace, 'exports');
   const configuration = createDemoConfiguration({
-    agreements: new LocalFolderSource('agreement-folder', agreementFolder),
-    orders: new LocalFolderSource('order-folder', orderFolder),
-    provider,
-    destination: new LocalJsonDestination('demo-archive', join(workspace, 'exports')),
+    agreements: {
+      source: new LocalFolderSource('agreement-folder', agreementFolder),
+      provider,
+      destination: new LocalJsonDestination('demo-archive', archive),
+    },
+    orders: {
+      source: new LocalFolderSource('order-folder', orderFolder),
+      provider,
+      destination: new LocalJsonDestination('order-archive', archive),
+    },
   });
   const pipelines = registerPipelines(configuration);
   const database = openDatabase(env);
@@ -112,6 +120,7 @@ export async function runDemo(workspace: string, env: NodeJS.ProcessEnv) {
           return {
             revision,
             attempt,
+            receipt: await registry.findReceipt(revision.id, pipeline.destination.id),
             ...evaluateDemoRecord(pipeline, { values: attempt.values, evidence: attempt.evidence }),
           };
         }),
@@ -139,6 +148,7 @@ export async function runDemo(workspace: string, env: NodeJS.ProcessEnv) {
       duplicate,
       duplicateAttempt,
       submitted,
+      quality: reportDemoQuality(originals),
     };
   } finally {
     await close();
@@ -177,6 +187,7 @@ if (import.meta.main) {
           file: result.duplicate.fileId,
           canonicalRevisionId: result.duplicate.canonicalRevisionId,
         },
+        quality: result.quality,
       },
       null,
       2,

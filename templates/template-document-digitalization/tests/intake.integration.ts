@@ -915,10 +915,11 @@ journey('persists_nested_citations_and_missing_scores', async ({ root, env }) =>
   const citation = {
     bbox: { page: 1, original_page: 3, left: 0, top: 0.4, width: 0.2, height: 0.02 },
     content: 'private-citation-excerpt',
+    parentBlock: { type: 'Text', content: 'private-parent-context private-citation-excerpt' },
     confidence: 'low',
     granular_confidence: { extract_confidence: 0, parse_confidence: 0.3 },
   };
-  const noScore = { ...citation, bbox: { ...citation.bbox, page: 2 }, granular_confidence: {} };
+  const noScore = { ...citation, bbox: { ...citation.bbox, page: 2 }, parentBlock: null, granular_confidence: {} };
   const response = extraction('job-private-reference', {
     'tax/amount~net': { value: 0, citations: [citation] },
     lines: [
@@ -1004,6 +1005,7 @@ journey('persists_nested_citations_and_missing_scores', async ({ root, env }) =>
           root,
           'private-raw-marker',
           'private-citation-excerpt',
+          'private-parent-context',
           'private-extracted-label',
           'job-private-reference',
           'reducto-test-key',

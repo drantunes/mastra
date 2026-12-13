@@ -145,7 +145,7 @@ function hasField(schema: JsonObject, field: string) {
   return properties !== null && typeof properties === 'object' && field in properties;
 }
 
-export function createDemoProvider() {
+export function createDemoProvider(transform?: (marker: string, result: ExtractionResult) => ExtractionResult) {
   const submitted: string[] = [];
   const provider: ExtractionProvider = {
     id: 'demo-fixtures',
@@ -167,7 +167,8 @@ export function createDemoProvider() {
       submitted.push(fixture.marker);
       const providerJobId = `demo-${fixture.marker}`;
       await execution?.recordJobId(providerJobId);
-      return { ...fixture.result, providerJobId };
+      const result = transform ? transform(fixture.marker, fixture.result) : fixture.result;
+      return { ...result, providerJobId };
     },
   };
   return { provider, submitted };

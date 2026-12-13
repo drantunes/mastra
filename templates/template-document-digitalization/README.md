@@ -13,7 +13,7 @@ Different document types often use the same processing steps. Keeping each profi
 - For PostgreSQL or Neon, set `DATABASE_URL` to the connection string. Mastra Platform requires a managed database. Set `DATABASE_PROVIDER` to `turso`, `postgres`, or `neon` to select the connection explicitly.
 - Set `REDUCTO_API_KEY` when configuring a Reducto pipeline. [Reducto API key setup](https://docs.reducto.ai/quickstart).
 - Generate a bearer token for each local operator and set `DOCUMENT_OPERATOR_TOKENS` to enable manual scans and review. [Operator setup](docs/local-intake.md#configure-operator-access)
-- Leave `OPENAI_API_KEY` and `SENTRY_DSN` blank when starting the base runtime.
+- Leave `OPENAI_API_KEY` blank when starting the base runtime.
 
 ## Quickstart 🚀
 
@@ -27,7 +27,7 @@ Different document types often use the same processing steps. Keeping each profi
 
 ## Try it out
 
-- Run `npm run demo` to process agreements and a purchase order locally. Open a published record and compare it with the document held for review. [Offline demo guide](docs/offline-demo.md)
+- Run `npm run demo` to process agreements and a purchase order locally. Compare a published record with the document held for review and read the aggregate quality report. [Offline demo guide](docs/offline-demo.md)
 - Configure a local folder and correct a flagged field. Read the same revision again to see the original provider evidence and the reviewer’s changes. [Review a revision](docs/local-intake.md#review-a-revision)
 - Set a different absolute `MASTRA_STORAGE_URL` and run setup to initialize a separate local registry. To run the built server with that registry, set `DATABASE_PROVIDER=local` and `DOCUMENT_AUTH_MODE=local`, run `npm run build`, then run `npm start`.
 - Set `DATABASE_PROVIDER=postgres` and `DATABASE_URL` in `.env` and rerun setup. The setup output identifies the selected driver.
@@ -35,7 +35,7 @@ Different document types often use the same processing steps. Keeping each profi
 ## Customization
 
 - Ask your coding agent to plan a profile for a document you process. For example, “Define a maintenance report profile with a ticket number and equipment serial number. Explore the configuration contracts and propose a plan before making changes.”
-- Register your document schema and adapters in `src/config/pipelines.ts`. The Reducto provider checks extraction schema compatibility at startup. [Private Google Drive and Sheets configuration](docs/google-intake.md)
+- Register your document schema and adapters in `src/config/pipelines.ts`. The Reducto provider checks extraction schema compatibility at startup. To exercise private intake, authorized review, and restart recovery, configure the hosted agreement profile. [Private Google Drive and Sheets configuration](docs/google-intake.md) · [Managed agreement demo](docs/managed-demo.md)
 
 ## About Mastra templates
 

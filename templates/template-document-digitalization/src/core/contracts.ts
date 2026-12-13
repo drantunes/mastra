@@ -47,6 +47,8 @@ export interface FieldEvidence {
   readonly originalPage?: number;
   readonly bounds?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
   readonly text?: string;
+  /** Selected surrounding evidence. The citation coordinates apply to text. */
+  readonly context?: string;
   readonly confidence?: { readonly label?: string; readonly score: number | null };
 }
 

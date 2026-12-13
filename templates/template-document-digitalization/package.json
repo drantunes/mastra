@@ -15,7 +15,8 @@
     "start": "mastra start",
     "test": "npm run test:unit && npm run test:integration",
     "test:unit": "node --test tests/*.test.ts",
-    "test:integration": "node --test tests/*.integration.ts",
+    "test:integration": "node --test --test-concurrency=1 tests/*.integration.ts",
+    "test:live": "node scripts/test-live.ts",
     "typecheck": "tsc --noEmit",
     "format": "oxfmt .",
     "format:check": "oxfmt --check ."

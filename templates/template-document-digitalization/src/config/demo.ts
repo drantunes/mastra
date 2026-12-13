@@ -6,7 +6,9 @@ import type {
   DocumentSource,
   DocumentValidator,
   ExtractionProvider,
+  ExtractionResult,
   FieldEvidence,
+  JsonObject,
   PipelineDefinition,
   ResolvedPipeline,
   ValidationIssue,
@@ -31,6 +33,78 @@ const agreementSchema = z.strictObject({
   currency: z.enum(['USD']),
   renewalTerms: nonempty,
 });
+
+const agreementExtractionSchema = z.toJSONSchema(
+  agreementSchema.extend({
+    effectiveDate: date
+      .nullable()
+      .describe(
+        'The ISO effective date established unconditionally by the agreement. Return null if multiple operative dates conflict or the only effective date is expressly subject to confirmation. A signature date, draft, or withdrawn date never establishes an effective date.',
+      ),
+    effectiveDateOccurrences: z
+      .array(
+        z.strictObject({
+          passage: z
+            .string()
+            .describe(
+              'Quote the exact source clause with its effective date or commencement label and printed date. Cite this individual occurrence.',
+            ),
+        }),
+      )
+      .describe(
+        'Enumerate every distinct original passage stating an operative or conditional effective date or commencement. Search the full document. Keep separate conflicting passages from separate locations, even if one seems secondary. Exclude expiration, signatures, and explicitly withdrawn drafts. Cite each original occurrence independently.',
+      ),
+  }),
+  { io: 'input' },
+) as JsonObject;
+
+export function createAgreementExtractionProvider(provider: ExtractionProvider): ExtractionProvider {
+  const retrieve = provider.retrieve?.bind(provider);
+  return {
+    id: provider.id,
+    checkExtractionSchema: () => provider.checkExtractionSchema(agreementExtractionSchema),
+    async extract(content, _schema, execution) {
+      return associateEffectiveDateOccurrences(await provider.extract(content, agreementExtractionSchema, execution));
+    },
+    ...(retrieve && {
+      async retrieve(jobId, signal) {
+        const result = await retrieve(jobId, signal);
+        return result && associateEffectiveDateOccurrences(result);
+      },
+    }),
+  };
+}
+
+const dateOccurrences = z.array(z.object({ passage: z.string().trim().min(1) }));
+
+function associateEffectiveDateOccurrences(result: ExtractionResult): ExtractionResult {
+  const { effectiveDateOccurrences, ...values } = result.values;
+  const parsed = dateOccurrences.safeParse(effectiveDateOccurrences);
+  const occurrences = parsed.data?.map((_, index) =>
+    (result.evidence[`/effectiveDateOccurrences/${index}/passage`] ?? []).filter(
+      ({ page, bounds, text }) => page > 0 && bounds && text?.trim(),
+    ),
+  );
+  const evidence = { ...result.evidence };
+  const scalarCitations = evidence['/effectiveDate'];
+  if (scalarCitations?.length) evidence['/effectiveDateScalar'] = scalarCitations;
+
+  // Only independently cited occurrences establish effective-date evidence for delivery.
+  evidence['/effectiveDate'] = occurrences?.every(citations => citations.length > 0)
+    ? [
+        ...new Map(
+          occurrences
+            .flat()
+            .map(citation => [
+              JSON.stringify([citation.page, citation.originalPage, citation.bounds, citation.text]),
+              citation,
+            ]),
+        ).values(),
+      ]
+    : [];
+
+  return { ...result, values, evidence };
+}
 
 const orderSchema = z.strictObject({
   orderId: nonempty,
@@ -58,42 +132,44 @@ const orderSchema = z.strictObject({
 const agreement = { id: 'service-agreement', version: 'v1', schema: agreementSchema } as const;
 const order = { id: 'purchase-order', version: 'v1', schema: orderSchema } as const;
 
+interface DemoProfile {
+  readonly source: DocumentSource;
+  readonly provider: ExtractionProvider;
+  readonly destination: DocumentDestination;
+}
+
 export function createDemoConfiguration({
   agreements,
   orders,
-  provider,
-  destination,
 }: {
-  agreements: DocumentSource;
-  orders: DocumentSource;
-  provider: ExtractionProvider;
-  destination: DocumentDestination;
+  readonly agreements?: DemoProfile;
+  readonly orders?: DemoProfile;
 }): DocumentConfiguration {
-  const pipeline = (
-    id: string,
-    documentType: PipelineDefinition['documentType'],
-    source: DocumentSource,
-    validator: DocumentValidator,
-  ): PipelineDefinition => ({
-    id,
-    enabled: true,
-    source: source.id,
-    documentType,
-    provider: provider.id,
-    validators: [validator.id],
-    destination: destination.id,
-    limits: { maxBytes: 1_000_000, maxConcurrentRuns: 4 },
-  });
+  const profiles = [
+    ...(agreements
+      ? [{ ...agreements, id: 'agreements', documentType: agreement, validator: agreementValidator }]
+      : []),
+    ...(orders ? [{ ...orders, id: 'purchase-orders', documentType: order, validator: orderValidator }] : []),
+  ];
+  const pipelines: PipelineDefinition[] = profiles.map(
+    ({ id, documentType, source, provider, validator, destination }) => ({
+      id,
+      enabled: true,
+      source: source.id,
+      documentType,
+      provider: provider.id,
+      validators: [validator.id],
+      destination: destination.id,
+      limits: { maxBytes: 1_000_000, maxConcurrentRuns: 4 },
+    }),
+  );
   return {
-    documentTypes: [agreement, order],
-    sources: [agreements, orders],
-    providers: [provider],
-    validators: [agreementValidator, orderValidator],
-    destinations: [destination],
-    pipelines: [
-      pipeline('agreements', agreement, agreements, agreementValidator),
-      pipeline('purchase-orders', order, orders, orderValidator),
-    ],
+    documentTypes: profiles.map(profile => profile.documentType),
+    sources: [...new Set(profiles.map(profile => profile.source))],
+    providers: [...new Set(profiles.map(profile => profile.provider))],
+    validators: profiles.map(profile => profile.validator),
+    destinations: [...new Set(profiles.map(profile => profile.destination))],
+    pipelines,
   };
 }
 
@@ -123,12 +199,70 @@ function missingCitations(evidence: DocumentEvidence, paths: readonly string[]):
     .map(path => blocker('citation_required', path));
 }
 
-function citedDates(citations: readonly FieldEvidence[], labeledDate: RegExp): Set<string> {
-  return new Set(
-    citations.flatMap(({ page, text }) =>
-      page > 0 && text ? Array.from(text.matchAll(labeledDate), match => match[1]) : [],
-    ),
-  );
+function citationText(text: string): string {
+  return text
+    .replace(/<\/?(?:table|tr)\b[^<>]*>/gi, '|')
+    .replace(/<\/?(?:br|div|p|td|th)\b[^<>]*>|&nbsp;|&#160;|&#x0*a0;/gi, ' ')
+    .replace(/<\/?(?:b|strong|i|em|span)\b[^<>]*>/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+export function selectAgreementCitationContext(path: string, text: string, parentBlock: string): string | undefined {
+  const labeledDate =
+    path === '/signatureDate'
+      ? signatureDateCitation
+      : /^\/effectiveDateOccurrences\/\d+\/passage$/.test(path)
+        ? effectiveDateCitation
+        : undefined;
+  if (!labeledDate) return undefined;
+
+  const passage = citationText(text);
+  const block = citationText(parentBlock);
+  const matched = anchoredDateMatches(passage, block, labeledDate);
+  if (!matched) return undefined;
+  const directDates = new Set(Array.from(passage.matchAll(labeledDate), match => match[1]));
+  if (matched.matches.every(match => directDates.has(match[1]))) return undefined;
+
+  const { start, anchor, matches } = matched;
+  const excerpt = block.slice(Math.min(anchor.index, start), start) + passage;
+  const included = new Set(Array.from(excerpt.matchAll(labeledDate), match => match[1]));
+  const otherDates = new Map(matches.filter(match => !included.has(match[1])).map(match => [match[1], match[0]]));
+  return [excerpt, ...otherDates.values()].join(' | ');
+}
+
+function anchoredDateMatches(passage: string, block: string, labeledDate: RegExp) {
+  if (!passage) return undefined;
+  const start = block.indexOf(passage);
+  if (start === -1 || block.indexOf(passage, start + 1) !== -1) return undefined;
+
+  const end = start + passage.length;
+  const matches = Array.from(block.matchAll(labeledDate));
+  const anchor = matches.find(match => {
+    const dateEnd = match.index + match[0].length;
+    return dateEnd - match[1].length >= start && dateEnd <= end;
+  });
+  return anchor ? { start, anchor, matches } : undefined;
+}
+
+function associatedDates({ page, text, context }: FieldEvidence, labeledDate: RegExp): string[] {
+  if (!(page > 0) || !text?.trim()) return [];
+  const passage = citationText(text);
+  const direct = Array.from(passage.matchAll(labeledDate), match => match[1]);
+  if (!context || !passage) return direct;
+
+  const anchored = anchoredDateMatches(passage, citationText(context), labeledDate);
+  // A second labeled date in the anchored block is a conflict even if the provider quoted only one.
+  return anchored ? anchored.matches.map(match => match[1]) : direct;
+}
+
+function citedDates(citations: readonly FieldEvidence[], labeledDate: RegExp) {
+  const passages = citations.map(citation => associatedDates(citation, labeledDate));
+  return {
+    dates: new Set(passages.flat()),
+    complete: passages.length > 0 && passages.every(dates => dates.length > 0),
+  };
 }
 
 const agreementValidator: DocumentValidator = {
@@ -144,16 +278,24 @@ const agreementValidator: DocumentValidator = {
     for (const [key, value] of Object.entries({ effectiveDate, expirationDate, signatureDate })) {
       if (value !== null && !calendarDate.safeParse(value).success) issues.push(blocker('invalid_date', `/${key}`));
     }
-    const effectiveDates = citedDates(evidence['/effectiveDate'] ?? [], effectiveDateCitation);
-    const signatureDates = citedDates(evidence['/signatureDate'] ?? [], signatureDateCitation);
+    const { dates: effectiveDates, complete: effectiveEvidenceComplete } = citedDates(
+      evidence['/effectiveDate'] ?? [],
+      effectiveDateCitation,
+    );
+    const { dates: signatureDates, complete: signatureEvidenceComplete } = citedDates(
+      evidence['/signatureDate'] ?? [],
+      signatureDateCitation,
+    );
     if (effectiveDates.size > 1) {
       issues.push(blocker('effective_date_ambiguous', '/effectiveDate'));
     } else if (effectiveDate === null) {
       issues.push(blocker('effective_date_required', '/effectiveDate'));
-    } else if (!effectiveDates.has(effectiveDate)) {
+    } else if (!effectiveEvidenceComplete || !effectiveDates.has(effectiveDate)) {
       issues.push(blocker('effective_date_citation_mismatch', '/effectiveDate', ['/effectiveDate', '/signatureDate']));
     }
-    if (!signatureDates.has(signatureDate)) {
+    if (signatureDates.size > 1) {
+      issues.push(blocker('signature_date_ambiguous', '/signatureDate'));
+    } else if (!signatureEvidenceComplete || !signatureDates.has(signatureDate)) {
       issues.push(blocker('signature_date_citation_mismatch', '/signatureDate'));
     }
     return issues;

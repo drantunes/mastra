@@ -33,6 +33,7 @@ const citationSchema = z.object({
     height: unitRange,
   }),
   content: z.string().nullish(),
+  parentBlock: z.object({ content: z.string().nullish() }).nullish(),
   confidence: z.enum(['high', 'low']).nullish(),
   granular_confidence: z.object({ extract_confidence: unitRange.nullish() }).nullish(),
 });
@@ -45,31 +46,41 @@ const envelopeSchema = z.object({
     .nullish(),
 });
 
+type CitationContextSelector = (path: string, passage: string, parentBlock: string) => string | undefined;
+
 export class ReductoProvider implements ExtractionProvider {
   readonly id: string;
   readonly checkExtractionSchema = checkReductoExtractionSchema;
   private readonly client: Reducto;
   private readonly timeoutMs: number;
+  private readonly selectCitationContext?: CitationContextSelector;
 
-  constructor(id: string, options: Pick<ClientOptions, 'apiKey' | 'baseURL' | 'timeout'>) {
+  constructor(
+    id: string,
+    options: Pick<ClientOptions, 'apiKey' | 'baseURL' | 'timeout'> & {
+      readonly selectCitationContext?: CitationContextSelector;
+    },
+  ) {
+    const { selectCitationContext, ...clientOptions } = options;
     this.id = id;
-    this.timeoutMs = options.timeout ?? 120_000;
+    this.selectCitationContext = selectCitationContext;
+    this.timeoutMs = clientOptions.timeout ?? 120_000;
     if (!Number.isInteger(this.timeoutMs) || this.timeoutMs < 1 || this.timeoutMs > 2_147_483_647) {
       throw new Error('The Reducto timeout must be a positive duration in milliseconds supported by Node.');
     }
     this.client = new Reducto({
       baseURL: 'https://platform.reducto.ai',
-      ...options,
+      ...clientOptions,
       timeout: this.timeoutMs,
       maxRetries: 0,
       fetch: fetchWithoutRedirects,
     });
   }
 
-  static fromEnvironment(id = 'reducto'): ReductoProvider {
+  static fromEnvironment(id = 'reducto', selectCitationContext?: CitationContextSelector): ReductoProvider {
     const apiKey = process.env.REDUCTO_API_KEY?.trim();
     if (!apiKey) throw new Error('Configure REDUCTO_API_KEY to enable Reducto extraction.');
-    return new ReductoProvider(id, { apiKey });
+    return new ReductoProvider(id, { apiKey, selectCitationContext });
   }
 
   async extract(
@@ -122,7 +133,7 @@ export class ReductoProvider implements ExtractionProvider {
 
     const job = jobReference.safeParse(isObject(response) ? response.job_id : undefined);
     if (job.success) await execution?.recordJobId(job.data);
-    return normalizeResult(response);
+    return normalizeResult(response, this.selectCitationContext);
   }
 
   async retrieve(jobId: string, signal?: AbortSignal) {
@@ -138,7 +149,7 @@ export class ReductoProvider implements ExtractionProvider {
     if ('type' in response && response.type && response.type !== 'Extract') {
       throw new DocumentIssue('provider_invalid_response');
     }
-    return normalizeResult(response.result, jobId);
+    return normalizeResult(response.result, this.selectCitationContext, jobId);
   }
 
   private async readJob(jobId: string, timeout: number, signal: AbortSignal) {
@@ -189,7 +200,11 @@ function requirePrivateDiagnostics() {
   if (process.env.DEBUG === 'true') throw new DocumentIssue('provider_rejected');
 }
 
-function normalizeResult(response: unknown, expectedJobId?: string): ExtractionResult {
+function normalizeResult(
+  response: unknown,
+  selectCitationContext: CitationContextSelector | undefined,
+  expectedJobId?: string,
+): ExtractionResult {
   const parsed = envelopeSchema.safeParse(response);
   if (!parsed.success) throw new DocumentIssue('provider_invalid_response');
   const { result, job_id, usage } = parsed.data;
@@ -208,7 +223,7 @@ function normalizeResult(response: unknown, expectedJobId?: string): ExtractionR
   if (record === undefined || !isJsonObject(record)) throw new DocumentIssue('provider_invalid_response');
 
   const evidence: Record<string, FieldEvidence[]> = Object.create(null);
-  const values = unwrapObject(record, '', evidence);
+  const values = unwrapObject(record, '', evidence, selectCitationContext);
   const providerJobId = job_id ?? expectedJobId;
   const pages = usage?.num_pages ?? undefined;
   const credits = usage?.credits ?? undefined;
@@ -224,36 +239,53 @@ function normalizeResult(response: unknown, expectedJobId?: string): ExtractionR
   };
 }
 
-function unwrap(value: JsonValue, path: string, evidence: Record<string, FieldEvidence[]>): JsonValue {
-  if (Array.isArray(value)) return value.map((item, index) => unwrap(item, `${path}/${index}`, evidence));
+function unwrap(
+  value: JsonValue,
+  path: string,
+  evidence: Record<string, FieldEvidence[]>,
+  selectCitationContext: CitationContextSelector | undefined,
+): JsonValue {
+  if (Array.isArray(value)) {
+    return value.map((item, index) => unwrap(item, `${path}/${index}`, evidence, selectCitationContext));
+  }
   if (!isJsonObject(value)) return value;
   if (isCitationWrapper(value)) {
     const citations = z.array(citationSchema).nullish().safeParse(value.citations);
     if (!citations.success) throw new DocumentIssue('provider_invalid_response');
     if (citations.data?.length) {
       (evidence[path] ??= []).push(
-        ...citations.data.map(({ bbox, content, confidence, granular_confidence }) => ({
-          page: bbox.page,
-          ...(bbox.original_page == null ? {} : { originalPage: bbox.original_page }),
-          bounds: { x: bbox.left, y: bbox.top, width: bbox.width, height: bbox.height },
-          ...(content == null ? {} : { text: content }),
-          confidence: {
-            ...(confidence == null ? {} : { label: confidence }),
-            score: granular_confidence?.extract_confidence ?? null,
-          },
-        })),
+        ...citations.data.map(({ bbox, content, parentBlock, confidence, granular_confidence }) => {
+          const context =
+            content && parentBlock?.content ? selectCitationContext?.(path, content, parentBlock.content) : undefined;
+          return {
+            page: bbox.page,
+            ...(bbox.original_page == null ? {} : { originalPage: bbox.original_page }),
+            bounds: { x: bbox.left, y: bbox.top, width: bbox.width, height: bbox.height },
+            ...(content == null ? {} : { text: content }),
+            ...(context ? { context } : {}),
+            confidence: {
+              ...(confidence == null ? {} : { label: confidence }),
+              score: granular_confidence?.extract_confidence ?? null,
+            },
+          };
+        }),
       );
     }
-    return unwrap(value.value!, path, evidence);
+    return unwrap(value.value!, path, evidence, selectCitationContext);
   }
-  return unwrapObject(value, path, evidence);
+  return unwrapObject(value, path, evidence, selectCitationContext);
 }
 
-function unwrapObject(value: JsonObject, path: string, evidence: Record<string, FieldEvidence[]>): JsonObject {
+function unwrapObject(
+  value: JsonObject,
+  path: string,
+  evidence: Record<string, FieldEvidence[]>,
+  selectCitationContext: CitationContextSelector | undefined,
+): JsonObject {
   return Object.fromEntries(
     Object.entries(value).map(([key, field]) => [
       key,
-      unwrap(field, `${path}/${key.replaceAll('~', '~0').replaceAll('/', '~1')}`, evidence),
+      unwrap(field, `${path}/${key.replaceAll('~', '~0').replaceAll('/', '~1')}`, evidence, selectCitationContext),
     ]),
   );
 }

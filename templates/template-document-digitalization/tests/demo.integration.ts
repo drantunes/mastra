@@ -1,14 +1,165 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import type { JsonObject } from '../src/core/contracts.ts';
-import { evaluateDemoRecord } from '../src/config/demo.ts';
+import {
+  createAgreementExtractionProvider,
+  createDemoConfiguration,
+  evaluateDemoRecord,
+  selectAgreementCitationContext,
+} from '../src/config/demo.ts';
+import { registerPipelines } from '../src/config/registry.ts';
+import { LocalJsonDestination } from '../src/mastra/destinations/local-json.ts';
+import { ReductoProvider } from '../src/mastra/providers/reducto.ts';
+import { LocalFolderSource } from '../src/mastra/sources/local-folder.ts';
 import { runDemo } from '../scripts/demo.ts';
 import { testDatabaseDrivers } from './fixtures/database.ts';
 import { expectedDuplicate, expectedExamples } from './fixtures/demo/expected.ts';
+import { createDemoProvider } from './fixtures/demo/provider.ts';
+import { extraction, startReducto } from './fixtures/reducto-server.ts';
 
 process.env.MASTRA_TELEMETRY_DISABLED = '1';
+
+test('reviews agreements against independently cited effective dates from Reducto', async () => {
+  const clean = expectedExamples['harbor-maintenance-agreement.pdf'];
+  const original = clean.values.effectiveDate;
+  assert.ok(typeof original === 'string');
+  const anotherDate = '2025-05-01';
+  const cite = (content: string, top = 0.2, parent?: string) => ({
+    content,
+    bbox: { page: 1, original_page: 2, left: 0.1, top, width: 0.15, height: 0.04 },
+    ...(parent ? { parentBlock: { content: parent } } : {}),
+  });
+  const field = (value: unknown, ...citations: ReturnType<typeof cite>[]) => ({ value, citations });
+  const first = cite(`Effective date: ${original}`);
+  const second = cite(`Commencement: ${anotherDate}`, 0.6);
+  const occurrence = (citation: ReturnType<typeof cite>) => ({ passage: field(citation.content, citation) });
+  const base = Object.fromEntries(
+    Object.entries(clean.values).map(([name, value]) => {
+      const [, text] = clean.citations[`/${name}`]![0]!;
+      return [
+        name,
+        field(value, cite(text, 0.2, name === 'customer' ? `private-customer-context ${text}` : undefined)),
+      ];
+    }),
+  );
+  const conflict = extraction('job-summit', {
+    ...base,
+    effectiveDateOccurrences: [occurrence(first), occurrence(second)],
+  });
+  const shortCitation = cite(
+    original,
+    0.2,
+    `private-uncited-text | Effective date: ${original} | Signed on: ${anotherDate}`,
+  );
+  const recoverable = extraction('job-conditional', {
+    ...base,
+    effectiveDate: field(null, first),
+    effectiveDateOccurrences: [occurrence(shortCitation), occurrence(shortCitation)],
+  });
+  const incomplete = extraction('job-incomplete', {
+    ...base,
+    effectiveDateOccurrences: [occurrence(first), { passage: field(second.content) }],
+  });
+  const conflictWithinBlock = extraction('job-conflicting-block', {
+    ...base,
+    effectiveDateOccurrences: [
+      occurrence(
+        cite(original, 0.2, `Effective date: ${original} | private-uncited-text | Commencement: ${anotherDate}`),
+      ),
+    ],
+  });
+  const server = await startReducto((call, calls) => {
+    if (call.path === '/job/job-summit') return { status: 'Completed', type: 'Extract', result: conflict };
+    if (call.path === '/extract') {
+      return [conflict, recoverable, incomplete, conflictWithinBlock][
+        calls.filter(item => item.path === '/extract').length - 1
+      ];
+    }
+  });
+  try {
+    const provider = createAgreementExtractionProvider(
+      new ReductoProvider('reducto', {
+        apiKey: 'reducto-test-key',
+        baseURL: server.baseURL,
+        selectCitationContext: selectAgreementCitationContext,
+      }),
+    );
+    const pipeline = registerPipelines(
+      createDemoConfiguration({
+        agreements: {
+          provider,
+          source: new LocalFolderSource(
+            'demo-citations-source',
+            fileURLToPath(new URL('./fixtures/demo', import.meta.url)),
+          ),
+          destination: new LocalJsonDestination('demo-citations-archive', tmpdir()),
+        },
+      }),
+    ).get('agreements')!;
+    const bytes = await readFile(new URL('./fixtures/demo/harbor-maintenance-agreement.pdf', import.meta.url));
+    const extract = () => provider.extract({ bytes, mimeType: 'application/pdf' }, pipeline.extractionSchema);
+
+    const held = await extract();
+    assert.deepEqual(held.values, clean.values);
+    assert.deepEqual(
+      held.evidence['/effectiveDate']?.map(({ text, page, originalPage, bounds }) => [
+        text,
+        page,
+        originalPage,
+        bounds?.y,
+      ]),
+      [
+        [first.content, 1, 2, 0.2],
+        [second.content, 1, 2, 0.6],
+      ],
+    );
+    const requested = server.calls.find(call => call.path === '/extract')?.extract?.instructions.schema as JsonObject;
+    assert.equal(((requested.properties as JsonObject).effectiveDateOccurrences as JsonObject).type, 'array');
+    assert.deepEqual(
+      evaluateDemoRecord(pipeline, held).issues.map(({ code }) => code),
+      ['effective_date_ambiguous'],
+    );
+    assert.deepEqual(await provider.retrieve?.('job-summit'), held);
+
+    const conditional = await extract();
+    assert.equal(conditional.evidence['/effectiveDate']?.length, 1);
+    const [contextual] = conditional.evidence['/effectiveDate']!;
+    assert.equal(contextual?.text, original);
+    assert.equal(contextual?.context, `effective date: ${original}`);
+    assert.equal(conditional.evidence['/customer']?.[0]?.context, undefined);
+    assert.doesNotMatch(JSON.stringify(conditional.evidence), /private-(?:uncited-text|customer-context)/);
+    assert.deepEqual(
+      evaluateDemoRecord(pipeline, conditional).issues.map(({ code }) => code),
+      ['effective_date_required'],
+    );
+    assert.equal(
+      evaluateDemoRecord(pipeline, { ...conditional, values: { ...conditional.values, effectiveDate: original } })
+        .disposition,
+      'pass',
+    );
+
+    const unconfirmed = await extract();
+    assert.deepEqual(unconfirmed.evidence['/effectiveDate'], []);
+    assert.equal(unconfirmed.evidence['/effectiveDateScalar']?.[0]?.text, first.content);
+    assert.equal(evaluateDemoRecord(pipeline, unconfirmed).disposition, 'review');
+
+    const conflictingBlock = await extract();
+    assert.equal(
+      conflictingBlock.evidence['/effectiveDate']?.[0]?.context,
+      `effective date: ${original} | commencement: ${anotherDate}`,
+    );
+    assert.deepEqual(
+      evaluateDemoRecord(pipeline, conflictingBlock).issues.map(({ code }) => code),
+      ['effective_date_ambiguous'],
+    );
+  } finally {
+    await server.close();
+  }
+});
 
 test('demo_profiles_reproduce_labeled_outcomes', async t => {
   await testDatabaseDrivers(t, async (directory, env, driver) => {
@@ -134,6 +285,61 @@ test('demo_profiles_reproduce_labeled_outcomes', async t => {
       roleMismatches,
     );
 
+    const context = `<p><strong>Effective date:</strong>&nbsp;${effectiveDate}</p><p>Signed on: ${signatureDate}</p>`;
+    const effectiveCitation = { page: 1, text: String(effectiveDate), context };
+    const signatureCitation = { page: 1, text: String(signatureDate), context };
+    const shortCitations = {
+      ...harbor.attempt.evidence,
+      '/effectiveDate': [effectiveCitation],
+      '/signatureDate': [signatureCitation],
+    };
+    const issueCodes = (result: ReturnType<typeof evaluateDemoRecord>) => result.issues.map(issue => issue.code);
+    assert.deepEqual(evaluateDemoRecord(agreement, { values: harbor.attempt.values, evidence: shortCitations }), {
+      disposition: 'pass',
+      issues: [],
+    });
+
+    for (const unassociatedCitation of [
+      signatureCitation,
+      { ...effectiveCitation, context: `${context}\nExpiration date: ${effectiveDate}` },
+    ]) {
+      assert.deepEqual(
+        issueCodes(
+          evaluateDemoRecord(agreement, {
+            values: { ...harbor.attempt.values, effectiveDate: unassociatedCitation.text },
+            evidence: { ...shortCitations, '/effectiveDate': [unassociatedCitation] },
+          }),
+        ),
+        ['effective_date_citation_mismatch'],
+      );
+    }
+
+    const secondDate = '2025-04-02';
+    assert.deepEqual(
+      issueCodes(
+        evaluateDemoRecord(agreement, {
+          values: harbor.attempt.values,
+          evidence: {
+            ...shortCitations,
+            '/effectiveDate': [
+              effectiveCitation,
+              { page: 2, text: secondDate, context: `Commencement: ${secondDate}` },
+            ],
+          },
+        }),
+      ),
+      ['effective_date_ambiguous'],
+    );
+    assert.deepEqual(
+      issueCodes(
+        evaluateDemoRecord(agreement, {
+          values: { ...harbor.attempt.values, effectiveDate: null },
+          evidence: shortCitations,
+        }),
+      ),
+      ['effective_date_required'],
+    );
+
     const impossibleDate = evaluateDemoRecord(agreement, {
       values: { ...harbor.attempt.values, expirationDate: '2026-02-30' },
       evidence: harbor.attempt.evidence,
@@ -171,6 +377,132 @@ test('demo_profiles_reproduce_labeled_outcomes', async t => {
         review.issues.map(({ code, path }) => [code, path]),
         expectedIssues,
       );
+    }
+  });
+});
+
+test('reports_quality_from_labeled_documents', async t => {
+  await testDatabaseDrivers(t, async (directory, env, driver) => {
+    const fixture = createDemoProvider((marker, result) => {
+      const { values, evidence } = result;
+      if (marker === 'HMS-2048') {
+        return {
+          ...result,
+          values: { ...values, agreementId: ' hms-2048 ', effectiveDate: null },
+          usage: { pages: 1, credits: 0 },
+        };
+      }
+      if (marker === 'OSC-7165') {
+        return {
+          ...result,
+          values: { ...values, expirationDate: '2026-7-6', recurringAmount: '780.510' },
+          evidence: {
+            ...evidence,
+            '/expirationDate': [{ page: 2, originalPage: 1 }],
+            '/signatureDate': [{ page: 1 }],
+          },
+          usage: { pages: 2 },
+        };
+      }
+      if (marker === 'SFA-3094') return { ...result, values: { ...values, recurringAmount: '1125.02' } };
+
+      const [clamps, gaskets] = values.items as readonly JsonObject[];
+      return {
+        ...result,
+        values: {
+          ...values,
+          items: [{ ...gaskets, sku: ' sg-210 ' }, clamps],
+          shipping: '0.001',
+          total: '24.926',
+          tax: '0.000',
+        },
+        evidence: Object.fromEntries(
+          Object.entries(evidence).map(([path, citations]) => [
+            path.replace(/^\/items\/([01])\//, (_, index: string) => `/items/${1 - Number(index)}/`),
+            citations,
+          ]),
+        ),
+      };
+    });
+
+    const result = await runDemo(directory, env, fixture);
+    assert.equal(result.storage, driver);
+    assert.deepEqual(result.quality, {
+      deterministic: {
+        documents: 4,
+        profiles: { agreements: 3, 'purchase-orders': 1 },
+        fieldValues: {
+          identifiers: { compared: 6, matched: 6 },
+          dates: { compared: 9, matched: 8 },
+          decimals: { compared: 11, matched: 7 },
+          other: { compared: 20, matched: 20 },
+        },
+        sourcePages: { compared: 46, matched: 45 },
+        orderItems: { labeled: 2, matched: 2, missing: 0, unexpected: 0, duplicate: 0, unkeyed: 0 },
+        missingFields: {
+          truePositive: 1,
+          falsePositive: 1,
+          falseNegative: 1,
+          trueNegative: 43,
+          precision: 0.5,
+          recall: 0.5,
+        },
+        reviewRouting: {
+          truePositive: 1,
+          falsePositive: 2,
+          falseNegative: 0,
+          trueNegative: 1,
+          precision: 1 / 3,
+          recall: 1,
+        },
+        measurements: {
+          pages: { observed: 2, unavailable: 2, total: 3 },
+          credits: { observed: 1, unavailable: 3, total: 0 },
+          extractionDurationMs: { observed: 0, unavailable: 4, total: null },
+        },
+      },
+      observedProviderQuality: { status: 'pending', documents: 0 },
+    });
+    const harbor = result.originals.find(record => record.revision.fileId === 'harbor-maintenance-agreement.pdf');
+    assert.ok(harbor);
+    assert.equal(harbor.attempt.values?.effectiveDate, null);
+    assert.equal(harbor.attempt.evidence?.['/effectiveDate'].length, 1);
+    assert.equal(harbor.revision.status, 'review');
+    assert.equal(harbor.receipt, undefined);
+
+    const summit = result.originals.find(record => record.revision.fileId === 'summit-scan.png');
+    assert.ok(summit);
+    assert.equal(summit.attempt.evidence?.['/effectiveDate'].length, 2);
+    assert.equal(summit.revision.status, 'review');
+    assert.equal(summit.receipt, undefined);
+    assert.deepEqual(
+      summit.issues.map(issue => issue.code),
+      ['effective_date_ambiguous'],
+    );
+
+    const orderRecord = result.originals.find(record => record.revision.pipelineId === 'purchase-orders');
+    assert.ok(orderRecord);
+    assert.equal(orderRecord.receipt?.status, 'confirmed');
+    assert.equal(orderRecord.receipt.destinationId, 'order-archive');
+    assert.equal(orderRecord.receipt.attempts, 1);
+    assert.equal(orderRecord.receipt.destinationReference, `${orderRecord.revision.id}/document.json`);
+    const exported = JSON.parse(
+      await readFile(join(directory, 'exports', orderRecord.receipt.destinationReference), 'utf8'),
+    );
+    assert.deepEqual(exported.values, orderRecord.attempt.values);
+
+    const agreement = result.pipelines.get('agreements')!;
+    const order = result.pipelines.get('purchase-orders')!;
+    assert.notEqual(agreement.destination.id, order.destination.id);
+    for (const [key, profile] of [
+      ['agreements', agreement],
+      ['orders', order],
+    ] as const) {
+      const configuration = createDemoConfiguration({ [key]: profile });
+      const registered = registerPipelines(configuration);
+      assert.deepEqual([...registered.keys()], [profile.id]);
+      assert.equal(registered.get(profile.id)?.source, profile.source);
+      assert.equal(registered.get(profile.id)?.destination, profile.destination);
     }
   });
 });

@@ -101,7 +101,7 @@ export function investigationModel(request: WireRequest) {
       usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
     });
 }
-export async function investigationWire(options: { modelOnly?: boolean } = {}) {
+export async function investigationWire(options: { modelOnly?: boolean; pretriageEndpoint?: string } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'investigation-wire-'));
   const ca = join(root, 'cert.pem');
   const key = join(root, 'key.pem');
@@ -166,10 +166,15 @@ export async function investigationWire(options: { modelOnly?: boolean } = {}) {
   // Deny unknown destinations before the transport can open a socket. The
   // scripted Factory model has a literal loopback URL, never a public origin.
   const modelOnly = options.modelOnly === true;
+  const pretriageOrigin = options.pretriageEndpoint && new URL(options.pretriageEndpoint).origin;
   setGlobalDispatcher({
     dispatch(options: any, handler: any) {
       const origin = new URL(String(options.origin));
-      if (origin.origin === `http://127.0.0.1:${modelAddress.port}`) return previous.dispatch(options, handler);
+      if (
+        origin.origin === `http://127.0.0.1:${modelAddress.port}` ||
+        (origin.hostname === '127.0.0.1' && origin.origin === pretriageOrigin)
+      )
+        return previous.dispatch(options, handler);
       if (
         !modelOnly &&
         ['https://de.sentry.io', 'https://api.github.com', 'https://monitor.example.test'].includes(origin.origin)
@@ -401,10 +406,18 @@ export async function investigationRuntime(
     return { connection, incidentId: claim.incident.id };
   }
   let receiver: ReturnType<typeof httpServer> | undefined;
+  async function closeReceiver() {
+    if (!receiver) return;
+    const server = receiver;
+    receiver = undefined;
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
   async function webhookReceiver(
     connection: Connection,
     sign: (body: Buffer, delivery: string, resource: string) => Record<string, string>,
   ) {
+    await closeReceiver();
     const app = new Hono();
     const route = integration
       .routes(ctx)
@@ -692,10 +705,7 @@ export async function investigationRuntime(
       integration = replacement;
     },
     async close() {
-      if (receiver) {
-        receiver.closeAllConnections();
-        await new Promise<void>(resolve => receiver!.close(() => resolve()));
-      }
+      await closeReceiver();
       await factory.shutdown();
       await reopenedStorage?.close();
       await storage.close();

@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
 import { investigationRuntime, investigationWire, type WireRequest } from './helpers/investigation-runtime.ts';
 import { issue, json } from './helpers/sentry-server.ts';
+import { terminalRecurrence } from './helpers/terminal-recurrence.ts';
 import { ReconciliationWorker, type IssueAction } from '../src/extensions/observability/reconciliation.ts';
 import { tables } from '../src/extensions/observability/storage.ts';
 import { PollingWorker } from '../src/extensions/observability/polling.ts';
@@ -701,6 +702,10 @@ for (const backend of backends)
     });
     assert.deepEqual(f.mutations.toSorted(), ['legacy-matched', 'older-other-environment']);
   });
+
+test('same_release_recurrence_reopens_card_after_action_retirement', { timeout: 60000 }, async t => {
+  for (const backend of backends) await t.test(backend, terminalRecurrence(false, backend));
+});
 
 test('archive_only_final_no_remediation', { timeout: 120000 }, async t => {
   for (const backend of backends)

@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { randomBytes } from 'node:crypto';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -11,6 +14,13 @@ import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
 import { fixtureModel, runtime, until } from './helpers/intake-runtime.ts';
 import { issue, json, sentryServer, type ProviderRequest } from './helpers/sentry-server.ts';
+
+test('poll_and_webhook_reuse_one_terminal_recurrence', { timeout: 40000 }, async () => {
+  // The native Factory fixture imports TypeScript parameter properties. Keep
+  // transformation local to that fixture under the polling gate's strip-only Node.
+  const fixture = fileURLToPath(new URL('./helpers/terminal-recurrence.ts', import.meta.url));
+  await promisify(execFile)(process.execPath, ['--experimental-transform-types', fixture], { timeout: 35000 });
+});
 
 for (const backend of ['libsql', 'postgres'] as const) {
   test(`${backend} hybrid_poll_and_webhook_share_one_incident`, { timeout: 120000 }, async t => {

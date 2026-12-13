@@ -1,6 +1,6 @@
 import { MastraWorker } from '@mastra/core/worker';
 import { toBoardSource } from '@mastra/factory/boards/project-boards';
-import type { FactoryBoardEngine, IntegrationContext } from '@mastra/factory';
+import type { Card, FactoryBoardEngine, IntegrationContext } from '@mastra/factory';
 import { githubRepository, isFactoryProjectId } from '../../core/observability.ts';
 import type { ObservabilityConfiguration, Connection } from '../../core/observability.ts';
 import { redact } from './contracts.ts';
@@ -14,6 +14,20 @@ export function incidentSource(handoff: Handoff) {
     externalId: handoff.incidentId,
   };
 }
+export function investigationIngress(
+  { orgId, factoryProjectId }: Pick<Handoff['application'], 'orgId' | 'factoryProjectId'>,
+  incidentId: string,
+  version: number,
+) {
+  return `observability:investigation:${identity(orgId, factoryProjectId, incidentId, String(version))}`;
+}
+
+export function terminalCardEntry(card: Pick<Card, 'stages' | 'stageHistory'>) {
+  const [stage] = card.stages;
+  if (card.stages.length === 1 && ['closed', 'resolved', 'archived'].includes(stage!))
+    return card.stageHistory.findLast(entry => entry.stage === stage && !entry.exitedAt)?.enteredAt;
+}
+
 export class HandoffWorker extends MastraWorker {
   readonly name = 'observability-native-handoff';
   private running = false;
@@ -117,22 +131,26 @@ export class HandoffWorker extends MastraWorker {
     };
     // Preserve on reuse, then use revision compare-and-set. A late lease holder
     // can never overwrite facts from a newer version (or a higher same-version count).
-    let item = (
-      await runtime.workItems.upsert({
-        orgId: app.orgId,
-        userId: app.userId,
-        factoryProjectId: app.factoryProjectId,
-        input: {
-          board: app.board,
-          stages: ['received'],
-          title: redact(incident.signal.summary).slice(0, 200),
-          description,
-          metadata,
-          externalSource: incidentSource(claim),
-        },
-        reuseMode: 'preserve',
-      })
-    ).item;
+    const recurrence = incident.terminalRecurrence;
+    let item = recurrence
+      ? await runtime.workItems.getForProject(app.orgId, app.factoryProjectId, recurrence.cardId)
+      : (
+          await runtime.workItems.upsert({
+            orgId: app.orgId,
+            userId: app.userId,
+            factoryProjectId: app.factoryProjectId,
+            input: {
+              board: app.board,
+              stages: ['received'],
+              title: redact(incident.signal.summary).slice(0, 200),
+              description,
+              metadata,
+              externalSource: incidentSource(claim),
+            },
+            reuseMode: 'preserve',
+          })
+        ).item;
+    if (!item) throw new Error('Native card unavailable');
     for (let attempt = 0; attempt < 8; attempt++) {
       if (!(await this.store.currentHandoff(connection, claim))) return;
       const existing = item.metadata?.observability as
@@ -174,7 +192,12 @@ export class HandoffWorker extends MastraWorker {
       item = current;
     }
     await this.store.bindCard(connection, claim.incidentId, item.id, app);
-    const ingress = `observability:investigation:${identity(app.orgId, app.factoryProjectId, claim.incidentId, String(claim.version))}`;
+    const ingress = investigationIngress(app, claim.incidentId, claim.version);
+    const canStart = (card: Card) =>
+      card.board === app.board &&
+      (recurrence
+        ? card.id === recurrence.cardId && terminalCardEntry(card) === recurrence.enteredAt
+        : card.stages.length === 1 && ['received', 'closed', 'resolved', 'archived'].includes(card.stages[0]!));
     let started = Boolean(claim.investigationStarted);
     for (let attempt = 0; !started && attempt < 8; attempt++) {
       if (!(await this.store.currentHandoff(connection, claim))) return;
@@ -183,12 +206,7 @@ export class HandoffWorker extends MastraWorker {
         started = true;
         break;
       }
-      if (
-        item.board !== app.board ||
-        item.stages.length !== 1 ||
-        !['received', 'closed', 'resolved', 'archived'].includes(item.stages[0]!)
-      )
-        break;
+      if (!canStart(item)) break;
       const result = await engine.requestMove({
         orgId: app.orgId,
         factoryProjectId: app.factoryProjectId,
@@ -209,8 +227,7 @@ export class HandoffWorker extends MastraWorker {
       if (!current) throw new Error('Native card unavailable');
       item = current;
     }
-    if (!started && item.stages.length === 1 && item.stages[0] === 'received')
-      throw new Error('Investigation revision contention');
+    if (!started && canStart(item)) throw new Error('Investigation revision contention');
     await this.store.finishHandoff(connection, claim, { workItemId: item.id, investigationStarted: started });
   }
   async stop() {

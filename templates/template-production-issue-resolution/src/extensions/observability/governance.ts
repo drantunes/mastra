@@ -25,6 +25,7 @@ import { githubRepository } from '../../core/observability.ts';
 import type { ObservabilityConfiguration } from '../../core/observability.ts';
 import { collectEvidence, evidenceKinds } from './evidence.ts';
 import { redact, type ProviderAdapter } from './contracts.ts';
+import { investigationIngress, terminalCardEntry } from './handoff.ts';
 import { githubRequest, repositoryAccess, repositoryEvidence, scopedRepositoryPath } from './repository.ts';
 import { checkoutBoundaryScript, checkoutDiffScript, checkoutFileScript } from './checkout-boundary.ts';
 import { disposition, type DispositionMember, type FinalDisposition, type IssueAction } from './reconciliation.ts';
@@ -158,7 +159,10 @@ export class ObservabilityGovernance {
         recordedAt: new Date().toISOString(),
         ...(current?.version === bound.incident.version ? current : {}),
         ...(current?.issue ? { issue: current.issue } : {}),
-        capabilityStatuses: { ...(current?.capabilityStatuses || {}), [citation]: status },
+        capabilityStatuses: {
+          ...(current?.version === bound.incident.version ? current.capabilityStatuses : {}),
+          [citation]: status,
+        },
         evidence: {
           bindingId: bound.binding.id,
           citations: [
@@ -513,15 +517,19 @@ export class ObservabilityGovernance {
               return reject('Disposition membership changed');
           }
         } else if (request.stage === 'investigating') {
+          const recurrence = bound.incident.terminalRecurrence;
           const intake =
             (stage === 'received' ||
               (['closed', 'resolved', 'archived'].includes(stage!) &&
                 bound.incident.signal.status === 'open' &&
-                bound.incident.decision?.version === bound.incident.version &&
-                bound.incident.decision.brief.disposition === 'forward' &&
                 report?.version !== bound.incident.version)) &&
+            (!recurrence || (recurrence.cardId === card.id && terminalCardEntry(card) === recurrence.enteredAt)) &&
+            bound.incident.decision?.version === bound.incident.version &&
+            bound.incident.decision.brief.disposition === 'forward' &&
             request.actor.type === 'system' &&
-            request.actor.id === 'observability';
+            request.actor.id === 'observability' &&
+            request.ingress.type === 'rule' &&
+            request.ingress.identity === investigationIngress(app, bound.incident.id, bound.incident.version);
           if (
             !intake &&
             !mayRefreshDirectInvestigation({
@@ -1024,7 +1032,7 @@ export class ObservabilityGovernance {
           const report = kind === 'summary' ? await this.store.investigation(bound.incident.id) : undefined;
           return {
             ...evidence,
-            ...(report?.findings
+            ...(report?.version === bound.incident.version && report.findings
               ? {
                   investigation: {
                     classification: report.classification,

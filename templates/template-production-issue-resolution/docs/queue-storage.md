@@ -20,7 +20,7 @@ For rollback, call `rollback` with `{}` **before** restarting old binaries. The 
 
 `GET /observability/connections/<id>` returns `format: "summary-v2"`, pause status, migration progress, polling health, capabilities, collection names and the detail URL template. It does not serialize historical collections.
 
-`GET /observability/connections/<id>/collections/<collection>?limit=50` returns `{rows, nextCursor}`. Collections include `incidents`, `tasks`, `handoffs`, `investigations`, `bindings`, `dispositions` and `issueActions`. `limit` is 1–100; the database reads at most limit plus one. Supply `cursor=<nextCursor>` for the next page. Cursors are scoped to connection and collection. Pages use immutable IDs in ascending order, so stable datasets traverse once without duplicate boundary rows. These are live keyset pages, not a database-wide snapshot: new rows sorting before a traversed boundary require a fresh traversal. Pause or quiesce writers when an exact capture needs a fixed dataset.
+`GET /observability/connections/<id>/collections/<collection>?limit=50` returns `{rows, nextCursor}`. Collections include `incidents`, `tasks`, `handoffs`, `investigations`, `investigationHistory`, `bindings`, `dispositions` and `issueActions`. `limit` is 1–100; the database reads at most limit plus one. Supply `cursor=<nextCursor>` for the next page. Cursors are scoped to connection and collection. Pages use immutable IDs in ascending order, so stable datasets traverse once without duplicate boundary rows. These are live keyset pages, not a database-wide snapshot: new rows sorting before a traversed boundary require a fresh traversal. Pause or quiesce writers when an exact capture needs a fixed dataset.
 
 Capture only the required collection:
 

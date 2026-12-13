@@ -33,6 +33,7 @@ export const tables = {
   polls: 'observability_polls',
   quotas: 'observability_quotas',
   investigations: 'observability_investigations',
+  investigationHistory: 'observability_investigation_history',
   bindings: 'observability_card_bindings',
   approvals: 'observability_build_approvals',
   buildIntents: 'observability_build_intents',
@@ -91,6 +92,7 @@ export type Incident = {
   ingressRevision?: number;
   distinctEvents: number;
   issueObservation?: { observedAt: string; count: number };
+  terminalRecurrence?: TerminalCardEntry;
   snapshotCount: number;
   count: number;
   firstSeen: string;
@@ -338,6 +340,35 @@ function facts(signal: Signal): string {
     }),
   );
 }
+function issueObservation(incident: Incident | undefined) {
+  return (
+    incident?.issueObservation ??
+    (incident?.signal.issueCount === undefined
+      ? undefined
+      : { observedAt: incident.signal.observedAt, count: incident.signal.issueCount })
+  );
+}
+
+function isLaterSentryOccurrence(previous: Incident, signal: Signal, newEvent: boolean) {
+  if (
+    signal.status !== 'open' ||
+    !signal.references.some(reference => reference.kind === 'issue' && reference.id === signal.incidentId) ||
+    (!newEvent && signal.countMode !== 'snapshot')
+  )
+    return false;
+  const observedAt = Date.parse(signal.observedAt);
+  // An event's issue envelope can report a lastSeen later than the event.
+  // Only the admitted event or snapshot's own timestamp establishes order.
+  if (observedAt <= Date.parse(previous.signal.observedAt)) return false;
+  const last = issueObservation(previous);
+  // If both observations carry an issue-wide count, it must agree with the
+  // timestamp order. Scoped list counts cover variable windows.
+  return (
+    !last ||
+    (observedAt > Date.parse(last.observedAt) && (signal.issueCount === undefined || signal.issueCount > last.count))
+  );
+}
+
 function eligibility(connection: Connection, incident: Incident): string {
   const { signal, application, count } = incident;
   const policy = connection.policy;
@@ -364,11 +395,28 @@ function eligibility(connection: Connection, incident: Incident): string {
   return 'eligible';
 }
 
+type CardBinding = { cardId: string; application: Application };
+type TerminalCardEntry = { cardId: string; enteredAt: string };
+
+function scopedIncidentId(connection: Connection, provider: string, signal: Signal) {
+  return identity(
+    connection.orgId,
+    connection.installation,
+    connection.id,
+    provider,
+    signal.project,
+    signal.kind,
+    signal.incidentId,
+  );
+}
+
 export class IntakeStorage {
   readonly workerHealth = new WorkerHealth();
   readonly storage: FactoryStorage;
-  constructor(storage: FactoryStorage) {
+  private readonly terminalCardEntry?: (binding: CardBinding) => Promise<string | undefined>;
+  constructor(storage: FactoryStorage, terminalCardEntry?: (binding: CardBinding) => Promise<string | undefined>) {
     this.storage = storage;
+    this.terminalCardEntry = terminalCardEntry;
   }
   async init(connections: Connection[]): Promise<void> {
     await this.storage.ensureCollections(schemas);
@@ -581,9 +629,27 @@ export class IntakeStorage {
     const receiptId = identity(connection.orgId, connection.installation, connection.id, provider, delivery);
     const receipt = await this.storage.ops.findOne<Row<{ incidentId: string }>>(tables.receipts, { id: receiptId });
     if (receipt) return { duplicate: true, incidentId: receipt.data.incidentId };
+    const terminalEntry = await this.terminalEntry(connection, provider, signal);
     return this.transaction(connection.id, (ops, guard) =>
-      this.receiveInTransaction(ops, guard, connection, provider, delivery, signal),
+      this.receiveInTransaction(ops, guard, connection, provider, delivery, signal, terminalEntry),
     );
+  }
+  private async terminalEntry(
+    connection: Connection,
+    provider: string,
+    signal: Signal,
+  ): Promise<TerminalCardEntry | undefined> {
+    if (!this.terminalCardEntry || provider !== 'sentry' || signal.status !== 'open') return;
+    const id = scopedIncidentId(connection, provider, safeSignal(signal));
+    const previous = await this.incident(id);
+    if (!previous || !isLaterSentryOccurrence(previous, signal, true)) return;
+    const binding = await this.cardBinding(id);
+    if (!binding?.cardId) return;
+    // The native card read shares the connection pool. Read it before the
+    // receipt transaction and recheck the entry when a handoff moves the card.
+    const enteredAt = await this.terminalCardEntry(binding);
+    if (enteredAt && Date.parse(signal.observedAt) > Date.parse(enteredAt))
+      return { cardId: binding.cardId, enteredAt };
   }
   private async receiveInTransaction(
     ops: FactoryStorageOps,
@@ -592,18 +658,11 @@ export class IntakeStorage {
     provider: string,
     delivery: string,
     signal: Signal,
+    terminalEntry: TerminalCardEntry | undefined,
     authoritativeBeforeRevision?: number,
   ): Promise<{ duplicate: boolean; incidentId: string }> {
     signal = safeSignal(signal);
-    const incidentId = identity(
-      connection.orgId,
-      connection.installation,
-      connection.id,
-      provider,
-      signal.project,
-      signal.kind,
-      signal.incidentId,
-    );
+    const incidentId = scopedIncidentId(connection, provider, signal);
     const receiptId = identity(connection.orgId, connection.installation, connection.id, provider, delivery);
     const occurrenceId = identity(incidentId, signal.countMode, signal.occurrenceId);
     if (guard.configuration !== configurationIdentity(connection)) throw new Error('Connection configuration changed');
@@ -631,7 +690,14 @@ export class IntakeStorage {
     // both signals with today's rules to preserve scheduled work on upgrade.
     const comparable = previous?.signal;
     const sameScope = comparable?.environment === signal.environment && comparable.service === signal.service;
-    if (sameScope && !signal.release && signal.countMode === 'snapshot')
+    if (
+      sameScope &&
+      !signal.release &&
+      (signal.countMode === 'snapshot' ||
+        (provider === 'sentry' &&
+          comparable.countMode === 'snapshot' &&
+          Date.parse(comparable.observedAt) === Date.parse(signal.observedAt)))
+    )
       signal = { ...signal, release: comparable.release };
     const enrichedSnapshot =
       sameScope &&
@@ -663,6 +729,26 @@ export class IntakeStorage {
     );
     const meaningful =
       !previous || (!stale && !ambiguous && !actionObservation.confirmation && fingerprint !== previousFacts);
+    let terminalRecurrence = false;
+    if (
+      terminalEntry &&
+      previous &&
+      !meaningful &&
+      !ambiguous &&
+      !actionObservation.confirmation &&
+      !actionObservation.recurrence &&
+      isLaterSentryOccurrence(previous, signal, newEvent)
+    ) {
+      const binding = (
+        await ops.findOne<Row<CardBinding>>(tables.bindings, {
+          id: incidentId,
+          connection: connection.id,
+        })
+      )?.data;
+      // Compare with admitted intake evidence. The retired action's readback
+      // may already include the incoming occurrence.
+      terminalRecurrence = binding?.cardId === terminalEntry.cardId;
+    }
     const incident: Incident = previous
       ? { ...previous }
       : {
@@ -682,13 +768,11 @@ export class IntakeStorage {
           reconcile: false,
           history: [],
         };
+    if (terminalRecurrence) incident.terminalRecurrence = terminalEntry;
+    else if (meaningful || ambiguous || actionObservation.recurrence) delete incident.terminalRecurrence;
     if (newEvent) incident.distinctEvents = (incident.distinctEvents ?? 0) + 1;
     if (provider === 'sentry') {
-      const last =
-        previous?.issueObservation ??
-        (comparable?.issueCount === undefined
-          ? undefined
-          : { observedAt: comparable.observedAt, count: comparable.issueCount });
+      const last = issueObservation(previous);
       // Keep issue detail across representations of the same observation. A
       // scoped list snapshot or event alert cannot replace an issue-wide count.
       const observedAt = Date.parse(signal.observedAt);
@@ -776,7 +860,7 @@ export class IntakeStorage {
       connection,
       guard,
       incident,
-      meaningful || ambiguous || actionObservation.recurrence,
+      meaningful || ambiguous || actionObservation.recurrence || terminalRecurrence,
       actionObservation.confirmation,
     );
     await this.scheduleTriage(ops, connection, guard, incident);
@@ -871,17 +955,21 @@ export class IntakeStorage {
     nextCursor?: string,
     retainedFrom?: string,
   ): Promise<boolean> {
-    return this.transaction(claim.connection.id, async (ops, guard) => {
+    const { connection } = claim;
+    if (signals.length > connection.polling!.pageSize || (nextCursor && nextCursor.length > 500))
+      throw new Error('Invalid bounded page');
+    const observations = await Promise.all(
+      signals.map(async value => {
+        const signal = safeSignal(value);
+        if (!connection.projects.includes(signal.project)) throw new Error('Unauthorized poll project');
+        return { signal, terminalEntry: await this.terminalEntry(connection, connection.provider, signal) };
+      }),
+    );
+    return this.transaction(connection.id, async (ops, guard) => {
       const state = await this.currentPoll(ops, guard, claim);
       if (!state) return false;
-      if (
-        signals.length > claim.connection.polling!.pageSize ||
-        (nextCursor && (nextCursor.length > 500 || nextCursor === state.cursor))
-      )
-        throw new Error('Invalid bounded page');
-      for (const value of signals) {
-        const signal = safeSignal(value);
-        if (!claim.connection.projects.includes(signal.project)) throw new Error('Unauthorized poll project');
+      if (nextCursor && nextCursor === state.cursor) throw new Error('Invalid bounded page');
+      for (const { signal, terminalEntry } of observations) {
         await this.receiveInTransaction(
           ops,
           guard,
@@ -889,6 +977,7 @@ export class IntakeStorage {
           claim.connection.provider,
           `poll:${identity(signal.project, signal.kind, signal.incidentId, signal.occurrenceId)}`,
           signal,
+          terminalEntry,
           claim.state.claimRevision,
         );
       }
@@ -1294,6 +1383,12 @@ export class IntakeStorage {
       }
       const current = (await ops.findOne<Row<Investigation>>(tables.investigations, { id: incidentId }))?.data;
       const { value, result } = await update(current);
+      if (current?.findings && value.version > current.version)
+        await ops.upsertOne(tables.investigationHistory, ['id'], {
+          id: identity(incidentId, String(current.version)),
+          connection: connection.id,
+          data: current,
+        });
       // External creation belongs to the incident lifetime, not an evidence
       // version. Never forget an uncertain write or regress a known reference.
       if (current?.issue) {

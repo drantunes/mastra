@@ -11,7 +11,7 @@ import { createPretriageAgent, PretriageWorker } from './pretriage.ts';
 import { ObservabilityGovernance } from './governance.ts';
 import { ReconciliationWorker } from './reconciliation.ts';
 import { z } from 'zod';
-import { HandoffWorker } from './handoff.ts';
+import { HandoffWorker, terminalCardEntry } from './handoff.ts';
 import type { RequestContext } from '@mastra/core/request-context';
 
 export const receiverPath = '/webhooks/observability/:connectionId';
@@ -63,7 +63,14 @@ export class ObservabilityIntegration implements FactoryIntegration {
     adapters?: ProviderAdapter[],
     github?: FactoryIntegration,
   ) {
-    this.store = new IntakeStorage(storage);
+    this.store = new IntakeStorage(storage, async ({ cardId, application }) => {
+      const card = await this.governance.context?.runtime?.workItems.getForProject(
+        application.orgId,
+        application.factoryProjectId,
+        cardId,
+      );
+      if (card?.board === application.board) return terminalCardEntry(card);
+    });
     this.registry = providerRegistry(adapters);
     this.governance = new ObservabilityGovernance(this.store, config, env, this.registry, github);
     this.agent = createPretriageAgent(config.pretriage, env.OPENAI_API_KEY);

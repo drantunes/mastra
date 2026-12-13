@@ -760,7 +760,7 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
     });
 
     await t.test(
-      `${backend}: an aged in-flight approval remains recoverable until native acceptance resolves`,
+      `${backend}: an aged in-flight approval still recovers when acceptance wins the race with expiry`,
       async subtest => {
         const wire = await investigationWire();
         subtest.after(() => wire.close());
@@ -812,7 +812,7 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
           const intentRow = (await runtime.storage.ops.findOne(tables.buildIntents, {
             transitionId: String(intent.transitionId),
           })) as { recoveryPending?: boolean; recoveryAttempts?: number; recoveryNextAt?: number };
-          assert.equal(intentRow.recoveryPending, true, 'An old timestamp cannot retire an in-flight native approval');
+          assert.equal(intentRow.recoveryPending, true, 'The approval stays pending during the dispatch window');
           assert.equal(intentRow.recoveryAttempts, 1);
           assert.ok(Number(intentRow.recoveryNextAt) > Date.now());
           const pendingAudit = await runtime.storage.getDomain<AuditStorage>('audit').list({
@@ -821,12 +821,8 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
             actions: ['factory.work_item.needs_attention'],
           });
           assert.ok(
-            pendingAudit.events.some(
-              event =>
-                event.targets.some(target => target.type === 'work_item' && target.id === direct.card.id) &&
-                event.metadata?.reason === 'observability_approval_recovery_pending',
-            ),
-            'Ambiguous recovery is operator-visible through the Factory audit surface',
+            pendingAudit.events.every(event => event.metadata?.intentId !== intent.transitionId),
+            'Awaiting approval does not need operator attention while the dispatch window is open',
           );
           await runtime.worker().tick();
           assert.equal(
@@ -848,10 +844,29 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
               observedAt: new Date(Date.parse(incident.signal.observedAt) + 1000).toISOString(),
             }),
           );
-          approval.commit.resolve();
-          assert.equal((await approval.committed.promise).status, 'accepted');
-          await setTimeout(2200);
+          const expiredAt = Date.now() - 301_000;
+          await runtime.storage.ops.updateMany(
+            tables.buildIntents,
+            { id: saved.id },
+            {
+              recoveryPendingAt: expiredAt,
+              recoveryNextAt: expiredAt,
+              data: { ...saved.data, transitionPendingAt: expiredAt },
+            },
+          );
+          const workItems = runtime.ctx.runtime!.workItems;
+          const commitTransition = workItems.commitTransition.bind(workItems);
+          let attemptedExpiry = false;
+          workItems.commitTransition = async input => {
+            if (input.ingress.transitionId === intent.transitionId && input.evaluation.outcome === 'rejected') {
+              attemptedExpiry = true;
+              approval.commit.resolve();
+              assert.equal((await approval.committed.promise).status, 'accepted');
+            }
+            return commitTransition(input);
+          };
           await runtime.worker().tick();
+          assert.equal(attemptedExpiry, true, 'Native acceptance landed between receipt lookup and expiry commit');
           assert.deepEqual((await currentCard(runtime, direct.card.id)).stages, [recoveryStage]);
           approval.reply.resolve();
           assert.equal((await move).status, 'accepted');
@@ -916,20 +931,6 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
         for await (const candidate of runtime.integration.store.buildIntentsForConnection(direct.connection))
           pendingBeforeAcceptance.push(candidate);
         assert.deepEqual(pendingBeforeAcceptance, [], 'Ambiguous native outcome is deferred with bounded backoff');
-        const pendingAudit = await runtime.storage.getDomain<AuditStorage>('audit').list({
-          orgId: 'local',
-          factoryProjectId: runtime.project.id,
-          actions: ['factory.work_item.needs_attention'],
-        });
-        assert.ok(
-          pendingAudit.events.some(
-            event =>
-              event.targets.some(target => target.type === 'work_item' && target.id === direct.card.id) &&
-              event.metadata?.reason === 'observability_approval_recovery_pending',
-          ),
-          'Ambiguous recovery remains visible to operators after restart',
-        );
-
         const incident = (await runtime.integration.store.incident(direct.incidentId))!;
         await runtime.integration.store.receive(
           direct.connection,
@@ -1038,6 +1039,80 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
       assert.deepEqual(pending, []);
       assert.deepEqual((await currentCard(runtime, direct.card.id)).stages, ['awaiting-approval']);
     });
+
+    await t.test(
+      `${backend}: a crash after marking pending leaves the card ready for fresh approval`,
+      async subtest => {
+        const wire = await investigationWire();
+        subtest.after(() => wire.close());
+        wire.handle(repositoryResponse);
+        const ingressId = randomUUID();
+        let nativeDispatched = false;
+        const runtime = await investigationRuntime({
+          backend,
+          async transition(request, native) {
+            if (request.ingress.identity === ingressId) nativeDispatched = true;
+            return native();
+          },
+        });
+        subtest.after(() => runtime.close());
+        const direct = await runtime.deliver('approval-pending-crash', 'direct');
+        await awaitApproval(runtime, direct.card.id);
+        const waiting = await currentCard(runtime, direct.card.id);
+        const store = runtime.integration.store;
+        const markPending = store.setBuildIntentTransitionPending.bind(store);
+        // F14-IR-007: lose the process immediately after the durable marker, before Factory receives the move.
+        store.setBuildIntentTransitionPending = async (...args) => {
+          const marked = await markPending(...args);
+          if (marked && args[3]) throw new Error('Process interrupted before dispatch');
+          return marked;
+        };
+        const approve = (identity = randomUUID()) =>
+          runtime.move(waiting.id, 'building', { type: 'human', id: 'local' }, undefined, identity, waiting.revision);
+        await assert.rejects(approve(ingressId), /Process interrupted before dispatch/);
+        assert.equal(nativeDispatched, false);
+        const intent = (await buildIntents(store, direct.incidentId)).find(
+          candidate => candidate.ingressId === ingressId,
+        );
+        assert.ok(intent && 'transitionId' in intent && typeof intent.transitionId === 'string');
+        const row = await runtime.storage.ops.findOne<{ recoveryPending: boolean; data: Record<string, unknown> }>(
+          tables.buildIntents,
+          { transitionId: intent.transitionId },
+        );
+        assert.equal(row?.recoveryPending, true);
+
+        await runtime.restartObservability();
+        await runtime.worker().tick();
+        const audit = await runtime.storage.getDomain<AuditStorage>('audit').list({
+          orgId: 'local',
+          factoryProjectId: runtime.project.id,
+          actions: ['factory.work_item.needs_attention'],
+        });
+        assert.ok(
+          audit.events.every(event => event.metadata?.intentId !== intent.transitionId),
+          'A card waiting for approval should not show a false recovery diagnostic',
+        );
+        const pendingAt = Date.now() - 301_000;
+        await runtime.storage.ops.updateMany(
+          tables.buildIntents,
+          { transitionId: intent.transitionId },
+          {
+            recoveryPendingAt: pendingAt,
+            recoveryNextAt: pendingAt,
+            data: { ...row.data, transitionPendingAt: pendingAt },
+          },
+        );
+        await runtime.worker().tick();
+        const retired = await runtime.storage.ops.findOne(tables.buildIntents, { transitionId: intent.transitionId });
+        assert.equal(retired?.recoveryPending, false, 'The abandoned intent leaves the worker index');
+        const card = await currentCard(runtime, waiting.id);
+        assert.deepEqual(card.stages, ['awaiting-approval']);
+        assert.equal(card.revision, waiting.revision);
+        assert.equal((await approve(ingressId)).status, 'rejected', 'The abandoned ingress has a durable rejection');
+        assert.equal((await approve()).status, 'accepted', 'The operator can approve again on the same card');
+        assert.deepEqual((await currentCard(runtime, waiting.id)).stages, ['building']);
+      },
+    );
   }
 });
 

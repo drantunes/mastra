@@ -1301,7 +1301,7 @@ export class IntakeStorage {
         };
     }
   }
-  async deferBuildIntentRecovery(connection: Connection, incidentId: string, transitionId: string) {
+  async deferBuildIntentRecovery(connection: Connection, incidentId: string, transitionId: string, retryBy = Infinity) {
     return this.transaction(connection.id, async ops => {
       const row = await ops.findOne<Row<RecordedBuildIntent> & { recoveryAttempts?: number }>(tables.buildIntents, {
         connection: connection.id,
@@ -1311,7 +1311,7 @@ export class IntakeStorage {
       if (!row || row.recoveryPending !== true) return;
       const attempts = Math.min((Number(row.recoveryAttempts) || 0) + 1, 30);
       const delayMs = Math.min(1000 * 2 ** Math.min(attempts, 8), 300_000);
-      const nextAt = Date.now() + delayMs;
+      const nextAt = Math.min(Date.now() + delayMs, retryBy);
       const data = {
         ...row.data,
         transitionPending: true,

@@ -9,6 +9,8 @@ import type { ObservabilityConfiguration, Connection } from '../../core/observab
 import { redact } from './contracts.ts';
 import { applicationFor, identity, IntakeStorage, sameApplication, type Handoff } from './storage.ts';
 
+const approvalDispatchTimeoutMs = 5 * 60_000;
+
 export function incidentSource(handoff: Handoff) {
   return {
     integrationId: 'observability',
@@ -92,7 +94,7 @@ export class HandoffWorker extends MastraWorker {
   ) {
     if (!this.runtime) return;
     const card = await this.runtime.workItems.getForProject(application.orgId, application.factoryProjectId, cardId);
-    if (!card) return;
+    if (card?.stages.length !== 1 || card.stages[0] !== 'building') return;
     const audit = this.factoryStorage?.getDomain<AuditStorage>('audit');
     await audit?.recordOnce({
       idempotencyKey: identity('approval-recovery-pending', intent.transitionId),
@@ -117,7 +119,7 @@ export class HandoffWorker extends MastraWorker {
     const runtime = this.runtime;
     const engine = this.engine();
     if (!runtime || !engine) return;
-    for await (const { incidentId, intent } of this.store.buildIntentsForConnection(connection)) {
+    for await (const { incidentId, intent, pendingAt } of this.store.buildIntentsForConnection(connection)) {
       if (intent.transitionPending !== true) continue;
       const binding = await this.store.cardBinding(incidentId);
       if (!binding || binding.cardId !== intent.cardId) {
@@ -133,32 +135,62 @@ export class HandoffWorker extends MastraWorker {
           );
         continue;
       }
-      const original = await runtime.workItems.getTransitionResultByIngress(
-        binding.application.orgId,
-        binding.application.factoryProjectId,
-        intent.ingressId,
-      );
+      const { orgId, factoryProjectId } = binding.application;
+      const readReceipt = () =>
+        runtime.workItems.getTransitionResultByIngress(orgId, factoryProjectId, intent.ingressId);
+      let original = await readReceipt();
+      const now = Date.now();
+      const expiresAt = pendingAt ? pendingAt + approvalDispatchTimeoutMs : undefined;
+      if (!original && expiresAt !== undefined && now >= expiresAt) {
+        // Use the same native ingress as the approval. The rejected commit fences
+        // late dispatches, while any acceptance that won the race is replayed.
+        const expired = await runtime.workItems.commitTransition({
+          orgId,
+          factoryProjectId,
+          workItemId: intent.cardId,
+          expectedRevision: intent.expectedRevision,
+          destinationStage: 'building',
+          actorId: 'observability',
+          ingress: { identity: intent.ingressId, transitionId: intent.transitionId },
+          causalChain: [],
+          evaluation: {
+            outcome: 'rejected',
+            code: 'approval_required',
+            reason: 'Build approval expired before Factory confirmed the move. Submit a new approval.',
+          },
+        });
+        if (expired.status !== 'missing') {
+          // A stale revision can follow a concurrent acceptance. Read the receipt
+          // again after observing that the original revision can no longer move.
+          original = expired.result.code === 'stale' ? ((await readReceipt()) ?? expired.result) : expired.result;
+        }
+      }
+      if (!original) {
+        const retry = await this.store.deferBuildIntentRecovery(
+          connection,
+          incidentId,
+          intent.transitionId,
+          expiresAt !== undefined && expiresAt > now ? expiresAt : undefined,
+        );
+        if (retry)
+          await this.showPendingApprovalRecovery(
+            binding.application,
+            (await this.store.incident(incidentId))?.version,
+            intent,
+            retry.attempts,
+            retry.nextAt,
+            intent.cardId,
+          );
+        continue;
+      }
       if (
-        original?.status !== 'accepted' ||
+        original.status !== 'accepted' ||
         original.itemId !== intent.cardId ||
         original.stage !== 'building' ||
         original.transitionId !== intent.transitionId ||
         original.revision !== intent.expectedRevision + 1
       ) {
-        if (original?.status === 'rejected')
-          await this.store.setBuildIntentTransitionPending(connection, incidentId, intent.transitionId, false);
-        else {
-          const retry = await this.store.deferBuildIntentRecovery(connection, incidentId, intent.transitionId);
-          if (retry)
-            await this.showPendingApprovalRecovery(
-              binding.application,
-              (await this.store.incident(incidentId))?.version,
-              intent,
-              retry.attempts,
-              retry.nextAt,
-              intent.cardId,
-            );
-        }
+        await this.store.setBuildIntentTransitionPending(connection, incidentId, intent.transitionId, false);
         continue;
       }
       const card = await runtime.workItems.getForProject(

@@ -138,7 +138,13 @@ async function restartJourney(t: TestContext, provider: string, configured: Node
   const root = await mkdtemp(join(tmpdir(), `production-issues-${provider}-`));
   let server: Awaited<ReturnType<typeof start>>;
   let port: number;
-  const projects = new Set<string>();
+  const projects = new Map<string, string | undefined>();
+  async function createProject(name: string) {
+    projects.set(name, undefined);
+    const { project } = await server.request('/web/factory/projects', 'POST', { name });
+    projects.set(name, project.id);
+    return project;
+  }
   configured = { ...configured, FACTORY_CREDENTIAL_ENCRYPTION_KEY: undefined };
   t.after(async () => {
     try {
@@ -146,7 +152,13 @@ async function restartJourney(t: TestContext, provider: string, configured: Node
         if (!server || server.child.exitCode !== null || server.child.signalCode !== null)
           server = await start(root, port, configured);
         const cleanup = await Promise.allSettled(
-          [...projects].map(id => server.request(`/web/factory/projects/${id}`, 'DELETE')),
+          [...projects].map(async ([name, id]) => {
+            if (!id) {
+              const listing = await server.request('/web/factory/projects');
+              id = listing.projects.find((project: { name: string }) => project.name === name)?.id;
+            }
+            if (id) await server.request(`/web/factory/projects/${id}`, 'DELETE');
+          }),
         );
         const errors = cleanup.filter(result => result.status === 'rejected').map(result => result.reason);
         if (errors.length) throw new AggregateError(errors, 'Managed test projects could not be removed');
@@ -213,10 +225,9 @@ async function restartJourney(t: TestContext, provider: string, configured: Node
     assert.ok([401, 403].includes(deniedRead.status), 'Credential status is unavailable to other origins');
   }
   const name = `Checkout incident ${randomUUID()}`;
-  const { project } = await server.request('/web/factory/projects', 'POST', { name });
-  projects.add(project.id);
-  const { project: other } = await server.request('/web/factory/projects', 'POST', { name: `Other ${randomUUID()}` });
-  projects.add(other.id);
+  const project = await createProject(name);
+  const otherName = `Other ${randomUUID()}`;
+  const other = await createProject(otherName);
   assert.equal(project.name, name);
   assert.equal(project.orgId, 'local');
   const operator = {
@@ -265,9 +276,9 @@ async function restartJourney(t: TestContext, provider: string, configured: Node
   assert.equal((await server.request(`/web/factory/projects/${project.id}`)).project.id, project.id);
   assert.deepEqual(await server.request(`/web/factory/projects/${project.id}/boards/observability`), board);
   await server.request(`/web/factory/projects/${other.id}`, 'DELETE');
-  projects.delete(other.id);
+  projects.delete(otherName);
   await server.request(`/web/factory/projects/${project.id}`, 'DELETE');
-  projects.delete(project.id);
+  projects.delete(name);
   await stop(server.child);
   if (provider === 'local') {
     const databaseFiles = (await readdir(root)).filter(name => name.startsWith('mastra.db'));
@@ -291,7 +302,7 @@ test('canceling startup stops the child and waits for shutdown', { timeout: 1000
     `const fs = require('node:fs');
      const marker = process.argv[1];
      process.on('SIGTERM', () => { fs.writeFileSync(marker, 'closed'); process.exit(0); });
-     fs.writeFileSync(marker, 'started');
+     fs.writeFileSync(marker, String(process.pid));
      setInterval(() => {}, 1000);`,
     marker,
   ]);
@@ -300,7 +311,10 @@ test('canceling startup stops the child and waits for shutdown', { timeout: 1000
     while (!(await readdir(root)).includes('child-state')) await setTimeout(20, undefined, { signal: t.signal });
     control.abort(canceled);
     await rejected;
-    assert.equal(await readFile(marker, 'utf8'), 'closed');
+    // Windows terminates the child without running its SIGTERM handler.
+    const state = await readFile(marker, 'utf8');
+    if (process.platform === 'win32') assert.throws(() => process.kill(Number(state), 0), { code: 'ESRCH' });
+    else assert.equal(state, 'closed');
   } finally {
     control.abort(canceled);
     await startup.catch(() => {});

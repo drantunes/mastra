@@ -3,15 +3,12 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { until } from '../helpers/intake-runtime.ts';
-import { investigationRuntime } from '../helpers/investigation-runtime.ts';
-import { investigationModel, investigationWire } from '../helpers/investigation-wire.ts';
+import { investigationFixture } from '../helpers/investigation-runtime.ts';
+import { investigationModel } from '../helpers/investigation-wire.ts';
 import { issue, json } from '../helpers/sentry-server.ts';
 
 test('evidence_tools_enforce_binding_and_retention', { timeout: 120000 }, async t => {
-  const wire = await investigationWire();
-  t.after(() => wire.close());
-  const runtime = await investigationRuntime();
-  t.after(() => runtime.close());
+  const { wire, runtime } = await investigationFixture(t);
   const end = new Date().toISOString();
   const start = new Date(Date.parse(end) - 15 * 60_000).toISOString();
   const incident = await runtime.deliver('checkout-evidence', 'sentry', {
@@ -185,16 +182,23 @@ test('evidence_tools_enforce_binding_and_retention', { timeout: 120000 }, async 
 });
 
 test('non_actionable_signals_close_without_changes', { timeout: 120000 }, async t => {
-  const wire = await investigationWire({ modelOnly: true });
-  t.after(() => wire.close());
-  const runtime = await investigationRuntime();
-  t.after(() => runtime.close());
+  const { wire, runtime } = await investigationFixture(t, {}, { modelOnly: true });
   const modelRequests: any[] = [];
   wire.handle(request => {
     if (!request.url.pathname.endsWith('/chat/completions')) return json(request.response, []);
     modelRequests.push(request.body);
     investigationModel(request);
   });
+  const reportTools = new Set([
+    'skill',
+    'skill_read',
+    'skill_search',
+    'factory_report_outcome',
+    'observability_evidence',
+    'observability_repository',
+    'observability_record_investigation',
+    'observability_finalize_no_remediation',
+  ]);
   const cases = [
     { label: 'external-outage', classification: 'external_dependency', summary: 'Downstream unavailable.' },
     {
@@ -245,8 +249,21 @@ test('non_actionable_signals_close_without_changes', { timeout: 120000 }, async 
       assert.equal(card!.stageHistory.filter(entry => entry.stage === 'closed').length, 1);
       const bindings = await runtime.ctx.runtime!.workItems.listRunBindings('local', runtime.project.id, card!.id);
       assert.equal(bindings.length, 1);
+      const results = await until(
+        async () => modelRequests.at(-1).messages.filter((message: any) => message.role === 'tool'),
+        results => results.length >= 5,
+        'The model must receive the outcome tool result',
+      );
+      for (const request of modelRequests.slice(before)) {
+        const offered = request.tools.map((tool: any) => tool.function.name);
+        assert.ok(offered.includes('factory_report_outcome'));
+        assert.deepEqual(
+          offered.filter((name: string) => !reportTools.has(name)),
+          [],
+          'Unexpected report-only tools',
+        );
+      }
       const calls = modelRequests
-        .slice(before)
         .at(-1)
         .messages.filter((message: any) => message.role === 'assistant')
         .flatMap((message: any) => message.tool_calls || []);
@@ -267,11 +284,6 @@ test('non_actionable_signals_close_without_changes', { timeout: 120000 }, async 
         ),
         'No repository write, shell, issue or publication tool ran',
       );
-      const results = modelRequests
-        .slice(before)
-        .at(-1)
-        .messages.filter((message: any) => message.role === 'tool');
-      assert.ok(results.length >= 5);
       assert.match(JSON.stringify(results), /recorded/);
       assert.match(JSON.stringify(results), /observability:/);
     }
@@ -281,10 +293,7 @@ test('non_actionable_signals_close_without_changes', { timeout: 120000 }, async 
 });
 
 test('native_sentry_trace_context_reaches_scoped_evidence_and_report', { timeout: 120000 }, async t => {
-  const wire = await investigationWire();
-  t.after(() => wire.close());
-  const runtime = await investigationRuntime();
-  t.after(() => runtime.close());
+  const { wire, runtime } = await investigationFixture(t);
   const receiver = await runtime.sentryReceiver();
   const trace = 'abcdef0123456789abcdef0123456789';
   wire.handle(request => {

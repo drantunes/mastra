@@ -414,6 +414,16 @@ for (const backend of ['libsql', 'postgres'] as const) {
         { incident: incidentId, observedAtMs: Date.parse('2026-12-14T09:59:59.999Z') },
         { mode: null, observedAtMs: null },
       );
+      const legacy = await factory.ops.findOne<{ data: { observedAt: string } }>(tables.occurrences, {
+        incident: incidentId,
+        mode: null,
+        observedAtMs: null,
+      });
+      assert.equal(
+        legacy?.data.observedAt,
+        '2026-12-14T09:59:59.999Z',
+        'The pre-window event must lack both projections',
+      );
       const snapshot = (count: number) =>
         store.receive(
           connection,

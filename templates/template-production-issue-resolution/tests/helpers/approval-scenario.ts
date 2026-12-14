@@ -33,7 +33,7 @@ export async function buildIntents(store: IntakeStorage, incidentId: string, ver
 }
 
 export function latch<T = void>() {
-  let resolve!: (value: T) => void;
+  let resolve!: (value: T | PromiseLike<T>) => void;
   const promise = new Promise<T>(settle => {
     resolve = settle;
   });
@@ -67,8 +67,9 @@ export function nativeGate() {
     async pause(native: () => Promise<FactoryTransitionResult>) {
       arrived.resolve();
       await commit.promise;
-      const result = await native();
-      committed.resolve(result);
+      // Forward a rejected transition to callers waiting for the commit, even if the worker catches it.
+      committed.resolve(Promise.resolve().then(native));
+      const result = await committed.promise;
       await reply.promise;
       return result;
     },

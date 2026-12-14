@@ -4,6 +4,7 @@ import type { Capture } from '../../src/core/contracts/live-capture-contracts.ts
 export function unitCapture(): Capture {
   const baseline = 'a'.repeat(40);
   const repaired = 'b'.repeat(40);
+  const baselineBlobSha = 'e'.repeat(40);
   const evidence = 'unit-only:example-record';
   const destinations = {
     sentryProject: 'project',
@@ -52,7 +53,9 @@ export function unitCapture(): Capture {
     },
   }));
   const error = signals[0]!;
-  error.investigation.citations.push(`repository:${destinations.repository}:${baseline}:src/scenarios/error.mjs`);
+  error.investigation.citations.push(
+    `repository:${destinations.repository}:${baselineBlobSha}:src/scenarios/error.mjs`,
+  );
   const performance = signals[1]!;
   performance.kind = 'performance';
   performance.measurement = {
@@ -185,6 +188,7 @@ export function unitCapture(): Capture {
       replayRevision: 'c'.repeat(40),
       faultRegion: {
         path: 'src/scenarios/error.mjs',
+        baselineBlobSha,
         baselineSha256: 'a'.repeat(64),
         repairedSha256: 'b'.repeat(64),
         replaySha256: 'a'.repeat(64),

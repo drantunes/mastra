@@ -120,7 +120,8 @@ test('repeated and concurrent setup repairs scaffold keys while preserving all e
   ]) {
     await rm(join(root, '.env'), { force: true });
     if (existing !== undefined) await writeFile(join(root, '.env'), existing);
-    await Promise.all([node(['scripts/setup.mjs'], root), node(['scripts/setup.mjs'], root)]);
+    const setups = await Promise.allSettled([node(['scripts/setup.mjs'], root), node(['scripts/setup.mjs'], root)]);
+    for (const setup of setups) if (setup.status === 'rejected') throw setup.reason;
     const first = await readFile(join(root, '.env'), 'utf8');
     const values = parseEnv(first);
     assert.equal(Buffer.from(values.FACTORY_CREDENTIAL_ENCRYPTION_KEY!, 'base64').length, 32);
@@ -130,7 +131,7 @@ test('repeated and concurrent setup repairs scaffold keys while preserving all e
     }
     await node(['scripts/setup.mjs'], root);
     assert.equal(await readFile(join(root, '.env'), 'utf8'), first);
-    assert.equal((await stat(join(root, '.env'))).mode & 0o777, 0o600);
+    if (process.platform !== 'win32') assert.equal((await stat(join(root, '.env'))).mode & 0o777, 0o600);
   }
 });
 

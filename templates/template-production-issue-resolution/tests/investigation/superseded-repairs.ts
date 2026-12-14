@@ -6,15 +6,12 @@ import { test } from 'node:test';
 import { buildIntents, report } from '../helpers/approval-scenario.ts';
 import { createCheckout, executionAt } from '../helpers/checkout-fixture.ts';
 import { signal } from '../helpers/intake-runtime.ts';
-import { investigationRuntime } from '../helpers/investigation-runtime.ts';
-import { investigationWire, repositoryResponse } from '../helpers/investigation-wire.ts';
+import { investigationFixture } from '../helpers/investigation-runtime.ts';
+import { repositoryResponse } from '../helpers/investigation-wire.ts';
 
 test('superseded_direct_build_and_review_require_human_reinvestigation', { timeout: 120000 }, async t => {
-  const wire = await investigationWire();
-  t.after(() => wire.close());
+  const { wire, runtime } = await investigationFixture(t);
   wire.handle(repositoryResponse);
-  const runtime = await investigationRuntime();
-  t.after(() => runtime.close());
   const direct = await runtime.deliver('superseded-direct', 'direct');
   const currentCard = () => runtime.ctx.runtime!.workItems.get({ orgId: 'local', id: direct.card.id });
   const checkout = join(runtime.root, 'checkout');
@@ -62,10 +59,10 @@ test('superseded_direct_build_and_review_require_human_reinvestigation', { timeo
       assert.equal(wire.requests.length, requestCount);
     }
     await assert.rejects(
-      active.call('observability_checkout', { operation: 'read', path: 'checkout.cjs' }),
+      active.call('observability_checkout', { operation: 'read', path: 'checkout.cjs' }, execution),
       /denied|no longer authorized/,
     );
-    await assert.rejects(active.call('source_control_push_branch', {}), /denied|no longer authorized/);
+    await assert.rejects(active.call('source_control_push_branch', {}, execution), /denied|no longer authorized/);
     assert.equal(
       (await runtime.move(direct.card.id, stage === 'building' ? 'review' : 'human-review')).status,
       'rejected',
@@ -109,6 +106,8 @@ test('superseded_direct_build_and_review_require_human_reinvestigation', { timeo
       'Current approval cannot be reset casually',
     );
     const resumed = await runtime.bind((await currentCard())!, 'work');
+    const file = await resumed.call('observability_checkout', { operation: 'read', path: 'checkout.cjs' }, execution);
+    assert.equal(file.result, 'module.exports = quantity => quantity >= 1;\n');
     const verified = await resumed.call('observability_verify', {}, execution);
     assert.equal(verified.commit, git('rev-parse', 'HEAD'));
     await assert.rejects(

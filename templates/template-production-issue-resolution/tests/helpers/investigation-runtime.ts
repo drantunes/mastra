@@ -27,6 +27,7 @@ import type { ServerResponse } from 'node:http';
 import { request as httpRequest, createServer as httpServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { TestContext } from 'node:test';
 import { observabilityBoard, registerObservabilityBoard } from '../../src/configs/observability-board.ts';
 import type { Connection } from '../../src/core/contracts/observability-config-contracts.ts';
 import type { ProviderAdapter } from '../../src/core/contracts/provider-contracts.ts';
@@ -39,7 +40,22 @@ import { githubRequest } from '../../src/extensions/observability/repository.ts'
 import { observabilityInvestigation } from '../../src/extensions/observability/skill.ts';
 import { HandoffWorker } from '../../src/extensions/observability/workers/handoff-worker.ts';
 import { PollingWorker } from '../../src/extensions/observability/workers/polling-worker.ts';
+import { cleanupStack } from './cleanup.ts';
 import { signal } from './intake-runtime.ts';
+import { investigationWire } from './investigation-wire.ts';
+
+export async function investigationFixture(
+  t: TestContext,
+  options?: Parameters<typeof investigationRuntime>[0],
+  wireOptions?: Parameters<typeof investigationWire>[0],
+) {
+  const cleanup = cleanupStack(t);
+  const wire = await investigationWire(wireOptions);
+  cleanup(() => wire.close());
+  const runtime = await investigationRuntime(options);
+  cleanup(() => runtime.close());
+  return { wire, runtime };
+}
 
 export async function investigationRuntime(
   options: {
@@ -149,6 +165,11 @@ async function startInvestigationRuntime(
   await mastra.getStorage()?.init();
   const ctx = integration.governance.context!;
   assert.ok(ctx.runtime);
+  // Unload live sessions before the SDK's notification dispatcher loses its storage.
+  const sessionIds = new Set<string>();
+  ctx.controller?.onSessionCreated(session => {
+    sessionIds.add(session.identity.getId());
+  });
   const project = await ctx.storage.projects.create({
     orgId: 'local',
     userId: 'local',
@@ -270,18 +291,29 @@ async function startInvestigationRuntime(
   });
   const worker = () =>
     new HandoffWorker(integration.store, config, ctx.runtime, () => integration.governance.engine, ctx.factoryStorage);
-  async function forward(connection: (typeof config.connections)[number]) {
-    const claim = await integration.store.claim(connection, 60000, 3);
-    assert.ok(claim, 'The current eligible incident must be claimed');
-    await integration.store.finish(connection, claim.task, {
-      disposition: 'forward',
-      symptom: 'Checkout rejects a valid item',
-      category: 'exception',
-      impact: 'The reported checkout is affected',
-      reason: 'Requires investigation',
-      supportingFacts: ['Scoped provider summary'],
-    });
-    return { connection, incidentId: claim.incident.id };
+  async function forward(connection: Connection, incidentId?: string) {
+    const store = integration.store;
+    const deferred = [];
+    try {
+      let claim = await store.claim(connection, 60000, 3);
+      // Claim is connection-wide. Leave earlier work pending for its own scenario.
+      while (claim && incidentId && claim.incident.id !== incidentId) {
+        deferred.push(claim.task);
+        claim = await store.claim(connection, 60000, 3);
+      }
+      assert.ok(claim, 'The current eligible incident must be claimed');
+      await store.finish(connection, claim.task, {
+        disposition: 'forward',
+        symptom: 'Checkout rejects a valid item',
+        category: 'exception',
+        impact: 'The reported checkout is affected',
+        reason: 'Requires investigation',
+        supportingFacts: ['Scoped provider summary'],
+      });
+      return { connection, incidentId: claim.incident.id };
+    } finally {
+      for (const task of deferred) await store.releaseTask(connection, task);
+    }
   }
   let receiver: ReturnType<typeof httpServer> | undefined;
   const receiverHandlers = new Set<Promise<void>>();
@@ -399,17 +431,7 @@ async function startInvestigationRuntime(
       randomUUID(),
       signal(label, overrides),
     );
-    const claim = await integration.store.claim(connection, 60000, 3);
-    assert.ok(claim, `Eligible incident ${label} must be claimed`);
-    await integration.store.finish(connection, claim.task, {
-      disposition: 'forward',
-      symptom: 'Checkout rejects a valid item',
-      category: 'exception',
-      impact: 'The reported checkout is affected',
-      reason: 'Requires investigation',
-      supportingFacts: ['Scoped provider summary'],
-    });
-    return { connection, incidentId: claim.incident.id, received };
+    return { ...(await forward(connection, received.incidentId)), received };
   }
   async function deliver(label: string, policy = 'report-only', overrides: Parameters<typeof signal>[1] = {}) {
     const admitted = await admit(label, policy, overrides);
@@ -541,17 +563,27 @@ async function startInvestigationRuntime(
   }
   async function completeInvokedPhase() {
     const ownerId = randomUUID();
-    const decisions = await ctx.runtime!.workItems.claimDeferredDecisions({
+    const items = ctx.runtime!.workItems;
+    const pending = await items.listDeferredDecisions('local', project.id, {
+      statuses: ['pending', 'retry', 'leased'],
+    });
+    // The SDK claims globally, but each investigation key includes its scoped incident identity.
+    const keys = new Set(pending.map(row => row.idempotencyKey));
+    if (!keys.size) return;
+    const decisions = await items.claimDeferredDecisions({
+      decisionFilter: decision => typeof decision.idempotencyKey === 'string' && keys.has(decision.idempotencyKey),
       ownerId,
       now: new Date(),
       leaseExpiresAt: new Date(Date.now() + 60000),
       limit: 100,
     });
-    for (const decision of decisions)
-      await ctx.runtime!.workItems.completeDeferredDecision(
-        { id: decision.id, orgId: decision.orgId, factoryProjectId: decision.factoryProjectId, ownerId },
+    for (const decision of decisions) {
+      assert.equal(decision.factoryProjectId, project.id);
+      await items.completeDeferredDecision(
+        { id: decision.id, orgId: 'local', factoryProjectId: project.id, ownerId },
         new Date(),
       );
+    }
   }
   async function move(
     cardId: string,
@@ -623,6 +655,8 @@ async function startInvestigationRuntime(
       try {
         await closeReceiver();
         await factory.shutdown();
+        for (const sessionId of sessionIds) await ctx.controller?.deleteSession({ sessionId });
+        await mastra.shutdown();
       } finally {
         const closed = await Promise.allSettled(
           [reopenedStorage, ...concurrentStores, storage].map(store => store?.close()),

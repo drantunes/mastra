@@ -231,6 +231,9 @@ for (const backend of ['libsql', 'postgres'] as const)
         'Only an eligible mapped incident may be forwarded',
       );
       assert.equal(state.tasks.length, 1);
+      const allowed = state.incidents.find(row => row.data.signal.incidentId === 'allowed');
+      assert.ok(allowed);
+      assert.equal(state.handoffs[0].data.incidentId, allowed.id);
       assert.equal(state.handoffs[0].data.application.repository, 'https://github.com/example/checkout');
       assert.equal(
         state.incidents.find(row => row.data.signal.incidentId === 'minimum')!.data.eligibility,
@@ -738,7 +741,7 @@ for (const backend of ['libsql', 'postgres'] as const)
         for (const id of [facts.incidentId, facts.occurrenceId, facts.release, facts.references[0].id])
           assert.match(id!, /^opaque:[a-f0-9]{64}$/);
         const metric = {
-          measure: 'p95',
+          measure: 'count()',
           unit: 'ms',
           windowStart: new Date(Date.now() - 1000).toISOString(),
           windowEnd: new Date().toISOString(),
@@ -747,8 +750,8 @@ for (const backend of ['libsql', 'postgres'] as const)
           { service: '{"password":"fixture-rejected-service"}' },
           { project: '{"password":"fixture-rejected-project"}' },
           { environment: '{"password":"fixture-rejected-environment"}' },
-          { metric: { ...metric, measure: '{"password":"fixture-rejected-measure"}' } },
-          { metric: { ...metric, unit: 'password="fixture-rejected-unit"' } },
+          { kind: 'metric' as const, metric: { ...metric, measure: '{"password":"fixture-rejected-measure"}' } },
+          { kind: 'metric' as const, metric: { ...metric, unit: 'password="fixture-rejected-unit"' } },
         ]) {
           const response = await app.send('sensitive', {
             installation: 'installation',
@@ -758,7 +761,7 @@ for (const backend of ['libsql', 'postgres'] as const)
         }
         assert.equal((await app.snapshot('sensitive')).receipts.length, 1);
         assert.ok(!JSON.stringify(model.requests).includes('fixture-rejected-'));
-        await send('sensitive', 'safe-metric-aggregate', { kind: 'metric', metric: { ...metric, measure: 'count()' } });
+        await send('sensitive', 'safe-metric-aggregate', { kind: 'metric', metric });
         assert.equal((await app.snapshot('sensitive')).receipts.length, 2);
       } finally {
         model.setBriefFields({});

@@ -4,6 +4,8 @@ import { tables } from '../../src/core/contracts/intake-collection-contracts.ts'
 import { createPretriageAgent } from '../../src/extensions/observability/pretriage-agent.ts';
 import { PretriageWorker } from '../../src/extensions/observability/workers/pretriage-worker.ts';
 import { buildIntents, report } from '../helpers/approval-scenario.ts';
+import { backends } from '../helpers/investigation-backends.ts';
+import { cleanupStack } from '../helpers/cleanup.ts';
 import { fixtureModel, signal, until } from '../helpers/intake-runtime.ts';
 import { investigationRuntime } from '../helpers/investigation-runtime.ts';
 import { investigationWire, repositoryResponse } from '../helpers/investigation-wire.ts';
@@ -125,9 +127,42 @@ test('a superseded approval recovers on the original card after poll and webhook
   assert.equal((await store.cardBinding(incidentId))!.cardId, id);
 });
 
+test('delivering an incident preserves earlier queued work and other projects’ pending decisions', async t => {
+  for (const backend of backends)
+    await t.test(backend, async subtest => {
+      const cleanup = cleanupStack(subtest);
+      const runtime = await investigationRuntime({ backend });
+      cleanup(() => runtime.close());
+      const connection = runtime.config.connections.find(value => value.id.endsWith('-report-only'))!;
+      const store = runtime.integration.store;
+      const earlier = await store.receive(connection, connection.provider, 'earlier', signal('earlier'));
+      const next = await runtime.deliver('next');
+      assert.equal(next.incidentId, next.received.incidentId);
+      assert.equal(next.card.externalSource?.externalId, next.received.incidentId);
+      assert.equal((await runtime.forward(connection)).incidentId, earlier.incidentId);
+      if (backend === 'postgres') {
+        const other = await investigationRuntime({ backend });
+        cleanup(() => other.close());
+        const pending = await other.deliver('next');
+        const decisions = () =>
+          other.ctx.runtime!.workItems.listDeferredDecisions('local', other.project.id, {
+            workItemId: pending.card.id,
+          });
+        const before = await decisions();
+        assert.equal(before[0]?.status, 'pending');
+        await runtime.completeInvokedPhase();
+        assert.deepEqual(await decisions(), before);
+        await other.completeInvokedPhase();
+      }
+    });
+});
+
 test('a connection claim failure isolates both workers and the original items recover', async t => {
+  const cleanup = cleanupStack(t);
   const runtime = await investigationRuntime();
+  cleanup(() => runtime.close());
   const model = await fixtureModel();
+  cleanup(() => model.close());
   const settings = {
     ...runtime.config.pretriage,
     model: 'openai/gpt-5-mini',
@@ -140,11 +175,7 @@ test('a connection claim failure isolates both workers and the original items re
     { ...runtime.config, pretriage: settings },
     createPretriageAgent(settings, 'fixture-key'),
   );
-  t.after(async () => {
-    await triage.stop();
-    await model.close();
-    await runtime.close();
-  });
+  cleanup(() => triage.stop());
   const [first, second] = runtime.config.connections;
   const a = await store.receive(first, first.provider, 'first-receipt', signal('first-connection'));
   const b = await store.receive(second, second.provider, 'second-receipt', signal('second-connection'));

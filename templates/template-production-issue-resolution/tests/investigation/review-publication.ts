@@ -6,15 +6,12 @@ import { test } from 'node:test';
 import { awaitApproval, type Bound, currentCard, latch } from '../helpers/approval-scenario.ts';
 import { createCheckout, executionAt, gitAt } from '../helpers/checkout-fixture.ts';
 import { until } from '../helpers/intake-runtime.ts';
-import { investigationRuntime } from '../helpers/investigation-runtime.ts';
-import { investigationWire, isRepositoryObject, repositoryResponse } from '../helpers/investigation-wire.ts';
+import { investigationFixture } from '../helpers/investigation-runtime.ts';
+import { isRepositoryObject, repositoryResponse } from '../helpers/investigation-wire.ts';
 import { json } from '../helpers/sentry-server.ts';
 
 test('native_publication_requires_a_current_reviewer_verification', { timeout: 120000 }, async t => {
-  const wire = await investigationWire();
-  t.after(() => wire.close());
-  const runtime = await investigationRuntime();
-  t.after(() => runtime.close());
+  const { wire, runtime } = await investigationFixture(t);
   const checkout = join(runtime.root, 'checkout');
   const remote = join(runtime.root, 'remote.git');
   const git = await createCheckout(checkout);
@@ -37,7 +34,7 @@ test('native_publication_requires_a_current_reviewer_verification', { timeout: 1
   let providerPosts = 0;
   let pullRequests = 0;
   let historyReads = 0;
-  let denyPublication = false;
+  let expectedPost: 'deny' | 'lose-response' | undefined;
   let ambiguousReadback = false;
   let prState: 'open' | 'closed' = 'open';
   const url = 'https://github.com/example/checkout/pull/23';
@@ -58,7 +55,10 @@ test('native_publication_requires_a_current_reviewer_verification', { timeout: 1
       assert.equal(request.body.headBranch, branch);
       assert.equal(git('--git-dir', remote, 'rev-parse', 'refs/heads/' + branch), head);
       providerPosts++;
-      if (denyPublication) return json(request.response, {}, {}, 403);
+      const action = expectedPost;
+      expectedPost = undefined;
+      assert.ok(action, 'Unexpected pull request creation');
+      if (action === 'deny') return json(request.response, {}, {}, 403);
       postReached.resolve();
       void releasePost.promise.then(() => {
         pullRequests++;
@@ -298,7 +298,7 @@ test('native_publication_requires_a_current_reviewer_verification', { timeout: 1
     ).verdict,
     'approve',
   );
-  denyPublication = true;
+  expectedPost = 'deny';
   await assert.rejects(publish(), /Configured GitHub operation unavailable/);
   assert.equal(providerPosts, 1);
   assert.equal(pullRequests, 0);
@@ -330,7 +330,7 @@ test('native_publication_requires_a_current_reviewer_verification', { timeout: 1
   receipt = (await stored())!.reviewVerification!;
   assert.equal(receipt.bindingId, reviewBindingId);
   await approve();
-  denyPublication = false;
+  expectedPost = 'lose-response';
 
   const publication = publish().then(
     value => ({ value, error: undefined }),

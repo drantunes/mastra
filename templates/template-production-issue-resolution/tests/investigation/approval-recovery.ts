@@ -18,8 +18,8 @@ import {
 } from '../helpers/approval-scenario.ts';
 import { signal, until } from '../helpers/intake-runtime.ts';
 import { backends } from '../helpers/investigation-backends.ts';
-import { investigationRuntime } from '../helpers/investigation-runtime.ts';
-import { fixtureBlob, investigationWire, repositoryResponse } from '../helpers/investigation-wire.ts';
+import { investigationFixture } from '../helpers/investigation-runtime.ts';
+import { fixtureBlob, repositoryResponse } from '../helpers/investigation-wire.ts';
 
 test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async t => {
   for (const backend of backends) {
@@ -39,9 +39,6 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
       return { send, result: send() };
     }
     await t.test(`${backend}: accepted Building recovers after restart while routing is unmapped`, async subtest => {
-      const wire = await investigationWire();
-      subtest.after(() => wire.close());
-      wire.handle(repositoryResponse);
       const winningIngress = randomUUID();
       const staleIngress = randomUUID();
       const gates = new Map<string, ReturnType<typeof nativeGate>>([
@@ -49,7 +46,7 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
         [staleIngress, nativeGate()],
       ]);
       let recoveryAttempts = 0;
-      const runtime = await investigationRuntime({
+      const { wire, runtime } = await investigationFixture(subtest, {
         backend,
         async transition(request, native) {
           const gate = gates.get(request.ingress.identity);
@@ -59,7 +56,7 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
           return native();
         },
       });
-      subtest.after(() => runtime.close());
+      wire.handle(repositoryResponse);
       let receiver = await runtime.directReceiver();
       const incidentName = 'approval-route-loss';
       const initial = signal(incidentName);
@@ -241,15 +238,12 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
     });
 
     await t.test(`${backend}: a fresh human approval survives a delayed recovery move`, async subtest => {
-      const wire = await investigationWire();
-      subtest.after(() => wire.close());
-      wire.handle(repositoryResponse);
       const ingress = randomUUID();
       const approval = nativeGate();
       const recovery = nativeGate();
       recovery.reply.resolve();
       let heldRecovery = false;
-      const runtime = await investigationRuntime({
+      const { wire, runtime } = await investigationFixture(subtest, {
         backend,
         async transition(request, native) {
           if (request.ingress.identity === ingress) return approval.pause(native);
@@ -258,7 +252,7 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
           return recovery.pause(native);
         },
       });
-      subtest.after(() => runtime.close());
+      wire.handle(repositoryResponse);
       const incidentName = 'approval-release-change';
       const direct = await runtime.deliver(incidentName, 'direct');
       const card = () => currentCard(runtime, direct.card.id);
@@ -333,12 +327,9 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
     });
 
     await t.test(`${backend}: an operator board without the recovery phase exposes a blocked reason`, async subtest => {
-      const wire = await investigationWire();
-      subtest.after(() => wire.close());
-      wire.handle(repositoryResponse);
       const ingress = randomUUID();
       const approval = nativeGate();
-      const runtime = await investigationRuntime({
+      const { wire, runtime } = await investigationFixture(subtest, {
         backend,
         customBoard: true,
         async transition(request, native) {
@@ -346,7 +337,7 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
           return native();
         },
       });
-      subtest.after(() => runtime.close());
+      wire.handle(repositoryResponse);
       const summary = 'Checkout logged Observability approval recovery status: while processing a payment';
       const direct = await runtime.deliver('custom-board-recovery', 'direct', { summary });
       await awaitApproval(runtime, direct.card.id);
@@ -401,19 +392,16 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
     await t.test(
       `${backend}: an aged in-flight approval still recovers when acceptance wins the race with expiry`,
       async subtest => {
-        const wire = await investigationWire();
-        subtest.after(() => wire.close());
-        wire.handle(repositoryResponse);
         const ingressId = randomUUID();
         const approval = nativeGate();
-        const runtime = await investigationRuntime({
+        const { wire, runtime } = await investigationFixture(subtest, {
           backend,
           async transition(request, native) {
             if (request.ingress.identity === ingressId) return approval.pause(native);
             return native();
           },
         });
-        subtest.after(() => runtime.close());
+        wire.handle(repositoryResponse);
         const direct = await runtime.deliver('delayed-approval-intent', 'direct');
         await awaitApproval(runtime, direct.card.id);
         const waiting = await currentCard(runtime, direct.card.id);
@@ -520,13 +508,10 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
     await t.test(
       `${backend}: an ambiguous throw without a receipt keeps a late native acceptance recoverable`,
       async subtest => {
-        const wire = await investigationWire();
-        subtest.after(() => wire.close());
-        wire.handle(repositoryResponse);
         const ingressId = randomUUID();
         const arrived = latch();
         let lateNative: (() => Promise<FactoryTransitionResult>) | undefined;
-        const runtime = await investigationRuntime({
+        const { wire, runtime } = await investigationFixture(subtest, {
           backend,
           async transition(request, native) {
             if (request.ingress.identity === ingressId) {
@@ -537,7 +522,7 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
             return native();
           },
         });
-        subtest.after(() => runtime.close());
+        wire.handle(repositoryResponse);
         const direct = await runtime.deliver('ambiguous-approval', 'direct');
         await awaitApproval(runtime, direct.card.id);
         const waiting = await currentCard(runtime, direct.card.id);
@@ -593,11 +578,8 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
     await t.test(
       `${backend}: a route change after intent persistence still marks and recovers the native approval`,
       async subtest => {
-        const wire = await investigationWire();
-        subtest.after(() => wire.close());
+        const { wire, runtime } = await investigationFixture(subtest, { backend });
         wire.handle(repositoryResponse);
-        const runtime = await investigationRuntime({ backend });
-        subtest.after(() => runtime.close());
         const direct = await runtime.deliver('approval-route-race', 'direct');
         await awaitApproval(runtime, direct.card.id);
         const waiting = await currentCard(runtime, direct.card.id);
@@ -652,11 +634,8 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
     );
 
     await t.test(`${backend}: a crash before delegate dispatch leaves no pending recovery orphan`, async subtest => {
-      const wire = await investigationWire();
-      subtest.after(() => wire.close());
+      const { wire, runtime } = await investigationFixture(subtest, { backend });
       wire.handle(repositoryResponse);
-      const runtime = await investigationRuntime({ backend });
-      subtest.after(() => runtime.close());
       const direct = await runtime.deliver('pre-dispatch-crash', 'direct');
       await awaitApproval(runtime, direct.card.id);
       const waiting = await currentCard(runtime, direct.card.id);
@@ -682,19 +661,16 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
     await t.test(
       `${backend}: a crash after marking pending leaves the card ready for fresh approval`,
       async subtest => {
-        const wire = await investigationWire();
-        subtest.after(() => wire.close());
-        wire.handle(repositoryResponse);
         const ingressId = randomUUID();
         let nativeDispatched = false;
-        const runtime = await investigationRuntime({
+        const { wire, runtime } = await investigationFixture(subtest, {
           backend,
           async transition(request, native) {
             if (request.ingress.identity === ingressId) nativeDispatched = true;
             return native();
           },
         });
-        subtest.after(() => runtime.close());
+        wire.handle(repositoryResponse);
         const direct = await runtime.deliver('approval-pending-crash', 'direct');
         await awaitApproval(runtime, direct.card.id);
         const waiting = await currentCard(runtime, direct.card.id);

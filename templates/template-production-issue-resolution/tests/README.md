@@ -95,7 +95,7 @@ Record any manual verification, review or publication separately from the Factor
 
 ### Replay
 
-Set `replay.faultRegion.path` to the repository-relative file path from the error investigation's `repository:<owner/name>:<blob-sha>:<path>` citation. Include that citation in the report and record the SHA-256 digest of the faulty region at each revision. Capture the Git readbacks for `baselineSha256`, `repairedSha256` and `replaySha256` under `faultRegion.evidence`. For each digest, read both markers and the text between them, join the lines with LF and omit any newline after the closing marker. The replay digest must match the faulty baseline and differ from the repair. A new replay commit can include unrelated changes outside that region.
+Set `replay.faultRegion.path` to the repository-relative file path from the error investigation's `repository:<owner/name>:<blob-sha>:<path>` citation. Include that citation in the report. Set `replay.faultRegion.baselineBlobSha` to the output of `git rev-parse "<appBaselineRevision>:<path>"` in the monitored repository. Use the file's blob SHA even when updating an older capture. It must match the citation. Record the SHA-256 digest of the faulty region at each revision. Capture the Git readbacks for `baselineSha256`, `repairedSha256` and `replaySha256` under `faultRegion.evidence`. For each digest, read both markers and the text between them, join the lines with LF and omit any newline after the closing marker. The replay digest must match the faulty baseline and differ from the repair. A new replay commit can include unrelated changes outside that region.
 
 ### Separate duplicate and repair journeys
 

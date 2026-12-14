@@ -4,28 +4,17 @@ import type { Evidence } from '../../src/core/contracts/evidence-contracts.ts';
 import { currentCard } from '../helpers/approval-scenario.ts';
 import { backends } from '../helpers/investigation-backends.ts';
 import type { WireRequest } from '../helpers/investigation-wire.ts';
-import { investigationRuntime } from '../helpers/investigation-runtime.ts';
-import { investigationWire } from '../helpers/investigation-wire.ts';
+import { investigationFixture } from '../helpers/investigation-runtime.ts';
 import { json } from '../helpers/sentry-server.ts';
 
 test('sentry_metric_evidence_matches_the_alert_population', { timeout: 120000 }, async t => {
   for (const backend of backends)
     await t.test(backend, async subtest => {
-      const wire = await investigationWire();
-      let closeRuntime: (() => Promise<void>) | undefined;
-      subtest.after(async () => {
-        try {
-          await closeRuntime?.();
-        } finally {
-          await wire.close();
-        }
-      });
-      const runtime = await investigationRuntime({
+      const { wire, runtime } = await investigationFixture(subtest, {
         backend,
         reconciliation: true,
         sentryEnvironments: ['production', 'unknown'],
       });
-      closeRuntime = () => runtime.close();
       const receiver = await runtime.sentryReceiver();
       const store = runtime.integration.store;
       const end = new Date().toISOString();
@@ -319,17 +308,7 @@ test('sentry_metric_evidence_matches_the_alert_population', { timeout: 120000 },
 });
 
 test('metric periods and delayed reads preserve the current investigation', { timeout: 30000 }, async t => {
-  const wire = await investigationWire();
-  let closeRuntime: (() => Promise<void>) | undefined;
-  t.after(async () => {
-    try {
-      await closeRuntime?.();
-    } finally {
-      await wire.close();
-    }
-  });
-  const runtime = await investigationRuntime();
-  closeRuntime = () => runtime.close();
+  const { wire, runtime } = await investigationFixture(t);
   const incident = await runtime.deliver('measurement', 'sentry', {
     references: [{ kind: 'issue', id: 'measurement' }],
     metric: {
@@ -380,22 +359,27 @@ test('metric periods and delayed reads preserve the current investigation', { ti
     ),
   ]);
   const store = runtime.integration.store;
-  const old = (await store.incident(incident.incidentId))!;
-  await store.receive(incident.connection, 'sentry', 'changed-release', {
-    ...old.signal,
-    release: 'new',
-    occurrenceId: 'new',
-    observedAt: new Date(Date.parse(old.signal.observedAt) + 1000).toISOString(),
-  });
-  const summary = await session.call('observability_evidence', { kind: 'summary' });
-  await session.call('observability_record_investigation', {
-    classification: 'expected_behavior',
-    findings: 'Updated findings',
-    uncertainty: 'Await traffic',
-    citations: [summary.citation],
-  });
-  const saved = await store.investigation(incident.incidentId);
-  json(providerRequest.response, { id: 'measurement', title: 'Earlier facts' });
+  let saved;
+  try {
+    const old = (await store.incident(incident.incidentId))!;
+    await store.receive(incident.connection, 'sentry', 'changed-release', {
+      ...old.signal,
+      release: 'new',
+      occurrenceId: 'new',
+      observedAt: new Date(Date.parse(old.signal.observedAt) + 1000).toISOString(),
+    });
+    const summary = await session.call('observability_evidence', { kind: 'summary' });
+    await session.call('observability_record_investigation', {
+      classification: 'expected_behavior',
+      findings: 'Updated findings',
+      uncertainty: 'Await traffic',
+      citations: [summary.citation],
+    });
+    saved = await store.investigation(incident.incidentId);
+  } finally {
+    json(providerRequest.response, { id: 'measurement', title: 'Earlier facts' });
+    await delayed.catch(() => {});
+  }
   await assert.rejects(delayed, /version changed/);
   assert.deepEqual(await store.investigation(incident.incidentId), saved);
 });

@@ -3,27 +3,21 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { report } from '../helpers/approval-scenario.ts';
-import { executionAt, gitAt } from '../helpers/checkout-fixture.ts';
-import { investigationRuntime } from '../helpers/investigation-runtime.ts';
-import { investigationWire, isRepositoryObject, repositoryResponse } from '../helpers/investigation-wire.ts';
+import { createCheckout, executionAt, gitAt } from '../helpers/checkout-fixture.ts';
+import { investigationFixture } from '../helpers/investigation-runtime.ts';
+import { isRepositoryObject, repositoryResponse } from '../helpers/investigation-wire.ts';
 import { json } from '../helpers/sentry-server.ts';
 
 test(
   'a shallow checkout verifies before push and requires published history to approve',
   { timeout: 120000 },
   async t => {
-    const wire = await investigationWire();
-    t.after(() => wire.close());
-    const runtime = await investigationRuntime();
-    t.after(() => runtime.close());
+    const { wire, runtime } = await investigationFixture(t);
     const source = join(runtime.root, 'source');
     const checkout = join(runtime.root, 'checkout');
     const git = gitAt;
-    await mkdir(source);
-    git(source, 'init', '-b', 'main');
-    git(source, 'config', 'user.name', 'Fixture reviewer');
-    git(source, 'config', 'user.email', 'fixture@example.invalid');
-    git(source, 'config', 'commit.gpgSign', 'false');
+    await createCheckout(source);
+    const hooks = git(source, 'config', 'core.hooksPath');
     git(source, 'commit', '--allow-empty', '-m', 'Record older deployed release');
     const release = git(source, 'rev-parse', 'HEAD');
     await writeFile(join(source, 'checkout.cjs'), 'module.exports = quantity => quantity > 1;\n');
@@ -43,6 +37,8 @@ test(
       runtime.root,
       'clone',
       '--depth=1',
+      '--config',
+      `core.hooksPath=${hooks}`,
       '--single-branch',
       '--branch',
       'starting-point',
@@ -140,7 +136,17 @@ test(
     const reviewRoot = join(runtime.root, 'review');
     const reviewCheckout = join(reviewRoot, 'checkout');
     await mkdir(reviewRoot);
-    git(reviewRoot, 'clone', '--depth=1', '--branch', pushed.branch, 'file://' + source, reviewCheckout);
+    git(
+      reviewRoot,
+      'clone',
+      '--config',
+      `core.hooksPath=${hooks}`,
+      '--depth=1',
+      '--branch',
+      pushed.branch,
+      'file://' + source,
+      reviewCheckout,
+    );
     git(reviewCheckout, 'remote', 'set-url', 'origin', 'https://github.com/example/checkout.git');
     const reviewSandbox = executionAt(reviewRoot).workspace.sandbox;
     const execution = { workspace: { sandbox: reviewSandbox } };

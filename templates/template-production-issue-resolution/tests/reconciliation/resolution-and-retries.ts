@@ -242,16 +242,22 @@ test(
       return true;
     });
     await worker.start();
-    t.after(() => worker.stop());
-    const { request, id } = await Promise.race([
-      reading,
-      setTimeout(5000, undefined, { ref: false, signal: t.signal }).then(() =>
-        assert.fail('Expected a scheduled provider read'),
-      ),
-    ]);
-    const stopped = worker.stop();
-    json(request.response, f.issues.get(id));
-    await stopped;
+    let first;
+    try {
+      first = await Promise.race([
+        reading,
+        setTimeout(5000, undefined, { ref: false, signal: t.signal }).then(() =>
+          assert.fail('Expected a scheduled provider read'),
+        ),
+      ]);
+    } finally {
+      // A late GET must be answered normally while stop drains the active action.
+      f.fault(() => false);
+      const stopped = worker.stop();
+      if (first) json(first.request.response, f.issues.get(first.id));
+      await stopped;
+    }
+    const { id } = first;
     assert.deepEqual(f.mutations, [id]);
     const remaining = (await f.actions()).find(action => action.issueId !== id);
     assert.ok(remaining);

@@ -54,16 +54,23 @@ export async function sentryServer() {
       { stdio: 'ignore' },
     );
     const requests: ProviderRequest[] = [];
-    let handler: (request: ProviderRequest) => void = request => json(request.response, []);
-    const server = httpsServer({ key: await readFile(key), cert: await readFile(ca) }, (req, response) => {
-      const request = {
-        url: new URL(req.url!, 'https://de.sentry.io'),
-        authorization: req.headers.authorization || '',
-        at: Date.now(),
-        response,
-      };
-      requests.push(request);
-      handler(request);
+    const failures: unknown[] = [];
+    let handler: (request: ProviderRequest) => void | Promise<void> = request => json(request.response, []);
+    const server = httpsServer({ key: await readFile(key), cert: await readFile(ca) }, async (req, response) => {
+      try {
+        const request = {
+          url: new URL(req.url!, 'https://de.sentry.io'),
+          authorization: req.headers.authorization || '',
+          at: Date.now(),
+          response,
+        };
+        requests.push(request);
+        await handler(request);
+      } catch (error) {
+        failures.push(error);
+        if (response.headersSent) response.destroy();
+        else response.writeHead(500).end();
+      }
     });
     listeners.push(server);
     server.listen(0, '127.0.0.1');
@@ -75,7 +82,11 @@ export async function sentryServer() {
       res.end();
     });
     proxy.on('connect', (req, client, head) => {
-      assert.equal(req.url, 'de.sentry.io:443', 'No provider link or redirect can select another origin');
+      if (req.url !== 'de.sentry.io:443') {
+        failures.push(new Error(`Unexpected Sentry CONNECT target: ${req.url}`));
+        client.destroy();
+        return;
+      }
       const upstream = connect(address.port, '127.0.0.1', () => {
         client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
         if (head.length) upstream.write(head);
@@ -104,7 +115,11 @@ export async function sentryServer() {
       handle(fn: typeof handler) {
         handler = fn;
       },
-      close: cleanup,
+      async close() {
+        await cleanup();
+        if (failures.length === 1) throw failures[0];
+        if (failures.length) throw new AggregateError(failures, 'Sentry fixture requests failed');
+      },
     };
   } catch (error) {
     await cleanup();

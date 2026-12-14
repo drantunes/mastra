@@ -330,11 +330,13 @@ export function verifyReplay(capture: Capture) {
   );
   assert.equal(replay.repairedRevision, capture.repair.regression.after.revision);
   assert.notEqual(replay.replayRevision, replay.repairedRevision, 'Replay must restore the faulty revision');
+  const { baselineBlobSha, path } = replay.faultRegion;
   assert.ok(
-    error.investigation.citations.some(citation => {
-      const [, repository, path] = /^repository:([^:]+):[a-f0-9]{40}:(.+)$/i.exec(citation) ?? [];
-      return repository === capture.destinations.repository && path === replay.faultRegion.path;
-    }),
+    ![replay.restoredFromRevision, replay.repairedRevision, replay.replayRevision].includes(baselineBlobSha),
+    'The faulty file must be identified by its Git blob SHA, not a commit',
+  );
+  assert.ok(
+    error.investigation.citations.includes(`repository:${capture.destinations.repository}:${baselineBlobSha}:${path}`),
     'Replay must identify the original faulty source cited by the investigation',
   );
   assert.notEqual(

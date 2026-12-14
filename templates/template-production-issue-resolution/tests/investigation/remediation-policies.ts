@@ -6,18 +6,15 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { buildIntents, report } from '../helpers/approval-scenario.ts';
 import { createCheckout, executionAt } from '../helpers/checkout-fixture.ts';
-import { investigationRuntime } from '../helpers/investigation-runtime.ts';
-import { investigationWire, isRepositoryObject, repositoryResponse } from '../helpers/investigation-wire.ts';
+import { investigationFixture, investigationRuntime } from '../helpers/investigation-runtime.ts';
+import { isRepositoryObject, repositoryResponse } from '../helpers/investigation-wire.ts';
 import { json } from '../helpers/sentry-server.ts';
 
 test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => {
-  const wire = await investigationWire();
-  t.after(() => wire.close());
   let beforeRepositoryAccess: (() => Promise<void>) | undefined;
-  const runtime = await investigationRuntime({
+  const { wire, runtime } = await investigationFixture(t, {
     beforeRepositoryAccess: async () => beforeRepositoryAccess?.(),
   });
-  t.after(() => runtime.close());
   let issue: any;
   let ambiguous = true;
   let visible = false;
@@ -384,6 +381,10 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   let contentId: string | undefined;
   do {
     const page = await reviewer.call('observability_checkout', { operation: 'diff', offset, contentId }, execution);
+    assert.ok(
+      page.nextOffset === null || (Number.isInteger(page.nextOffset) && page.nextOffset > offset),
+      'Expected an advancing diff offset or the end of the patch',
+    );
     patch += page.diff;
     offset = page.nextOffset;
     contentId = page.contentId;
@@ -655,12 +656,15 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
     'Direct remediation must complete native verified review/publication through local provider fixtures',
   );
   const legacy = await investigationRuntime({ repository: 'https://github.com/example/checkout' });
-  t.after(() => legacy.close());
-  const legacyIncident = await legacy.deliver('legacy-repository-url');
-  const legacyBound = await legacy.bind(legacyIncident.card);
-  assert.equal(
-    (await report(legacyBound)).recorded,
-    true,
-    'Previously accepted repository URL mappings must retain scoped repository evidence',
-  );
+  try {
+    const legacyIncident = await legacy.deliver('legacy-repository-url');
+    const legacyBound = await legacy.bind(legacyIncident.card);
+    assert.equal(
+      (await report(legacyBound)).recorded,
+      true,
+      'Previously accepted repository URL mappings must retain scoped repository evidence',
+    );
+  } finally {
+    await legacy.close();
+  }
 });

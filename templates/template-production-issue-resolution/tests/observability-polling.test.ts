@@ -11,6 +11,7 @@ import { promisify } from 'node:util';
 import { connectionSchema } from '../src/core/contracts/observability-config-contracts.ts';
 import { createFactoryStorage } from '../src/core/storage.ts';
 import { IntakeStorage } from '../src/extensions/observability/storage.ts';
+import { cleanupStack } from './helpers/cleanup.ts';
 import { fixtureModel, runtime, signal, until } from './helpers/intake-runtime.ts';
 import { issue, json, sentryServer, type ProviderRequest } from './helpers/sentry-server.ts';
 
@@ -30,13 +31,16 @@ test('poll_and_webhook_reuse_one_terminal_recurrence', { timeout: 40000 }, async
 
 for (const backend of ['libsql', 'postgres'] as const) {
   test(`${backend} hybrid_poll_and_webhook_share_one_incident`, { timeout: 120000 }, async t => {
+    const cleanup = cleanupStack(t);
     const provider = await sentryServer();
-    t.after(() => provider.close());
+    cleanup(() => provider.close());
     const model = await fixtureModel();
-    t.after(() => model.close());
+    cleanup(() => model.close());
     const snapshot = issue('checkout-defect', { count: '10' });
     const firstPage: ProviderRequest[] = [];
-    provider.handle(request => {
+    let restartCheck: Promise<void> | undefined;
+    provider.handle(async request => {
+      if (restartCheck) await restartCheck;
       if (request.url.pathname.includes('/sentry/') && request.url.searchParams.get('project') === 'checkout') {
         if (!request.url.searchParams.has('cursor') && firstPage.length === 0) firstPage.push(request);
         else json(request.response, [snapshot]);
@@ -44,7 +48,7 @@ for (const backend of ['libsql', 'postgres'] as const) {
     });
     // The first page stays open across ten webhook commits and a real model turn.
     const app = await runtime(backend, model.endpoint, { ...provider, timeoutMs: 15000, leaseMs: 20000 });
-    t.after(() => app.close());
+    cleanup(() => app.close());
     await until(
       async () => firstPage.length,
       count => count === 1,
@@ -77,6 +81,9 @@ for (const backend of ['libsql', 'postgres'] as const) {
       state => state.polls[0]?.data.pages === 2 && !state.polls[0].data.backlog,
       'Both bounded pages must be committed',
     );
+    const resumed = provider.requests.find(request => request.url.searchParams.get('cursor') === 'page-two');
+    assert.ok(resumed, 'The second page must use the provider cursor');
+    assert.deepEqual(resumed.url.searchParams.getAll('project'), firstPage[0].url.searchParams.getAll('project'));
     assert.equal(complete.incidents.length, 1);
     assert.equal(complete.incidents[0].data.count, 10, 'Snapshot totals cover the same webhook occurrences');
     assert.equal(complete.handoffs.length, 1);
@@ -93,16 +100,24 @@ for (const backend of ['libsql', 'postgres'] as const) {
       'The second independent schedule must also complete',
     );
     assert.ok(slow.polls[0].data.nextDue - complete.polls[0].data.nextDue > 3500000);
-    const firstWindow = complete.polls[0].data.watermark!;
-    const beforeRestart = complete.polls[0].data.nextDue;
     await app.stop();
+    const stopped = await app.inspectPoll('sentry');
+    const firstWindow = stopped.watermark!;
     const priorRequests = provider.requests.length;
-    await app.start();
-    assert.equal(
-      (await app.snapshot('sentry')).polls[0].data.nextDue,
-      beforeRestart,
-      'Restart must retain the completed schedule',
-    );
+    let release!: () => void;
+    restartCheck = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    try {
+      await app.start();
+      assert.equal(
+        (await app.snapshot('sentry')).polls[0].data.nextDue,
+        stopped.nextDue,
+        'Restart must retain the completed schedule',
+      );
+    } finally {
+      release();
+    }
     await until(
       () => app.snapshot('sentry'),
       state => Date.parse(state.polls[0].data.watermark ?? '') > Date.parse(firstWindow),
@@ -152,10 +167,11 @@ for (const backend of ['libsql', 'postgres'] as const) {
 
   const recoveryOptions = { timeout: 120000, skip: backend === 'postgres' && missingPostgres };
   test(`${backend} poll_recovery_fences_stale_workers`, recoveryOptions, async t => {
+    const cleanup = cleanupStack(t);
     const provider = await sentryServer();
-    t.after(() => provider.close());
+    cleanup(() => provider.close());
     const model = await fixtureModel();
-    t.after(() => model.close());
+    cleanup(() => model.close());
     const pageOne = issue('recovered-issue', { count: '3' });
     const pageTwo = issue('recovered-issue', { count: '5', lastSeen: new Date().toISOString() });
     let phase = 'throttle';
@@ -183,7 +199,7 @@ for (const backend of ['libsql', 'postgres'] as const) {
       } else json(request.response, [pageTwo]);
     });
     const app = await runtime(backend, model.endpoint, provider);
-    t.after(() => app.close());
+    cleanup(() => app.close());
     const throttled = await until(
       () => app.snapshot('sentry'),
       state => state.polls[0]?.data.health === 'throttled',

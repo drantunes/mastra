@@ -147,6 +147,7 @@ export const captureSchema = z.object({
     replayRevision: sha,
     faultRegion: reference.extend({
       path: sourcePath,
+      baselineBlobSha: sha,
       baselineSha256: sha256,
       repairedSha256: sha256,
       replaySha256: sha256,

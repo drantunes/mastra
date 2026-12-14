@@ -43,7 +43,7 @@ test('replay matches a repository file cited by the original investigation', () 
   const path = 'jobs/indexer/worker.py';
   capture.replay.faultRegion.path = path;
   capture.signals[0]!.investigation.citations.push(
-    `repository:${capture.destinations.repository}:${'c'.repeat(40)}:${path}`,
+    `repository:${capture.destinations.repository}:${capture.replay.faultRegion.baselineBlobSha}:${path}`,
   );
   verifyReplay(captureSchema.parse(capture));
   capture.replay.faultRegion.path = 'worker.py';
@@ -288,6 +288,28 @@ test('replay capture rejects a mismatched baseline, reused occurrences and lost 
       'Replay must restore the faulty revision',
       value => {
         value.replay.replayRevision = value.replay.repairedRevision;
+      },
+    ],
+    'citation points to the repair': [
+      'Replay must identify the original faulty source',
+      value => {
+        const { repairedRevision, faultRegion } = value.replay;
+        value.signals[0]!.investigation.citations = [
+          value.signals[0]!.investigation.citations[0]!,
+          `repository:${value.destinations.repository}:${repairedRevision}:${faultRegion.path}`,
+        ];
+      },
+    ],
+    'different file at the same path': [
+      'Replay must identify the original faulty source',
+      value => {
+        value.replay.faultRegion.baselineBlobSha = 'f'.repeat(40);
+      },
+    ],
+    'commit used as a blob': [
+      'The faulty file must be identified by its Git blob SHA',
+      value => {
+        value.replay.faultRegion.baselineBlobSha = value.replay.repairedRevision;
       },
     ],
     'different faulty source': [

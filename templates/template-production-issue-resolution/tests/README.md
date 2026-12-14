@@ -1,6 +1,25 @@
-# Live capture record
+# Acceptance tests
 
-`F6_EVIDENCE_PATH` selects one external UTF-8 JSON file. There is no default, generated live data or fixture fallback. [The executable schema](../tests/helpers/capture-validation.ts) defines every field; the [unit fixture](../tests/fixtures/capture.ts) illustrates structure only and is not acceptance evidence.
+The [acceptance suite](captured-journeys.acceptance.test.ts) checks whether the events, Factory cards, approvals, commits and pull requests from a live run agree. It reads one JSON file offline. Review the original evidence separately.
+
+## Prepare the live capture record
+
+1. Follow the [operator guide](../docs/operator-guide.md) to investigate an error and a performance issue, review the repairs and reproduce the original error.
+2. Set `CONNECTION.MODE=both` and retain the webhook and polling receipts for the same Sentry issue. Verify one incident and one Factory card. If the repair uses another connection, [record a separate scenario](#separate-duplicate-and-repair-journeys).
+3. [Connect a second provider](../docs/provider-adapters.md). Keep its configuration diff, receipt, normalized incident, decision and card. For the supplier outage, keep the supplier response, report and unchanged revisions.
+4. Assemble the record manually using the [schema](helpers/capture-validation.ts) and [sample structure](fixtures/capture.ts). Remove credentials, raw logs and personal data. Save the UTF-8 JSON file outside the checkout.
+
+## Run the checks
+
+From the template root, set the absolute path to your record and run the suite.
+
+```sh
+LIVE_CAPTURE_PATH=/absolute/path/capture.json npm run test:acceptance
+```
+
+Run `npm run test:unit` to test the validator with fixtures without a live record.
+
+## Record format
 
 Use `schemaVersion: 1` and ISO timestamps with offsets, for example `2026-12-10T12:00:00Z`. Revisions are full lowercase 40-character Git SHAs. Every `evidence` string points to a retained sanitized source capture or source URL with a precise record locator. Record `repository` as `owner/name` consistently. IDs must come from their respective persisted source, not an invented correlation label; the four local `signals[].id` labels link sections of this index.
 
@@ -17,6 +36,8 @@ Use `schemaVersion: 1` and ISO timestamps with offsets, for example `2026-12-10T
 | `replay`             | Error `signalId`, `restoredFromRevision` (app baseline), `repairedRevision`, distinct `replayRevision`, `observedAt`, original `provider`, `connection`, `installation`, `project`, `issueId`, `incidentId`, `workItemId`, fresh `occurrenceId`, `retainedInvestigationIds`, `earlierFindings`, `evidence`. Capture the card readback, not just the restore command output.                                                                       |
 | `productionRecovery` | `{ "status": "unknown" }` until observed. Then use `status: "observed"`, `observedAt`, repaired `revision`, `evidence`.                                                                                                                                                                                                                                                                                                                           |
 
+## Signals
+
 Each signal contains `id`, `role`, `provider`, `connection`, `installation`, `project`, `issueId`, `occurrenceId`, `observedAt`, `incidentId`, `factoryOrgId`, `factoryProjectId`, `repository`, `workItemId`, `evidence`, plus:
 
 - `decision`: persisted `id`, `disposition: "forward"`, `reason`, matching `incidentId`, `evidence`.
@@ -30,25 +51,25 @@ Add `investigation.repositoryDiagnosis` with a `finding` excerpt present in the 
 
 Add top-level `performanceRepair` with its performance `signalId`, `workItemId`, human `approval` and `regression` in the same shapes as the error repair, `reviewedRevision`, `pullRequestUrl` and `evidence`. Approval belongs to the performance card and investigation and precedes final verification. The red/green regression runs must identify the faulty baseline and the exact verified, reviewed PR revision containing the performance change. The error and performance referrals must have distinct provider occurrences, native incident IDs, work-item IDs, forward-decision IDs, investigation IDs and approval IDs. The two repairs can share one reviewed PR and SHA, but cannot borrow each other's approval or report.
 
-Also include `performanceRepair.expectedOutcome` with `status: "ok"`, the authorized JSON `result` and `evidence` (the shopping-list workload-6 repair preserves the sum `21`). Each benchmark measurement has one `{ "status": "ok", "result": 21 }` outcome per sample. Before and after operation, inputs, workload, unit and sample count must match. Record the operation from the cited performance evidence in the signal's `measurement.operation` field, such as `demo.latency`. Both runs must match the observed operation, workload and unit. All outcomes must match the authorized expectation, and the after mean must improve. Keep slower, unchanged or incorrect results as failed evidence.
+Set `performanceRepair.expectedOutcome` to the authorized JSON `result`, `status: "ok"` and `evidence`. Record one outcome per sample. Both runs must match the observed operation, inputs, workload and unit. Preserve all samples, including failures. A successful repair lowers the mean while returning the expected result every time.
 
-Record whether verification, review and publication ran through the native direct workflow or an explicitly authorized operator fallback. Retain a stopped native workflow as stopped. A hosted reviewer comment made with the PR author's token is not a GitHub approval counting toward branch protection; record that limitation and unknown external CI separately.
+Record any manual verification, review or publication separately from the Factory run.
 
-Record `replay.faultRegion` with the monitored app path `src/scenarios/error.mjs` and the SHA-256 digest of the annotated error region at each revision. Capture the Git readbacks for `baselineSha256`, `repairedSha256` and `replaySha256` under `faultRegion.evidence`. For each digest, read both markers and the text between them, join the lines with LF and omit any newline after the closing marker. The replay digest must match the faulty baseline and differ from the repair. A new replay commit can include unrelated changes outside that region.
+## Replay
+
+Set `replay.faultRegion.path` to the repository-relative file path from the error investigation's `repository:<owner/name>:<blob-sha>:<path>` citation. Include that citation in the report and record the SHA-256 digest of the faulty region at each revision. Capture the Git readbacks for `baselineSha256`, `repairedSha256` and `replaySha256` under `faultRegion.evidence`. For each digest, read both markers and the text between them, join the lines with LF and omit any newline after the closing marker. The replay digest must match the faulty baseline and differ from the repair. A new replay commit can include unrelated changes outside that region.
 
 ## Separate duplicate and repair journeys
 
 The duplicate-delivery journey can retain the original report-only Sentry connection and its card while the separately authorized repair journey uses a fresh direct-policy connection and its own card. These are independent scoped scenarios, even when the Sentry issue and target repository are the same. Do not repoint the pre-existing Sentry integration to obtain repair evidence.
 
-For independent capture, add `duplicate.scenario` with all signal fields listed above **except `role`**, plus `provider: "sentry"` and `remediation: "report-only"`. Give it its own `id`, `connection`, `incidentId`, `workItemId`, persisted decision and investigation, each with its retained evidence reference. Set `duplicate.signalId` to this scenario's `id`. The scenario's Factory organization/project and repository must match `destinations`, and its Sentry project must match `destinations.sentryProject`.
+When the same card covers both checks, set `duplicate.signalId` to the error signal's ID and omit `duplicate.scenario`.
 
-Both delivery records must match that scenario's complete provider, connection, installation, project, issue, incident and work-item identity. `scopedWorkItemIds` must be exactly `[scenario.workItemId]`, based on the complete matching-card query for that connection. A repair card on a different connection is outside that query's scope; do not combine cards or deliveries from the two scenarios.
+For a separate report-only card, add `duplicate.scenario` with the signal fields except `role`. Use `provider: "sentry"` and `remediation: "report-only"`. Keep the same destinations but use this card's own connection, incident, decision and investigation. Set `duplicate.signalId` to the scenario ID.
 
-Keep `signals` unchanged at four roles. Its `error` record identifies the authorized repair journey, and the repair approval, investigation and PR remain bound to that error card. The independent report-only scenario cannot supply a repair approval or replace the repair card. Replay also continues to reference the repair journey's error card.
+Both deliveries must match the selected issue, connection and card. Confirm that `scopedWorkItemIds` contains only that card. Keep the repair and replay tied to the original error signal.
 
-For existing captures where duplicate transport and repair genuinely used the same scoped signal, omit `duplicate.scenario` and keep `duplicate.signalId` equal to the error signal's `id`. Both deliveries and the single-card query then bind to that original error signal, preserving the existing format.
-
-The repair contains:
+## Repair
 
 - `approval`: durable action/decision `id`, human `actor`, matching `workItemId` and `investigationId`, `approvedAt`, `evidence`.
 - `regression`: fixed `command`, `before` and `after`, each with `revision`, `exitCode`, `evidence`. The faulty run exits 1 through 255; the repaired run exits 0. Keep the assertion output showing the intended failure in its source capture.

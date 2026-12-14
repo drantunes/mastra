@@ -1,49 +1,51 @@
 # Production Issue Resolution
 
-Send a production error or metric alert from Sentry or another monitoring tool. Mastra groups related observations, records a pre-triage decision and sends eligible incidents to Factory for a cited investigation. A person can authorize a confirmed repair and inspect its tested revision and reviewed change request.
+Turn monitoring alerts into investigations in Mastra Factory. Mastra groups related events, identifies the responsible repository and sends actionable incidents to Factory. Each investigation cites its evidence. You decide whether to authorize a fix.
+
+<a class="inline-block mt-3" href="https://projects.mastra.ai/~/projects/create/https:/github.com/mastra-ai/template-production-issue-resolution" aria-label="Deploy to Mastra Platform"><img src="https://svgbutton.com/v1/button.svg?paddingX=2&paddingY=2" alt="Deploy to Mastra Platform" width="114" height="38" /></a>
 
 ## Why we built this
 
-One checkout failure can trigger dozens of alerts. The template groups them into one incident and uses your service mapping to identify the repository that owns it, while retaining the observations and earlier investigation when the issue recurs.
+A single bug can trigger dozens of monitoring alerts. Grouping them into one incident gives the team one place to review the evidence, track a fix and revisit earlier findings if the error returns.
 
 ## Prerequisites
 
-- **[OpenAI API key](https://platform.openai.com/api-keys)**: set `OPENAI_API_KEY` for pre-triage. Also enroll the key under Factory **Settings → Providers** for the operator running investigation sessions.
-- **[Sentry integration](https://docs.sentry.io/integrations/integration-platform/webhooks/)**: set `SENTRY_PROJECT_ID`, `SENTRY_INSTALLATION_ID` and `SENTRY_CLIENT_SECRET` from your project and integration. For polling and on-demand evidence, also set `SENTRY_ORGANIZATION` and `SENTRY_AUTH_TOKEN` with issue read access. Set `APPLICATION_REPOSITORY` to the monitored GitHub repository URL. [Connection setup](docs/observability.md)
-- **[Factory project and repository access](docs/storage.md#managed-execution)**: authorize source control for the dedicated target repository before investigation. Set `FACTORY_ORG_ID` and `FACTORY_PROJECT_ID` after creating the Factory project. Local development uses organization `local` and a file database; hosted execution requires attached storage and an authenticated account. Keep the generated `FACTORY_CREDENTIAL_ENCRYPTION_KEY` with that database. [Storage and deployment](docs/storage.md) · [Dedicated GitHub App setup](docs/operator-guide.md#configure-a-dedicated-github-app-for-hosted-factory)
+- **[OpenAI API key](https://platform.openai.com/api-keys)**. Set `OPENAI_API_KEY` for pre-triage and enroll the key in Factory under **Settings → Providers** for investigations.
+- **[Sentry](https://docs.sentry.io/api/events/list-an-organizations-issues/)**. For local polling, set `SENTRY_ORGANIZATION`, `SENTRY_PROJECT_ID` (numeric ID), `SENTRY_INSTALLATION_ID` (integration installation UUID) and `SENTRY_AUTH_TOKEN` with `event:read` access. Set `APPLICATION.SERVICE` to the project slug.
+- **[GitHub access](https://github.com/mastra-ai/mastra/blob/main/templates/template-production-issue-resolution/docs/operator-guide.md#connect-factory-to-github)**. For local development, configure a dedicated GitHub App. Set `APPLICATION_REPOSITORY` to the repository URL and `APPLICATION.BRANCH` if the branch differs from `main`.
 
 ## Quickstart 🚀
 
 1. **Create the project**
-   - Run `npx create-mastra@latest production-issue-resolution --template production-issue-resolution --no-install`, then `cd production-issue-resolution` when the template is available in the catalog. In a Mastra source checkout, open `templates/template-production-issue-resolution` instead.
+   - Run `npx create-mastra@latest production-issue-resolution --template production-issue-resolution --no-install`.
+   - Run `cd production-issue-resolution`.
 2. **Set up the project**
-   - Run `cp .env.example .env`, then `npm run setup` to install dependencies and generate the encryption key. Setup also creates `.env` if it is missing and preserves existing assignments.
-   - Fill in the credentials described under Prerequisites. Leave `SENTRY_PROJECT_ID` blank until the Factory project exists.
-3. **Create the Factory project**
-   - Run `npm run dev`, open [Factory](http://127.0.0.1:4111) and create **Checkout incidents**. Enroll the operator's model provider and authorize source control.
-   - Copy the project ID from its URL into `FACTORY_PROJECT_ID`; set `FACTORY_ORG_ID=local` for local operation.
-4. **Connect monitoring**
-   - Complete the Sentry and repository values, review the application mapping in [`src/configs/observability.ts`](src/configs/observability.ts) and restart. Open **Production issues** in **Checkout incidents**.
-   - Send the shopping-list `error` scenario using the [operator guide](docs/operator-guide.md). Inspect its persisted decision at `/observability/connections/checkout-sentry`. A `forward` decision queues a native work item for investigation; the default remediation policy produces a report.
+   - Run `npm run setup` to install dependencies, create `.env` and generate the credential encryption key.
+   - Add the OpenAI key and GitHub App credentials to `.env`. Leave `SENTRY_PROJECT_ID` blank until the Factory project exists.
+3. **Create a Factory project**
+   - Run `npm run dev` and open `http://127.0.0.1:4111` in a new tab. Create **Service incidents**, enroll your model key and connect the repository.
+   - In `.env`, set `FACTORY_ORG_ID=local` and copy the project ID from the Factory URL into `FACTORY_PROJECT_ID`.
+4. **Start monitoring**
+   - Fill in the remaining prerequisites, set `CONNECTION.MODE=poll` and [check your Sentry region and environment](https://github.com/mastra-ai/mastra/blob/main/templates/template-production-issue-resolution/docs/observability.md#sentry-polling). Restart `npm run dev`.
+   - Trigger a test error in the monitored environment. After the next poll, open `http://127.0.0.1:4111/observability/connections/sentry/collections/incidents` in a new tab to check the decision. For a `forward` decision, open **Factory → Service incidents → Production issues** to read the investigation. The default policy only produces a report.
 
 ## Try it out
 
-- Send the same scoped Sentry issue through webhook and polling. Confirm one incident and one Factory work item. [Capture both deliveries](docs/operator-guide.md#capture-duplicate-transport-another-provider-and-an-outage).
-- Investigate the shopping-list latency scenario, then compare the same workload, units and sample count before and after an authorized repair. [Run the investigation](docs/operator-guide.md#capture-the-error-and-latency-journey).
-- Send an external dependency failure. Inspect the report and confirm that no application source changed.
-- Restore the isolated error after a repair, generate a fresh occurrence and inspect the original work item's retained investigation. [Capture recurrence](docs/operator-guide.md#capture-recurrence).
+- [Enable webhooks alongside polling](https://github.com/mastra-ai/mastra/blob/main/templates/template-production-issue-resolution/docs/observability.md#sentry). Deliver the same issue both ways and check that Factory shows a single card.
+- [Run the optional demo](https://github.com/mastra-ai/mastra/blob/main/templates/template-production-issue-resolution/examples/monitored-app/README.md). Trigger `external-dependency` and check that the investigation identifies the supplier outage without changing application code.
+- [Review a proposed fix](https://github.com/mastra-ai/mastra/blob/main/templates/template-production-issue-resolution/docs/operator-guide.md#review-a-fix). Compare the commit tested by the builder and the independent reviewer with the pull request head.
 
 ## Customization
 
-- Ask your coding agent: “Explore this template and propose a plan to add a Waiting for evidence phase before making changes.” The editable board is in `src/configs/observability-board.ts`.
-- Add a provider or specialize a connection's filters in `src/configs/observability.ts`. [Provider adapter guide](docs/provider-adapters.md) · [Configuration guide](docs/observability.md)
+- Ask your coding agent, “Explore the monitoring configuration and propose a plan to route background jobs and API errors to different repositories before making changes.”
+- [Map a service to a branch or subdirectory](https://github.com/mastra-ai/mastra/blob/main/templates/template-production-issue-resolution/docs/observability.md#map-an-application) or [connect another monitoring provider](https://github.com/mastra-ai/mastra/blob/main/templates/template-production-issue-resolution/docs/provider-adapters.md).
 
-## Operator guide
+## Deployment
 
-Follow the [integrated walkthrough](docs/operator-guide.md) for approvals, evidence capture, matched benchmarks and recurrence. Use `F6_EVIDENCE_PATH=/absolute/external/capture.json npm run test:acceptance` to check recorded live relationships. Missing evidence fails; unit examples do not establish live acceptance. Production recovery stays unknown until observed.
+Use a Factory-enabled project with [persistent storage](https://github.com/mastra-ai/mastra/blob/main/templates/template-production-issue-resolution/docs/storage.md#managed-execution). Follow the [operator guide](https://github.com/mastra-ai/mastra/blob/main/templates/template-production-issue-resolution/docs/operator-guide.md) to connect GitHub, approve repairs and confirm recovery.
 
 ## About Mastra templates
 
-This template is developed in the [Mastra monorepo](https://github.com/mastra-ai/mastra/tree/main/templates).
+This is an official Mastra template. Official templates live in the [Mastra monorepo](https://github.com/mastra-ai/mastra/tree/main/templates) and sync to standalone repositories.
 
-[Want to contribute?](https://github.com/mastra-ai/mastra/blob/main/CONTRIBUTING.md)
+[Want to contribute?](https://github.com/mastra-ai/mastra/blob/main/templates/template-production-issue-resolution/CONTRIBUTING.md)

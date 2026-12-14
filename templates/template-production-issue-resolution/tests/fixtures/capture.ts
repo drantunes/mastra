@@ -52,6 +52,7 @@ export function unitCapture(): Capture {
     },
   }));
   const error = signals[0]!;
+  error.investigation.citations.push(`repository:${destinations.repository}:${baseline}:src/scenarios/error.mjs`);
   const performance = signals[1]!;
   performance.kind = 'performance';
   performance.measurement = {

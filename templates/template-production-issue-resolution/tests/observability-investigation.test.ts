@@ -33,7 +33,10 @@ import type { FactoryTransitionResult } from '@mastra/factory';
 import { toBoardSource } from '@mastra/factory/boards/project-boards';
 
 const require = createRequire(import.meta.url);
-const backends = ['libsql', ...(process.env.F4_TEST_POSTGRES_URL ? ['postgres'] : [])] as ('libsql' | 'postgres')[];
+const backends = ['libsql', ...(process.env.GOVERNANCE_TEST_POSTGRES_URL ? ['postgres'] : [])] as (
+  | 'libsql'
+  | 'postgres'
+)[];
 type Runtime = Awaited<ReturnType<typeof investigationRuntime>>;
 type Bound = Awaited<ReturnType<Runtime['bind']>>;
 async function report(
@@ -1074,7 +1077,7 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
         const waiting = await currentCard(runtime, direct.card.id);
         const store = runtime.integration.store;
         const markPending = store.setBuildIntentTransitionPending.bind(store);
-        // F14-IR-007: lose the process immediately after the durable marker, before Factory receives the move.
+        // Lose the process immediately after the durable marker, before Factory receives the move.
         store.setBuildIntentTransitionPending = async (...args) => {
           const marked = await markPending(...args);
           if (marked && args[3]) throw new Error('Process interrupted before dispatch');
@@ -1190,8 +1193,8 @@ test('handoff_restart_creates_one_investigation', { timeout: 120000 }, async t =
         };
       } else {
         const { Pool } = require('pg');
-        const pool = new Pool({ connectionString: process.env.F4_TEST_POSTGRES_URL });
-        const name = `f4_move_${randomUUID().replaceAll('-', '')}`;
+        const pool = new Pool({ connectionString: process.env.GOVERNANCE_TEST_POSTGRES_URL });
+        const name = `approval_move_${randomUUID().replaceAll('-', '')}`;
         let installedFunction = false;
         let installedTrigger = false;
         restore = async () => {

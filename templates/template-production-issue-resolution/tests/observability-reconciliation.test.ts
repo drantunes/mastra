@@ -122,7 +122,10 @@ test('polls a healthy connection when an earlier poll claim fails', { timeout: 1
   }
 });
 
-const backends = ['libsql', ...(process.env.F4_TEST_POSTGRES_URL ? ['postgres'] : [])] as ('libsql' | 'postgres')[];
+const backends = ['libsql', ...(process.env.GOVERNANCE_TEST_POSTGRES_URL ? ['postgres'] : [])] as (
+  | 'libsql'
+  | 'postgres'
+)[];
 const require = createRequire(import.meta.url);
 type StoredIssueAction = { id: string; incident: string | null; data: IssueAction };
 async function fixture(
@@ -848,7 +851,7 @@ test('issue_action_reads_are_bounded_by_incident', { timeout: 120000 }, async t 
           client.close();
         }
       } else {
-        const client = new (require('pg').Client)({ connectionString: process.env.F4_TEST_POSTGRES_URL });
+        const client = new (require('pg').Client)({ connectionString: process.env.GOVERNANCE_TEST_POSTGRES_URL });
         await client.connect();
         try {
           await client.query(`ANALYZE ${tables.issueActions}`);

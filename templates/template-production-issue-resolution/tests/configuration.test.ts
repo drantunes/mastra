@@ -136,15 +136,15 @@ test('repeated and concurrent setup repairs scaffold keys while preserving all e
 
 test('environment is loaded from project root without replacing injected deployment values', async () => {
   const root = await mkdtemp(join(temporary, 'environment-'));
-  await writeFile(join(root, '.env'), 'F1_ENVIRONMENT_PROBE=from-file\nF1_INJECTED_PROBE=from-file\n');
+  await writeFile(join(root, '.env'), 'CONFIG_ENVIRONMENT_PROBE=from-file\nCONFIG_INJECTED_PROBE=from-file\n');
   const module = new URL('../src/core/environment.ts', import.meta.url).href;
-  const env: NodeJS.ProcessEnv = { ...process.env, MASTRA_PROJECT_ROOT: root, F1_INJECTED_PROBE: 'from-host' };
-  delete env.F1_ENVIRONMENT_PROBE;
+  const env: NodeJS.ProcessEnv = { ...process.env, MASTRA_PROJECT_ROOT: root, CONFIG_INJECTED_PROBE: 'from-host' };
+  delete env.CONFIG_ENVIRONMENT_PROBE;
   await node(
     [
       '--input-type=module',
       '-e',
-      `import assert from 'node:assert/strict'; import { loadProjectEnvironment } from ${JSON.stringify(module)}; loadProjectEnvironment(); assert.equal(process.env.F1_ENVIRONMENT_PROBE, 'from-file'); assert.equal(process.env.F1_INJECTED_PROBE, 'from-host');`,
+      `import assert from 'node:assert/strict'; import { loadProjectEnvironment } from ${JSON.stringify(module)}; loadProjectEnvironment(); assert.equal(process.env.CONFIG_ENVIRONMENT_PROBE, 'from-file'); assert.equal(process.env.CONFIG_INJECTED_PROBE, 'from-host');`,
     ],
     temporary,
     env,

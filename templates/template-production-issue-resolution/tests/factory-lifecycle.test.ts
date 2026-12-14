@@ -316,33 +316,32 @@ test('managed_factory_storage_survives_restart', { timeout: 360_000 }, async t =
   const backends = [
     {
       provider: 'turso',
-      variables: ['F1_TEST_TURSO_URL', 'F1_TEST_TURSO_TOKEN'],
+      variables: ['FACTORY_TEST_TURSO_URL', 'FACTORY_TEST_TURSO_TOKEN'],
       configuration: () => ({
         DATABASE_PROVIDER: 'turso',
-        TURSO_DATABASE_URL: process.env.F1_TEST_TURSO_URL,
-        TURSO_AUTH_TOKEN: process.env.F1_TEST_TURSO_TOKEN,
+        TURSO_DATABASE_URL: process.env.FACTORY_TEST_TURSO_URL,
+        TURSO_AUTH_TOKEN: process.env.FACTORY_TEST_TURSO_TOKEN,
       }),
     },
     {
       provider: 'neon',
-      variables: ['F1_TEST_NEON_URL'],
-      configuration: () => ({ DATABASE_PROVIDER: 'neon', DATABASE_URL: process.env.F1_TEST_NEON_URL }),
+      variables: ['FACTORY_TEST_NEON_URL'],
+      configuration: () => ({ DATABASE_PROVIDER: 'neon', DATABASE_URL: process.env.FACTORY_TEST_NEON_URL }),
     },
     {
       provider: 'postgres',
-      variables: ['F1_TEST_POSTGRES_URL'],
-      configuration: () => ({ DATABASE_PROVIDER: 'postgres', DATABASE_URL: process.env.F1_TEST_POSTGRES_URL }),
+      variables: ['FACTORY_TEST_POSTGRES_URL'],
+      configuration: () => ({ DATABASE_PROVIDER: 'postgres', DATABASE_URL: process.env.FACTORY_TEST_POSTGRES_URL }),
     },
   ];
   // Every attachment is a separate subtest. Missing one never suppresses another backend's evidence.
-  // The focused script uses Node's explicit skip pattern; F1_TEST_BACKENDS is intentionally ignored.
   for (const backend of backends) {
     await t.test(backend.provider, async subtest => {
       const missing = backend.variables.filter(name => !process.env[name]?.trim());
       assert.equal(
         missing.length,
         0,
-        `Missing required ${backend.provider} attachment: ${missing.join(', ')}. Full F1 verification requires all three managed backends.`,
+        `Missing required ${backend.provider} attachment: ${missing.join(', ')}. Full lifecycle verification requires all three managed backends.`,
       );
       await restartJourney(subtest, backend.provider, backend.configuration());
     });
@@ -400,8 +399,8 @@ const githubApp = {
 };
 
 async function githubLifecycle(t: TestContext) {
-  const databaseUrl = process.env.F1_TEST_POSTGRES_URL;
-  assert.ok(databaseUrl?.trim(), 'The hosted GitHub lifecycle tests require an isolated F1_TEST_POSTGRES_URL');
+  const databaseUrl = process.env.FACTORY_TEST_POSTGRES_URL;
+  assert.ok(databaseUrl?.trim(), 'The hosted GitHub lifecycle tests require an isolated FACTORY_TEST_POSTGRES_URL');
   const root = await mkdtemp(join(tmpdir(), 'production-issues-github-'));
   const orgId = randomUUID();
   const exchanges: Array<{ code: string; redirectUri: string }> = [];

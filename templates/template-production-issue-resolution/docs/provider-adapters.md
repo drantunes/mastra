@@ -8,31 +8,32 @@ Add this connection after the conditional Sentry block in [`src/configs/observab
 
 ```ts
 connections.push({
-  id: 'checkout-generic',
+  id: 'indexer-generic',
+  mode: 'webhook',
   provider: 'generic',
   orgId: application.orgId,
-  installation: 'checkout-monitor',
-  projects: ['checkout'],
-  secretEnv: 'CHECKOUT_WEBHOOK_SECRET',
-  applications: [{ ...application, project: 'checkout', service: 'checkout' }],
+  installation: 'indexer-monitor',
+  projects: ['indexer'],
+  secretEnv: 'GENERIC_WEBHOOK_SECRET',
+  applications: [{ ...application, project: 'indexer', service: 'indexer' }],
 });
 ```
 
-The explicit `service: 'checkout'` matches the payload below, including when the integrated guide sets shared `APPLICATION.SERVICE` to a different Sentry project slug. Reuse the trusted repository and Factory routing, but select this sender's project/service pair explicitly.
+Set the project and service to match the sender. Explicit webhook mode keeps this connection independent of Sentry polling.
 
-Set `CHECKOUT_WEBHOOK_SECRET` server-side to `whsec_` followed by a base64-encoded random signing key. Restart. Send the following JSON to `POST /webhooks/observability/checkout-generic`, using a fresh occurrence and delivery ID for each new observation:
+Set `GENERIC_WEBHOOK_SECRET` server-side to `whsec_` followed by at least 32 random bytes encoded as standard base64. Restart. Send the following JSON to `POST /webhooks/observability/indexer-generic`, using a fresh occurrence and delivery ID for each new observation:
 
 ```json
 {
-  "installation": "checkout-monitor",
+  "installation": "indexer-monitor",
   "signal": {
-    "incidentId": "checkout-summary-error",
+    "incidentId": "indexer-summary-error",
     "occurrenceId": "event-001",
     "kind": "runtime_error",
     "severity": "error",
-    "summary": "Shopping-list item summary failed",
-    "project": "checkout",
-    "service": "checkout",
+    "summary": "Document indexing failed",
+    "project": "indexer",
+    "service": "indexer",
     "environment": "production",
     "observedAt": "2026-12-10T12:00:00Z",
     "references": [{ "kind": "event", "id": "event-001" }]
@@ -42,7 +43,7 @@ Set `CHECKOUT_WEBHOOK_SECRET` server-side to `whsec_` followed by a base64-encod
 
 Replace the timestamp with the actual observation time. Header `webhook-id` is the stable delivery ID; `webhook-timestamp` is the current Unix time in seconds. Compute HMAC-SHA256 over the exact bytes of `<webhook-id>.<webhook-timestamp>.<body>`, using the base64-decoded portion after `whsec_`. Send `webhook-signature: v1,<base64 digest>`. Requests outside the five-minute timestamp window fail. Retrying a receipt must preserve its delivery identity and body; a new occurrence keeps the incident ID and changes the occurrence ID. The provider returns `unsupported` for on-demand evidence, so findings must retain that limitation.
 
-A `202` acknowledges a durable receipt, not an investigation result. As an organization administrator, read `GET /observability/connections/checkout-generic` for capabilities and connection status, then `/collections/incidents` for decisions and metrics. Follow `nextCursor` for further sanitized records. Resend the same delivery and verify it counts once. A persisted `forward` decision must bind to a native work item in the mapped Factory project. Record that relationship for the [live extension journey](operator-guide.md#capture-duplicate-transport-another-provider-and-an-outage).
+A `202` confirms receipt. As an organization administrator, check `GET /observability/connections/indexer-generic/collections/incidents` for the decision. Resend the same delivery and verify it counts once. For a `forward` decision, check the card in the mapped Factory project.
 
 ## Implement a provider-specific adapter
 
@@ -58,7 +59,7 @@ Set `capabilities.evidence` and implement `readEvidence({ kind, incident, settin
 
 ## Sentry project slugs
 
-For a hybrid Sentry connection that authorizes numeric project IDs, set `sentryProjectSlugs` on the connection when metric webhooks carry project slugs. For example, `{"checkout":"42"}` maps alerts for `checkout` to project `42`. Use `checkout` as the application service when it matches the normalized alert and issue service.
+For a hybrid Sentry connection that authorizes numeric project IDs, set `sentryProjectSlugs` on the connection when metric webhooks carry project slugs. For example, `{"indexer":"42"}` maps alerts for `indexer` to project `42`. Use `indexer` as the application service when it matches the normalized alert and issue service.
 
 ## Polling adapters
 
@@ -70,7 +71,7 @@ The worker owns scheduling, leases and page commits. Use stable occurrence IDs a
 
 Run the shared [intake journeys](../tests/observability-intake.test.ts) through real signed HTTP and persistent storage. Cover invalid authentication, wrong installation/project, bounded payloads, duplicate delivery, restart and stored forward/card links. Keep paid models or unavailable provider APIs at the outer wire boundary of deterministic tests.
 
-For polling, extend the shared [polling journeys](../tests/observability-polling.test.ts). Include provider failure after a committed page, rollback of a partially admitted page, lease takeover, stale writes, throttling and graceful shutdown. For live acceptance, retain the second provider's actual receipt, normalized incident, decision, native card and adapter diff in the external [capture record](capture-record.md). Unit fixtures establish verifier behavior only.
+For polling, extend the shared [polling journeys](../tests/observability-polling.test.ts). Include provider failure after a committed page, rollback of a partially admitted page, lease takeover, stale writes, throttling and graceful shutdown.
 
 ## Provider issue writes
 

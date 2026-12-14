@@ -25,7 +25,7 @@ A local HTTP client must send the origin on writes, for example:
 curl http://127.0.0.1:4111/web/factory/projects \
   -H 'Origin: http://127.0.0.1:4111' \
   -H 'Content-Type: application/json' \
-  --data '{"name":"Checkout incidents"}'
+  --data '{"name":"Service incidents"}'
 ```
 
 Local access resolves to user `local` in organization `local`. Enroll your OpenAI key in Factory's provider settings for this operator. The server's `OPENAI_API_KEY` assignment does not automatically enroll an account or grant a hosted account access to shared credentials. Provider settings return credential status, not the stored key. Account credentials use AES-256-GCM encryption through Factory's public encryption extension.
@@ -44,7 +44,7 @@ The board starts at Received. Investigating uses Factory's bundled `factory-tria
 
 Attach Turso, Neon or PostgreSQL and set the variables in the table. Keep `FACTORY_CREDENTIAL_ENCRYPTION_KEY` stable across deployment replicas and restarts. Configure the authorized organization and Factory project IDs to install the board.
 
-Platform deployment indicators, or `NODE_ENV=production` outside `mastra dev`, disable the local identity. Factory then configures its default Platform authentication and managed sandbox. Enroll model credentials in the signed-in Factory account's settings and authorize a source-control connection before repository operations. Hosted deployment and live model sessions require their own verification.
+Platform deployment indicators, or `NODE_ENV=production` outside `mastra dev`, disable the local identity. Factory then configures its default Platform authentication and managed sandbox. Enroll model credentials in the signed-in Factory account's settings and authorize a source-control connection before repository operations.
 
 A managed deployment runs the built server with `node .mastra/output/index.mjs` and the dependencies packaged by `npm run build`. The source project’s `npm start` uses the Mastra CLI and requires its development dependencies.
 
@@ -52,14 +52,11 @@ A managed deployment runs the built server with `node .mastra/output/index.mjs` 
 
 Restart with the same persistent database, encryption key and project configuration. Roll back application code together with its existing persistent database and key; do not generate a replacement key over encrypted credentials. Back up the database and key according to the chosen provider's procedure.
 
-## Checks
+## Storage tests
 
-Run commands from this template directory. The independently packaged monitored application under `examples/monitored-app` has separate checks.
+Use isolated test databases. Both commands rebuild the server and test persistence across restarts.
 
-- `npm run test:unit` verifies selection rules, local boundaries, environment loading and repeat-safe setup.
-- `npm run typecheck` and `npm run format:check` verify types and formatting.
-- `npm run test:integration:postgres` is the local acceptance check, verified with file-backed LibSQL and PostgreSQL 16. It rebuilds the application and checks project and board persistence across fresh processes, local credential enrollment, cross-origin mutation refusal and invalid managed startup. Set `F1_TEST_POSTGRES_URL` to a dedicated PostgreSQL test database.
-- `npm run test:integration` also includes the attached Turso and Neon restart tests for Mastra Platform validation. Those attached environments and hosted execution have not yet been verified. The full suite requires `F1_TEST_TURSO_URL`, `F1_TEST_TURSO_TOKEN`, `F1_TEST_NEON_URL` and `F1_TEST_POSTGRES_URL`; missing attachments fail explicitly.
-- Integration tests create and delete only their own test projects and do not call a model. The local acceptance script explicitly excludes the Turso and Neon subtests.
-
-Tests isolate server environment variables and use disposable local roots. `F1_TEST_BACKENDS` does not affect the full suite.
+| Command                             | Required variables                                                                                         |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `npm run test:integration:postgres` | `FACTORY_TEST_POSTGRES_URL`                                                                                |
+| `npm run test:integration`          | `FACTORY_TEST_POSTGRES_URL`, `FACTORY_TEST_TURSO_URL`, `FACTORY_TEST_TURSO_TOKEN`, `FACTORY_TEST_NEON_URL` |

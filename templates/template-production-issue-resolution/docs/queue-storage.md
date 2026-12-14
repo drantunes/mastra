@@ -25,24 +25,15 @@ For rollback, call `rollback` with `{}` **before** restarting old binaries. The 
 Capture only the required collection:
 
 ```sh
-node scripts/observability-diagnostics.mjs http://127.0.0.1:4111/observability/connections/checkout incidents > incidents.ndjson
+node scripts/observability-diagnostics.mjs http://127.0.0.1:4111/observability/connections/sentry incidents > incidents.ndjson
 ```
 
 Omit the collection to print the summary. For an authenticated hosted session, supply the cookie through `OBSERVABILITY_ADMIN_COOKIE`; the tool does not print it or follow redirects. The exporter streams one page at a time and rejects repeated cursors.
 
-| Previous consumer                                  | Migration                                                                                                                                                                               |
-| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Normal administrator connection route              | Bounded summary by default; select a collection for detail.                                                                                                                             |
-| `tests/helpers/intake-runtime.ts` aggregate helper | Reassembles its test-only aggregate by following bounded HTTP collection pages.                                                                                                         |
-| Operator and provider guides                       | Point to summary or relevant collection pages and instruct callers to follow the cursor.                                                                                                |
-| Capture tooling                                    | Existing capture verification reads supplied artifacts and has no HTTP snapshot dependency. The new diagnostic exporter produces summary JSON or collection NDJSON for those artifacts. |
-| Existing HTTP clients requiring the old response   | Explicitly request `?format=legacy` while migrating. The opt-in response retains all historical arrays and is intentionally unbounded.                                                  |
-| In-process `IntakeStorage.snapshot()` users        | Deprecated compatibility aggregation over collection pages; retained for existing tests and integrations. Use `summary()` or `detail()` for routine reads.                              |
+For older clients, `?format=legacy` returns all historical arrays without pagination. Migrate to collection pages or use `summary()` and `detail()` in place of `IntakeStorage.snapshot()`.
 
 ## Regression evidence
 
-Run `npm run test:queues` on Node 24. Set `QUEUE_TEST_POSTGRES_URL` to an isolated PostgreSQL database to run both backend cases. The suite also accepts `F3_TEST_POSTGRES_URL` or `F2_TEST_POSTGRES_URL`. It constructs a legacy schema, performs resumable backfill and final reconciliation, checks concurrent writes and rollback, races two storage instances 20 times for one runnable task among 10,000 completed tasks, recovers an expired lease, checks handoff ownership and replay/invalidation, and traverses bounded diagnostic pages.
+Run `npm run test:queues` on Node 24 to check migration, rollback, concurrent claims and diagnostic pagination. Set `QUEUE_TEST_POSTGRES_URL` or `OBSERVABILITY_TEST_POSTGRES_URL` to an isolated database for PostgreSQL coverage.
 
-The reconciliation suite exercises receipt, poll and supersession action reads with 10,000 unrelated actions. Run `npm run test:reconciliation` with `F4_TEST_POSTGRES_URL` set to a separate isolated PostgreSQL database to verify both backends.
-
-The suite repeats the review's idle-claim measurement at 0, 1,000 and 10,000 completed tasks, with three warm-ups and nine measured calls. It records median claim latency and UTF-8 diagnostic summary bytes before HTTP framing, alongside the review's 19.33 ms and 1,477,059 bytes at 10,000. Queue row bounds, page bounds, exact claims, projection equality and index query plans are the regression assertions; host timing is diagnostic only. PostgreSQL plan checks disable sequential scans because tiny binding collections can otherwise legitimately prefer them. Hosted latency and throughput require separate evidence.
+Run `npm run test:reconciliation` with `GOVERNANCE_TEST_POSTGRES_URL` to check issue actions on both backends.

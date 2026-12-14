@@ -44,6 +44,18 @@ test('capture verifier calculates measured change and accepts complete linked un
   verifyReplay(capture);
 });
 
+test('replay matches a repository file cited by the original investigation', () => {
+  const capture = unitCapture();
+  const path = 'jobs/indexer/worker.py';
+  capture.replay.faultRegion.path = path;
+  capture.signals[0]!.investigation.citations.push(
+    `repository:${capture.destinations.repository}:${'c'.repeat(40)}:${path}`,
+  );
+  verifyReplay(captureSchema.parse(capture));
+  capture.replay.faultRegion.path = 'worker.py';
+  assert.throws(() => verifyReplay(captureSchema.parse(capture)), /original faulty source/);
+});
+
 test('performance evidence compares the full observation instant across timezone offsets', () => {
   const input = unitCapture();
   const performance = input.signals[1]!;
@@ -71,7 +83,7 @@ test('capture causality preserves strict ordering within one millisecond', () =>
 });
 
 test('capture reader fails closed for absent, malformed and repository-local records', async () => {
-  await assert.rejects(loadCapture(''), /F6_EVIDENCE_PATH/);
+  await assert.rejects(loadCapture(''), /LIVE_CAPTURE_PATH/);
   await assert.rejects(loadCapture('relative.json'), /absolute path/);
   await assert.rejects(
     loadCapture(fileURLToPath(new URL('./fixtures/capture.ts', import.meta.url))),

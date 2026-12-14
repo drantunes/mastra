@@ -12,13 +12,13 @@ import { gunzipSync, inflateSync, brotliDecompressSync } from 'node:zlib';
 export const appRoot = fileURLToPath(new URL('../../', import.meta.url));
 export const operatorToken = 'local-test-operator-token-with-at-least-32-bytes';
 export const supplierToken = 'local-test-supplier-token-with-at-least-32-bytes';
-export const scope = { environment: 'f5-local-test', release: 'shopping-list@f5-proof', service: 'f5-shopping-list' };
+export const scope = { environment: 'local-test', release: 'shopping-list@integration', service: 'shopping-list-test' };
 const cleanups = new Map();
 
 // Each proof owns its source, database, build cache and child processes. Never run
 // repairs/replay in the developer checkout or read their local .env/database.
 export async function isolatedApp(t) {
-  const root = await mkdtemp(join(tmpdir(), 'shopping-f5-'));
+  const root = await mkdtemp(join(tmpdir(), 'shopping-integration-'));
   cleanups.set(root, []);
   t.after(async () => {
     for (const stop of cleanups.get(root).toReversed()) await stop();

@@ -13,9 +13,9 @@ const execute = promisify(execFile);
 const essential: NodeJS.ProcessEnv = {
   SENTRY_PROJECT_ID: '001234567890',
   SENTRY_INSTALLATION_ID: 'installation',
-  SENTRY_ORGANIZATION: 'shopping',
+  SENTRY_ORGANIZATION: 'operations',
   FACTORY_PROJECT_ID: 'factory-project',
-  APPLICATION_REPOSITORY: 'https://github.com/example/checkout',
+  APPLICATION_REPOSITORY: 'https://github.com/example/indexer',
   SENTRY_CLIENT_SECRET: 'fixture-signing-secret-at-least-32-bytes',
   SENTRY_AUTH_TOKEN: 'fixture-read-secret',
 };
@@ -27,7 +27,10 @@ test('editable monitoring configuration starts empty and uses one shared trusted
   assert.deepEqual((await load({})).connections, []);
   const configuration = await load(essential);
   const connection = configuration.connections[0];
-  assert.equal(connection.id, 'checkout-sentry');
+  assert.equal(connection.id, 'sentry');
+  assert.equal(connection.applications[0].service, essential.SENTRY_PROJECT_ID);
+  assert.equal(connection.applications[0].language, 'unknown');
+  assert.equal(connection.applications[0].applicationType, 'unknown');
   assert.equal(connection.projects[0], '001234567890', 'Numeric-looking IDs remain exact strings');
   assert.equal(connection.mode, 'webhook');
   assert.equal(connection.applications[0].project, connection.projects[0]);
@@ -145,7 +148,7 @@ test('every operational default and editable application default accepts typed e
     allowSelfObservation: false,
   });
   assert.deepEqual(connection.polling, {
-    organization: 'shopping',
+    organization: 'operations',
     origin: 'https://de.sentry.io',
     tokenEnv: 'PAYMENTS_READ_KEY',
     quotaIdentity: 'payments-caller',
@@ -273,7 +276,7 @@ test('legacy JSON requires explicit opt-in and generic providers keep their own 
   t.after(() => rm(root, { recursive: true, force: true }));
   const legacy = observabilityConfiguration(essential);
   const connection = legacy.connections![0];
-  connection.id = 'generic-checkout';
+  connection.id = 'generic-indexer';
   connection.provider = 'generic';
   connection.secretEnv = 'GENERIC_KEY';
   delete connection.polling;
@@ -371,41 +374,47 @@ test('generic intake maps its explicit service when the shared Sentry service di
   const { IntakeStorage } = await import('../src/extensions/observability/storage.ts');
   const env = {
     ...essential,
-    'APPLICATION.SERVICE': 'monitored-shopping-list-test',
-    CHECKOUT_WEBHOOK_SECRET: `whsec_${Buffer.alloc(32, 4).toString('base64')}`,
+    'CONNECTION.MODE': 'poll',
+    'APPLICATION.SERVICE': 'scheduler',
+    'APPLICATION.PATH': 'jobs/indexer',
+    'APPLICATION.BRANCH': 'stable',
+    'APPLICATION.LANGUAGE': 'Python',
+    'APPLICATION.APPLICATION_TYPE': 'worker',
+    GENERIC_WEBHOOK_SECRET: `whsec_${Buffer.alloc(32, 4).toString('base64')}`,
     INHERITED_WEBHOOK_SECRET: `whsec_${Buffer.alloc(32, 5).toString('base64')}`,
   };
   const input = observabilityConfiguration(env);
   const application = input.connections![0]!.applications[0]!;
   const connection = {
-    id: 'checkout-generic',
+    id: 'indexer-generic',
+    mode: 'webhook' as const,
     provider: 'generic',
     orgId: application.orgId,
-    installation: 'checkout-monitor',
-    projects: ['checkout'],
-    secretEnv: 'CHECKOUT_WEBHOOK_SECRET',
-    applications: [{ ...application, project: 'checkout', service: 'checkout' }],
+    installation: 'indexer-monitor',
+    projects: ['indexer'],
+    secretEnv: 'GENERIC_WEBHOOK_SECRET',
+    applications: [{ ...application, project: 'indexer', service: 'indexer' }],
   };
   input.connections!.push(connection, {
     ...connection,
-    id: 'checkout-generic-inherited',
+    id: 'indexer-generic-inherited',
     secretEnv: 'INHERITED_WEBHOOK_SECRET',
-    applications: [{ ...application, project: 'checkout' }],
+    applications: [{ ...application, project: 'indexer' }],
   });
   const { connections } = await load(env, input);
   const configured = connections.find(value => value.id === connection.id)!;
-  const inherited = connections.find(value => value.id === 'checkout-generic-inherited')!;
+  const inherited = connections.find(value => value.id === 'indexer-generic-inherited')!;
   const { signal } = genericProvider.normalizeWebhook(
     {
-      installation: 'checkout-monitor',
+      installation: 'indexer-monitor',
       signal: {
-        incidentId: 'checkout-summary-error',
+        incidentId: 'indexer-summary-error',
         occurrenceId: 'event-001',
         kind: 'runtime_error',
         severity: 'error',
-        summary: 'Shopping-list item summary failed',
-        project: 'checkout',
-        service: 'checkout',
+        summary: 'Document indexing failed',
+        project: 'indexer',
+        service: 'indexer',
         environment: 'production',
         observedAt: new Date().toISOString(),
         references: [{ kind: 'event', id: 'event-001' }],
@@ -429,9 +438,13 @@ test('generic intake maps its explicit service when the shared Sentry service di
   const unmapped = await intake.receive(inherited, 'generic', 'inherited-delivery', signal);
   const incident = await intake.incident(accepted.incidentId);
   assert.equal(incident?.eligibility, 'eligible');
-  assert.equal(incident?.application?.service, 'checkout');
+  assert.equal(incident?.application?.service, 'indexer');
+  assert.equal(incident?.application?.path, 'jobs/indexer');
+  assert.equal(incident?.application?.branch, 'stable');
+  assert.equal(incident?.application?.language, 'Python');
+  assert.equal(incident?.application?.applicationType, 'worker');
   assert.equal(incident?.application?.repository, essential.APPLICATION_REPOSITORY);
   assert.equal(incident?.application?.factoryProjectId, essential.FACTORY_PROJECT_ID);
   assert.equal((await intake.incident(unmapped.incidentId))?.eligibility, 'unmapped');
-  assert.equal(application.service, 'monitored-shopping-list-test');
+  assert.equal(application.service, 'scheduler');
 });

@@ -7,23 +7,23 @@ import {
 
 /** Edit this configuration to add connections or specialize their policies. */
 export function observabilityConfiguration(env: NodeJS.ProcessEnv): ObservabilityConfigurationInput {
+  const project = env.SENTRY_PROJECT_ID?.trim();
   const application = {
-    service: environmentString(env, 'APPLICATION.SERVICE', 'checkout'),
+    service: environmentString(env, 'APPLICATION.SERVICE', project || 'unknown'),
     orgId: env.FACTORY_ORG_ID?.trim() || environmentString(env, 'APPLICATION.ORG_ID', 'local'),
     userId: environmentString(env, 'APPLICATION.USER_ID', 'local'),
     factoryProjectId: env.FACTORY_PROJECT_ID?.trim() || '',
     repository: env.APPLICATION_REPOSITORY?.trim() || '',
     branch: environmentString(env, 'APPLICATION.BRANCH', 'main'),
-    language: environmentString(env, 'APPLICATION.LANGUAGE', 'TypeScript'),
-    applicationType: environmentString(env, 'APPLICATION.APPLICATION_TYPE', 'web'),
+    language: environmentString(env, 'APPLICATION.LANGUAGE', 'unknown'),
+    applicationType: environmentString(env, 'APPLICATION.APPLICATION_TYPE', 'unknown'),
   };
 
   const connections: ConnectionInput[] = [];
-  const project = env.SENTRY_PROJECT_ID?.trim();
   // A blank project disables only this optional Sentry connection.
   if (project) {
     connections.push({
-      id: environmentString(env, 'CONNECTION.ID', 'checkout-sentry'),
+      id: environmentString(env, 'CONNECTION.ID', 'sentry'),
       provider: 'sentry',
       orgId: application.orgId,
       installation: env.SENTRY_INSTALLATION_ID?.trim() || '',

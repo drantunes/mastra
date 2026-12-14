@@ -15,9 +15,8 @@ import { setTimeout } from 'node:timers/promises';
 import { fixtureModel, runtime, until } from './helpers/intake-runtime.ts';
 import { issue, json, sentryServer, type ProviderRequest } from './helpers/sentry-server.ts';
 
-const postgresUrl = process.env.F3_TEST_POSTGRES_URL || process.env.F2_TEST_POSTGRES_URL;
-const missingPostgres =
-  !postgresUrl && 'Set F3_TEST_POSTGRES_URL or F2_TEST_POSTGRES_URL to an isolated PostgreSQL database';
+const postgresUrl = process.env.OBSERVABILITY_TEST_POSTGRES_URL;
+const missingPostgres = !postgresUrl && 'Set OBSERVABILITY_TEST_POSTGRES_URL to an isolated PostgreSQL database';
 
 test('poll_and_webhook_reuse_one_terminal_recurrence', { timeout: 40000 }, async () => {
   // The native Factory fixture imports TypeScript parameter properties. Keep

@@ -184,10 +184,10 @@ export const captureSchema = z.object({
 });
 export type Capture = z.infer<typeof captureSchema>;
 
-export async function loadCapture(path = process.env.F6_EVIDENCE_PATH): Promise<Capture> {
+export async function loadCapture(path = process.env.LIVE_CAPTURE_PATH): Promise<Capture> {
   assert.ok(
     path && isAbsolute(path),
-    'F6_EVIDENCE_PATH must be an absolute path to an external live capture JSON file',
+    'LIVE_CAPTURE_PATH must be an absolute path to an external live capture JSON file',
   );
   const actual = await realpath(path);
   const packageRoot = await realpath(fileURLToPath(new URL('../../', import.meta.url)));
@@ -496,7 +496,13 @@ export function verifyReplay(capture: Capture) {
   );
   assert.equal(replay.repairedRevision, capture.repair.regression.after.revision);
   assert.notEqual(replay.replayRevision, replay.repairedRevision, 'Replay must restore the faulty revision');
-  assert.equal(replay.faultRegion.path, 'src/scenarios/error.mjs', 'Replay must identify the original faulty source');
+  assert.ok(
+    error.investigation.citations.some(citation => {
+      const [, repository, path] = /^repository:([^:]+):[a-f0-9]{40}:(.+)$/i.exec(citation) ?? [];
+      return repository === capture.destinations.repository && path === replay.faultRegion.path;
+    }),
+    'Replay must identify the original faulty source cited by the investigation',
+  );
   assert.notEqual(
     replay.faultRegion.repairedSha256,
     replay.faultRegion.baselineSha256,

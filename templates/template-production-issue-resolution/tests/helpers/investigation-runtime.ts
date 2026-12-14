@@ -315,7 +315,7 @@ async function startInvestigationRuntime(
 ) {
   const storageConfig =
     options.backend === 'postgres'
-      ? { provider: 'postgres' as const, connectionString: process.env.F4_TEST_POSTGRES_URL! }
+      ? { provider: 'postgres' as const, connectionString: process.env.GOVERNANCE_TEST_POSTGRES_URL! }
       : { provider: 'local' as const, url: `file:${join(root, 'factory.db')}` };
   const storage = createFactoryStorage(storageConfig);
   startupCleanup.push(() => storage.close());

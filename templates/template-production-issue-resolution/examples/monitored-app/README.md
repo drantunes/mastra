@@ -1,36 +1,27 @@
-# Shopping list
+# Monitored app
 
-Keep a household grocery list, mark items as purchased and return to the same saved list later. An operator can exercise three bounded monitoring scenarios and investigate their Sentry observations with the separate Production Issue Resolution template.
+This optional Next.js shopping list sends controlled errors, latency measurements and supplier failures to Sentry. Use an isolated deployment. The list is shared and has no sign-in.
 
-## Why we built this
+## Deploy
 
-A small application makes an investigation easier to follow: the list stays useful while an operator compares a failing summary, a slow operation and an unavailable supplier.
+1. Copy this directory to the root of a dedicated GitHub repository. Commit the source and lockfile, excluding local secrets and data. Tag the initial commit with `git tag demo-baseline` if you plan to replay a fault.
+2. Import that repository into Vercel as a Next.js project. Keep the default npm build settings. For local use, run `npm run setup` and edit `.env`.
+3. Set the server variables below. Deploy or run `npm run dev` locally at [localhost:3000](http://localhost:3000).
 
-## Prerequisites
+| Variable                                     | Value                                                                                           |
+| -------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`     | Hosted Turso URL and token. Locally, keep `file:.data/shopping.db` and a blank token.           |
+| `SENTRY_DSN`                                 | DSN for the demo Sentry project                                                                 |
+| `SENTRY_ENVIRONMENT`                         | An environment allowed by the template's `POLICY.ENVIRONMENTS`                                  |
+| `SENTRY_RELEASE`                             | Deployed revision. Update for each deployment.                                                  |
+| `SENTRY_SERVICE`                             | Sentry project slug, matching `APPLICATION.SERVICE`                                             |
+| `DEMO_SCENARIOS_ENABLED`                     | `true` only in the isolated demo environment                                                    |
+| `DEMO_OPERATOR_TOKEN`, `DEMO_SUPPLIER_TOKEN` | Two distinct secrets. Run `openssl rand -hex 32` once per token.                                |
+| `DEMO_SUPPLIER_URL`                          | `https://<demo-host>/api/demo-supplier` on the deployed app. Keep the loopback default locally. |
+| `DEMO_SUPPLIER_AVAILABLE`                    | `false` to simulate an outage                                                                   |
 
-- Local operation uses an on-disk database automatically. For hosted operation, set `TURSO_DATABASE_URL` and server-only `TURSO_AUTH_TOKEN` for your Turso database.
-- Sentry is optional for using the list. To send observations, set `SENTRY_DSN`, `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE` and `SENTRY_SERVICE` for an isolated demonstration project. Match these values to your observability connection and repository mapping.
-- Operator scenarios are disabled by default. Set distinct server-only `DEMO_OPERATOR_TOKEN` and `DEMO_SUPPLIER_TOKEN` secrets of at least 32 bytes when enabling them. Their access and replay setup are covered in the [demo guide](docs/demo-guide.md).
+## Connect the template
 
-## Quickstart 🚀
+In [Production Issue Resolution](https://github.com/mastra-ai/mastra/blob/main/templates/template-production-issue-resolution/README.md), connect the same Sentry project. Link the dedicated repository and branch in Factory. Set `APPLICATION_REPOSITORY` to its GitHub URL and `APPLICATION.PATH=.` in the template. Restart the template.
 
-1. **Open the companion application**
-   - From the template, change directory to `examples/monitored-app`.
-2. **Set up the application**
-   - Run `npm run setup`. This installs the locked dependencies, creates the local data directory and copies `.env.example` to `.env` if needed.
-3. **Start the application**
-   - Run `npm run dev` and open [the shopping list](http://localhost:3000).
-   - Add “Strawberries” with quantity 2, mark it as purchased, then reload. Your item and its purchase status remain saved.
-
-## Try it out
-
-- Add a few groceries, mark them as purchased and remove an item you no longer need.
-- Restart the server and return to your list. The local database is under `.data/`.
-- Follow the [demo guide](docs/demo-guide.md) to compare the same scenario before a repair, after a repair and after restoring its original source.
-
-## Customization
-
-- Ask your coding agent: “Explore this app and propose a plan for separate household lists with access control.”
-- Replace the operator-controlled supplier fixture with your approved test service. Its URL stays in server configuration.
-
-This application runs independently of Mastra Factory. It contains a shared demonstration list; deploy it in an isolated environment and use a managed database for persistence across hosted application instances.
+[Send a demo request](docs/demo-guide.md) to trigger an incident. Ordinary shopping list actions do not trigger scenarios.

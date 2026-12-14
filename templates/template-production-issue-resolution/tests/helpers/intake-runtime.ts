@@ -316,13 +316,13 @@ async function startRuntime(
     backend === 'postgres'
       ? {
           DATABASE_PROVIDER: 'postgres',
-          DATABASE_URL: process.env.F3_TEST_POSTGRES_URL || process.env.F2_TEST_POSTGRES_URL,
+          DATABASE_URL: process.env.OBSERVABILITY_TEST_POSTGRES_URL,
         }
       : { DATABASE_PROVIDER: 'local', MASTRA_STORAGE_URL: `file:${join(root, 'mastra.db')}` };
   if (backend === 'postgres')
     assert.ok(
       configured.DATABASE_URL,
-      'F3_TEST_POSTGRES_URL or F2_TEST_POSTGRES_URL must attach an isolated local PostgreSQL test database',
+      'OBSERVABILITY_TEST_POSTGRES_URL must attach an isolated local PostgreSQL test database',
     );
   const schema = `intake_${namespace}`;
   const databaseUrl = configured.DATABASE_URL;

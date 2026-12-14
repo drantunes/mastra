@@ -28,7 +28,7 @@ const repositoryEndpoint = '/repos/example/checkout';
 export function isRepositoryObject(path: string) {
   return path.startsWith(repositoryEndpoint + '/git/');
 }
-export function repositoryResponse(request: WireRequest, commit = fixtureCommit) {
+export function repositoryResponse(request: WireRequest, commit = fixtureCommit, extraFiles = 0) {
   assert.equal(request.authorization, 'Bearer fixture-installation-token');
   switch (request.url.pathname) {
     case repositoryEndpoint + '/git/ref/heads/main':
@@ -43,6 +43,12 @@ export function repositoryResponse(request: WireRequest, commit = fixtureCommit)
           { path: 'checkout.cjs', type: 'blob', mode: '100644', sha: fixtureBlob },
           { path: 'secrets', type: 'blob', mode: '100644', sha: fixtureBlob },
           { path: 'linked.cjs', type: 'blob', mode: '120000', sha: fixtureBlob },
+          ...Array.from({ length: extraFiles }, (_, i) => ({
+            path: `file-${i}`,
+            type: 'blob',
+            mode: '100644',
+            sha: fixtureBlob,
+          })),
         ],
       });
     case repositoryEndpoint + '/git/blobs/' + fixtureBlob: {
@@ -156,20 +162,29 @@ export async function investigationWire(options: { modelOnly?: boolean; pretriag
       { stdio: 'ignore' },
     );
     const requests: WireRequest[] = [];
-    let handler = (request: WireRequest) => json(request.response, []);
+    const failures: unknown[] = [];
+    let handler: (request: WireRequest) => void | Promise<void> = request => json(request.response, []);
     const receive: import('node:http').RequestListener = async (req, response) => {
-      const chunks = [];
-      for await (const chunk of req) chunks.push(chunk);
-      const text = Buffer.concat(chunks).toString();
-      const request = {
-        url: new URL(req.url!, `https://${req.headers.host}`),
-        method: req.method!,
-        body: text ? JSON.parse(text) : undefined,
-        authorization: req.headers.authorization || '',
-        response,
-      };
-      requests.push(request);
-      handler(request);
+      try {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const text = Buffer.concat(chunks).toString();
+        const request = {
+          url: new URL(req.url!, `https://${req.headers.host}`),
+          method: req.method!,
+          body: text ? JSON.parse(text) : undefined,
+          authorization: req.headers.authorization || '',
+          response,
+        };
+        requests.push(request);
+        await handler(request);
+      } catch (error) {
+        failures.push(error);
+        if (!response.destroyed && !response.writableEnded) {
+          if (response.headersSent) response.destroy();
+          else response.writeHead(500).end();
+        }
+      }
     };
     const server = httpsServer({ key: await readFile(key), cert: await readFile(ca) }, receive);
     const model = httpServer(receive);
@@ -243,6 +258,8 @@ export async function investigationWire(options: { modelOnly?: boolean; pretriag
         } finally {
           await cleanup();
         }
+        if (failures.length === 1) throw failures[0];
+        if (failures.length > 1) throw new AggregateError(failures, 'Investigation requests failed');
       },
     };
   } catch (error) {

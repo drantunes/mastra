@@ -2,6 +2,7 @@ import type { RequestContext } from '@mastra/core/request-context';
 import { registerApiRoute, type ApiRoute } from '@mastra/core/server';
 import type { FactoryStorage } from '@mastra/core/storage';
 import type { FactoryIntegration, IntegrationContext } from '@mastra/factory';
+import { Cards } from '@mastra/factory/storage/domains/work-items/cards';
 import {
   diagnosticPageSchema,
   dispositionBodySchema,
@@ -51,12 +52,22 @@ export class ObservabilityIntegration implements FactoryIntegration {
     adapters?: ProviderAdapter[],
     github?: FactoryIntegration,
   ) {
-    this.store = new IntakeStorage(storage, async ({ cardId, application }) => {
-      const card = await this.governance.context?.runtime?.workItems.getForProject(
-        application.orgId,
-        application.factoryProjectId,
-        cardId,
-      );
+    this.store = new IntakeStorage(storage, async ({ cardId, application }, ops) => {
+      const workItems = this.governance.context?.runtime?.workItems;
+      if (!workItems) return;
+      const { orgId, factoryProjectId } = application;
+      if (ops) {
+        // Recheck only this card on the receipt transaction's connection.
+        const row = await new Cards(ops, workItems.legacyMode).findOne({
+          id: cardId,
+          org_id: orgId,
+          factory_project_id: factoryProjectId,
+        });
+        if (row?.board === application.board)
+          return terminalCardEntry({ stages: row.stages, stageHistory: row.stage_history });
+        return;
+      }
+      const card = await workItems.getForProject(orgId, factoryProjectId, cardId);
       if (card?.board === application.board) return terminalCardEntry(card);
     });
     this.registry = providerRegistry(adapters);

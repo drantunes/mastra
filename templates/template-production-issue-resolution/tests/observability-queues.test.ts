@@ -199,6 +199,16 @@ for (const backend of ['libsql', 'postgres'] as const)
           .map(row => row.id)
           .sort(),
       );
+      // The two admitted tasks must be claimed by readiness, even when ID order disagrees.
+      const pending = all.filter(row => row.runnable && row.id !== oldId).sort((a, b) => (a.id < b.id ? -1 : 1));
+      assert.equal(pending.length, 2);
+      const [later, earlier] = pending;
+      await store.transaction(connection.id, async ops => {
+        await ops.updateMany(tables.tasks, { id: oldId }, { data: task(oldId) });
+        await ops.updateMany(tables.tasks, { id: earlier.id }, { data: { ...earlier.data, due: 1 } });
+        await ops.updateMany(tables.tasks, { id: later.id }, { data: { ...later.data, due: 2 } });
+      });
+      assert.equal((await store.claim(connection, 60000, 3))?.task.id, earlier.id);
       // Isolate the racing task; other admitted tasks are intentionally delayed.
       await store.transaction(connection.id, async ops => {
         for (const row of all.filter(row => row.runnable && row.id !== ready.id))

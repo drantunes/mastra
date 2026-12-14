@@ -326,6 +326,7 @@ export function terminalRecurrence(overlap: boolean, backend: 'libsql' | 'postgr
       assert.equal((await incident())?.count, scopedCount);
       assert.deepEqual((await card(terminal.id))?.stageHistory, reopened.stageHistory);
       assert.deepEqual((await card(unrelated!.item.id))?.stageHistory, unrelated!.item.stageHistory);
+      assert.deepEqual(await store().investigation(original.incidentId), earlier);
       const handoffs = (await store().detail(connection.id, 'handoffs')).rows.filter(
         row => row.id === original.incidentId,
       );

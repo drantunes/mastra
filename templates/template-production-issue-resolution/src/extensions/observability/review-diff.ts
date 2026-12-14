@@ -48,11 +48,11 @@ async function localMergeBase(reference: string, head: string, run: Run) {
     if (!(error instanceof BoundCommandError) || error.exitCode !== 1) return undefined;
     ancestors = [];
   }
-  if (ancestors.length > 1) throw new Error('Mapped target branch has more than one merge base');
   const base = commitId(ancestors[0]);
   // An endpoint known to be an ancestor is conclusive even in a shallow clone.
-  if (base === reference || base === head) return base;
+  if (ancestors.length === 1 && (base === reference || base === head)) return base;
   if ((await run('git', ['rev-parse', '--is-shallow-repository'])) !== 'false') return undefined;
+  if (ancestors.length > 1) throw new Error('Mapped target branch has more than one merge base');
   if (base) return base;
   if (ancestors.length) return undefined;
   try {
@@ -64,12 +64,22 @@ async function localMergeBase(reference: string, head: string, run: Run) {
   return null; // Both commits are present in complete, disjoint histories.
 }
 
-async function publishedComparison(app: Application, base: string, head: string, access: Access, allowPending = false) {
+async function publishedComparison(
+  app: Application,
+  base: string,
+  head: string,
+  access: Access,
+  purpose: 'ancestry' | 'patch',
+  allowPending = false,
+) {
+  // GitHub includes files and patches only on page one. Later pages still
+  // carry the comparison metadata, even when there are no more commits.
+  const page = purpose === 'patch' ? 1 : 2;
   let data;
   try {
     data = await githubRequest(
       await access(),
-      '/repos/' + githubRepository(app.repository) + '/compare/' + base + '...' + head + '?page=1&per_page=1',
+      '/repos/' + githubRepository(app.repository) + `/compare/${base}...${head}?page=${page}&per_page=1`,
     );
   } catch {
     if (allowPending) return undefined;
@@ -94,7 +104,8 @@ export async function comparisonBase(
   const headId = commitId(head);
   if (!referenceId || !headId) throw new Error('Comparison requires commit identifiers');
   let base = await localMergeBase(referenceId, headId, run);
-  if (base === undefined) base = (await publishedComparison(app, referenceId, headId, access, allowPending))?.mergeBase;
+  if (base === undefined)
+    base = (await publishedComparison(app, referenceId, headId, access, 'ancestry', allowPending))?.mergeBase;
   if (base === undefined) return undefined;
   if (reference.pinned && base !== referenceId)
     throw new Error('The work commit does not descend from the pinned comparison base');
@@ -129,7 +140,7 @@ export async function publishedPatch(
   const baseId = commitId(base);
   const headId = commitId(head);
   if (!baseId || !headId) throw new Error('Comparison requires commit identifiers');
-  const comparison = await publishedComparison(app, baseId, headId, access);
+  const comparison = await publishedComparison(app, baseId, headId, access, 'patch');
   if (!comparison || comparison.mergeBase !== baseId || !Array.isArray(comparison.files))
     throw new Error('Published comparison history unavailable');
   const files = comparison.files;

@@ -33,6 +33,13 @@ test('evidence_tools_enforce_binding_and_retention', { timeout: 120000 }, async 
     assert.equal(request.url.hostname, 'de.sentry.io');
     if (status !== 200) return json(request.response, {}, {}, status);
     if (oversized) return json(request.response, { title: 'x'.repeat(270000) });
+    if (request.url.pathname.endsWith('/releases/release-1/'))
+      return json(request.response, { projects: [{ id: 'checkout' }], dateStarted: start });
+    if (request.url.pathname.endsWith('/deploys/'))
+      return json(request.response, [
+        { environment: 'production', dateStarted: start, dateFinished: end, url: 'https://deployment.invalid/' },
+        { environment: 'production', dateStarted: 'invalid', dateFinished: null },
+      ]);
     if (request.url.pathname.endsWith('event-1/'))
       return json(request.response, {
         projectID: unrelated ? 'inventory' : 'checkout',
@@ -67,6 +74,12 @@ test('evidence_tools_enforce_binding_and_retention', { timeout: 120000 }, async 
     if (request.url.pathname.endsWith('/issues/issue-1/events/')) return json(request.response, issueEvents);
     return json(request.response, []);
   });
+  const deploys = await bound.call('observability_evidence', { kind: 'deploys' });
+  assert.ok(deploys.findings.includes('dateStarted: ' + start));
+  assert.ok(deploys.findings.includes('dateFinished: ' + end));
+  assert.doesNotMatch(JSON.stringify(deploys.findings), /invalid|url:|provider-link/);
+  const release = await bound.call('observability_evidence', { kind: 'release' });
+  assert.doesNotMatch(JSON.stringify(release.findings), /dateStarted/);
   const observed = (await runtime.integration.store.incident(incident.incidentId))!;
   await runtime.integration.store.receive(incident.connection, 'sentry', 'cumulative-snapshot', {
     ...observed.signal,

@@ -157,6 +157,7 @@ export async function repositoryEvidence(
     });
     return {
       citation: `repository:${repository}:${tree}:${scoped}`,
+      truncated: listing.length > 100,
       entries: listing.slice(0, 100).map(entry => ({
         path: redact([scoped, entry.path].filter(Boolean).join('/')),
         type: directory(entry) ? 'dir' : 'file',

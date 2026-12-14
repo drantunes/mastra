@@ -4,7 +4,32 @@ import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { tables } from '../src/core/contracts/intake-collection-contracts.ts';
+import { safeSignal } from '../src/helpers/safe-signal.ts';
 import { fixtureModel, runtime, signal, until } from './helpers/intake-runtime.ts';
+
+const diagnostics = fileURLToPath(new URL('../scripts/observability-diagnostics.mjs', import.meta.url));
+
+test('diagnostics reject remote HTTP before sending an admin cookie', () => {
+  assert.throws(
+    () =>
+      execFileSync(process.execPath, [diagnostics, 'http://127.0.0.1.example.invalid/observability/connections/demo'], {
+        env: { OBSERVABILITY_ADMIN_COOKIE: 'session=placeholder' },
+        stdio: 'pipe',
+        timeout: 5000,
+      }),
+    /require HTTPS/,
+  );
+});
+
+test('incident summaries retain symptoms without PostgreSQL credentials', () => {
+  for (const scheme of ['postgres', 'postgresql']) {
+    const password = 'example_only'.repeat(200);
+    const summary = `Checkout failed at ${scheme}://demo_user:${password}@db.example.test/orders during payment`;
+    const saved = safeSignal(signal('database', { summary }));
+    assert.doesNotMatch(saved.summary, /demo_user|example_only/);
+    assert.match(saved.summary, /Checkout failed.*during payment/);
+  }
+});
 
 for (const backend of ['libsql', 'postgres'] as const)
   test(`${backend} authenticated intake`, { timeout: 240000 }, async t => {
@@ -111,17 +136,18 @@ for (const backend of ['libsql', 'postgres'] as const)
       );
     });
     await t.test('operator_summary_and_capture_use_bounded_collection_pages', async () => {
-      await send('generic', 'generic-second-page');
-      const summary = await app.operator('/observability/connections/generic');
+      await send('pages', 'generic-example');
+      await send('pages', 'generic-second-page');
+      const summary = await app.operator('/observability/connections/pages');
       assert.equal(summary.format, 'summary-v2');
       assert.equal(summary.incidents, undefined);
       assert.ok(summary.collections.includes('incidents'));
-      const page = await app.operator('/observability/connections/generic/collections/incidents?limit=1');
+      const page = await app.operator('/observability/connections/pages/collections/incidents?limit=1');
       assert.equal(page.rows.length, 1);
       assert.equal(page.rows[0].data.provider, 'generic');
       assert.ok(page.nextCursor);
       const next = await app.operator(
-        `/observability/connections/generic/collections/incidents?limit=1&cursor=${encodeURIComponent(page.nextCursor)}`,
+        `/observability/connections/pages/collections/incidents?limit=1&cursor=${encodeURIComponent(page.nextCursor)}`,
       );
       assert.equal(next.rows.length, 1);
       assert.notEqual(next.rows[0].id, page.rows[0].id);
@@ -130,22 +156,15 @@ for (const backend of ['libsql', 'postgres'] as const)
         'generic-second-page',
       ]);
       assert.equal(next.nextCursor, null);
-      await assert.rejects(app.operator('/observability/connections/generic/collections/incidents?limit=101'), /400/);
-      await assert.rejects(
-        app.operator('/observability/connections/generic/collections/incidents?cursor=broken'),
-        /400/,
-      );
-      const legacy = await app.operator('/observability/connections/generic?format=legacy');
+      await assert.rejects(app.operator('/observability/connections/pages/collections/incidents?limit=101'), /400/);
+      await assert.rejects(app.operator('/observability/connections/pages/collections/incidents?cursor=broken'), /400/);
+      const legacy = await app.operator('/observability/connections/pages?format=legacy');
       assert.equal(legacy.incidents[0].id, page.rows[0].id);
       const address = app.base + summary.detail.split('/collections/')[0];
-      const capture = execFileSync(
-        process.execPath,
-        [fileURLToPath(new URL('../scripts/observability-diagnostics.mjs', import.meta.url)), address, 'incidents'],
-        {
-          encoding: 'utf8',
-          timeout: 10000,
-        },
-      );
+      const capture = execFileSync(process.execPath, [diagnostics, address, 'incidents'], {
+        encoding: 'utf8',
+        timeout: 10000,
+      });
       assert.deepEqual(
         capture
           .trim()

@@ -1,3 +1,4 @@
+import type { FactoryStorageOps } from '@mastra/core/storage';
 import type { Application } from './observability-config-contracts.ts';
 import type { Decision, Signal } from './signal-contracts.ts';
 
@@ -82,4 +83,4 @@ export type TerminalCardEntry = { cardId: string; enteredAt: string };
 export type ObservedTerminalEntry = TerminalCardEntry & { incidentVersion: number };
 export type Occurrence = Row<{ mode: Signal['countMode']; observedAt: string }> & { observedAtMs: number | null };
 
-export type TerminalCardReader = (binding: CardBinding) => Promise<string | undefined>;
+export type TerminalCardReader = (binding: CardBinding, ops?: FactoryStorageOps) => Promise<string | undefined>;

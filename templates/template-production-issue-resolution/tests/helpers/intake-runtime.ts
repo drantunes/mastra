@@ -115,9 +115,16 @@ export async function fixtureModel() {
       response.end();
       return;
     }
-    const chunks = [];
-    for await (const chunk of request) chunks.push(chunk);
-    const body = JSON.parse(Buffer.concat(chunks).toString());
+    let body;
+    try {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      body = JSON.parse(Buffer.concat(chunks).toString());
+      if (!body || !Array.isArray(body.messages)) throw new Error('Invalid completion request');
+    } catch {
+      if (!response.destroyed && !response.writableEnded) response.writeHead(400).end();
+      return;
+    }
     requests.push(body);
     const modelError = modelErrors.get(body.model);
     if (modelError) {
@@ -217,14 +224,13 @@ async function startRuntime(
   endpoint: string,
   polling?: { proxy: string; ca: string; timeoutMs?: number; leaseMs?: number },
 ) {
-  const listenPort = await port();
-  const base = `http://127.0.0.1:${listenPort}`;
   const namespace = randomBytes(6).toString('hex');
   const ids = polling
     ? ['sentry', 'sentry-slow', 'sentry-peer', 'sentry-isolated']
     : [
         'replay',
         'generic',
+        'pages',
         'invalid',
         'eligible',
         'routes',
@@ -352,7 +358,6 @@ async function startRuntime(
     LANG: 'en_US.UTF-8',
     NODE_ENV: 'development',
     HOST: '127.0.0.1',
-    PORT: String(listenPort),
     MASTRA_PROJECT_ROOT: root,
     MASTRA_APP_DATA_DIR: join(root, 'app-data'),
     MASTRA_TELEMETRY_DISABLED: '1',
@@ -374,8 +379,8 @@ async function startRuntime(
     ...Object.fromEntries(ids.map(id => [`SIGNING_${id.replaceAll('-', '_').toUpperCase()}`, keys[id]])),
   };
   let output = '';
-  function processRuntime(listenPort: number) {
-    const base = `http://127.0.0.1:${listenPort}`;
+  function processRuntime() {
+    let base: string;
     let active: { child: ReturnType<typeof spawn>; closed: Promise<void> } | undefined;
     async function stop(signal: NodeJS.Signals = 'SIGTERM') {
       if (!active) return;
@@ -390,8 +395,12 @@ async function startRuntime(
       await closed;
       clearTimeout(timer);
     }
-    async function start() {
+    async function start(retries = 2): Promise<void> {
       if (active) throw new Error('Runtime already started');
+      // The built server rejects PORT=0. Retry a lost reservation for either process.
+      const listenPort = await port();
+      base = `http://127.0.0.1:${listenPort}`;
+      let startupOutput = '';
       const child = spawn(process.execPath, [entry], {
         cwd: root,
         env: { ...env, PORT: String(listenPort) },
@@ -412,11 +421,19 @@ async function startRuntime(
       child.on('message', (message: { type?: string; port?: number }) => {
         if (message.type === 'server-ready' && message.port === listenPort) ready = true;
       });
-      child.stdout!.on('data', chunk => (output += chunk));
-      child.stderr!.on('data', chunk => (output += chunk));
+      function log(chunk: Buffer) {
+        output += chunk;
+        if (!ready) startupOutput += chunk;
+      }
+      child.stdout!.on('data', log);
+      child.stderr!.on('data', log);
       for (let attempt = 0; attempt < 300; attempt++) {
         if (spawnError) throw spawnError;
-        if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Runtime failed: ${output}`);
+        if (child.exitCode !== null || child.signalCode !== null) {
+          await closed;
+          if (startupOutput.includes('EADDRINUSE') && retries > 0) return start(retries - 1);
+          throw new Error(`Runtime failed: ${output}`);
+        }
         if (ready) {
           try {
             const health = await fetch(`${base}/health`, { signal: AbortSignal.timeout(500) });
@@ -429,11 +446,17 @@ async function startRuntime(
       await stop();
       throw new Error(`Runtime did not listen: ${output}`);
     }
-    return { start, stop, base };
+    return {
+      start,
+      stop,
+      get base() {
+        return base;
+      },
+    };
   }
-  const primary = processRuntime(listenPort);
+  const primary = processRuntime();
   const replicas: ReturnType<typeof processRuntime>[] = [];
-  async function operator(path: string, method = 'GET', target = base) {
+  async function operator(path: string, method = 'GET', target = primary.base) {
     path = path.replace(/(\/observability\/connections\/)([^/]+)/, (_, prefix, id) => `${prefix}${namespace}-${id}`);
     const response = await fetch(`${target}${path}`, { method, headers: { Origin: target } });
     const text = await response.text();
@@ -445,7 +468,7 @@ async function startRuntime(
     payload: unknown,
     delivery = randomBytes(12).toString('hex'),
     headers: Record<string, string> = {},
-    target = base,
+    target = primary.base,
   ) {
     const body = Buffer.from(typeof payload === 'string' ? payload : JSON.stringify(payload));
     const timestamp = String(Math.floor(Date.now() / 1000));
@@ -510,8 +533,10 @@ async function startRuntime(
     throw error;
   }
   return {
-    base,
-    receiver: (id: string) => `${base}/webhooks/observability/${namespace}-${id}`,
+    get base() {
+      return primary.base;
+    },
+    receiver: (id: string) => `${primary.base}/webhooks/observability/${namespace}-${id}`,
     send,
     operator,
     stop: primary.stop,
@@ -528,7 +553,7 @@ async function startRuntime(
       await writeFile(path, JSON.stringify(config));
     },
     async startReplica() {
-      const replica = processRuntime(await port());
+      const replica = processRuntime();
       replicas.push(replica);
       await replica.start();
       return {

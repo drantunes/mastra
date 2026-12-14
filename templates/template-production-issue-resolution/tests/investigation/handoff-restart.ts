@@ -67,12 +67,20 @@ test('handoff_restart_creates_one_investigation', { timeout: 120000 }, async t =
       if (backend === 'libsql') {
         const { createClient } = require('@libsql/client');
         const client = createClient({ url: `file:${join(runtime.root, 'factory.db')}` });
-        await client.execute(
-          `CREATE TRIGGER fail_investigation_move BEFORE UPDATE ON factory_board_items WHEN NEW.factory_project_id = '${runtime.project.id}' BEGIN SELECT RAISE(ABORT, 'fixture storage interruption'); END`,
-        );
-        restore = async () => {
-          await client.execute('DROP TRIGGER fail_investigation_move');
+        try {
+          await client.execute(
+            `CREATE TRIGGER fail_investigation_move BEFORE UPDATE ON factory_board_items WHEN NEW.factory_project_id = '${runtime.project.id}' BEGIN SELECT RAISE(ABORT, 'fixture storage interruption'); END`,
+          );
+        } catch (error) {
           client.close();
+          throw error;
+        }
+        restore = async () => {
+          try {
+            await client.execute('DROP TRIGGER fail_investigation_move');
+          } finally {
+            client.close();
+          }
         };
       } else {
         const { Pool } = require('pg');

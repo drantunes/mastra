@@ -30,9 +30,10 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   let publishedBranch = '';
   let publishedOpen = true;
   let pullRequests = 0;
+  let extraFiles = 0;
   let issueRejection: number | undefined;
   wire.handle(request => {
-    if (isRepositoryObject(request.url.pathname)) return repositoryResponse(request);
+    if (isRepositoryObject(request.url.pathname)) return repositoryResponse(request, undefined, extraFiles);
     if (request.url.pathname.startsWith('/repos/example/checkout/compare/')) {
       comparisons++;
       assert.equal(request.url.pathname, '/repos/example/checkout/compare/' + comparisonBase + '...' + publishedHead);
@@ -143,6 +144,7 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   for (const [status, number] of [
     [422, 18],
     [410, 19],
+    [403, 20],
   ] as const) {
     const refused = await runtime.deliver(`issue-rejected-${status}`, 'issue-driven');
     const bound = await runtime.bind(refused.card);
@@ -158,6 +160,7 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
     assert.equal(issuePosts, beforeRetry + 1);
     assert.match(issue.body, /Verify that the quantity-one regression passes/);
   }
+  const postsBeforeDirect = issuePosts;
   const direct = await runtime.deliver('direct-defect', 'direct', { release: 'a'.repeat(40) });
   const investigator = await runtime.bind(direct.card);
   const listing = await investigator.call('observability_repository', { path: '' });
@@ -165,6 +168,12 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
     listing.entries.map((entry: { path: string }) => entry.path),
     ['checkout.cjs'],
   );
+  assert.equal(listing.truncated, false);
+  extraFiles = 100;
+  const preview = await investigator.call('observability_repository', { path: '' });
+  assert.equal(preview.entries.length, 100);
+  assert.equal(preview.truncated, true);
+  extraFiles = 0;
   await assert.rejects(
     investigator.call('observability_repository', { path: 'linked.cjs' }),
     /regular file or directory/,
@@ -215,7 +224,12 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   for (const file of ['secrets', 'credentials', 'node_modules', 'lib/SECRETS', 'lib/Credentials', 'lib/node_modules'])
     await writeFile(join(checkout, file), 'protected-value');
   git('add', '.');
+  git('add', '-f', '--', 'node_modules', 'lib/node_modules');
   git('commit', '-m', 'Record existing private configuration');
+  assert.deepEqual(git('ls-tree', '--name-only', 'HEAD', '--', 'node_modules', 'lib/node_modules').split('\n'), [
+    'lib/node_modules',
+    'node_modules',
+  ]);
   const bare = join(runtime.root, 'remote.git');
   execFileSync('git', ['init', '--bare', bare], { stdio: 'ignore' });
   // A real Git push goes to the disposable bare fixture. The fetch origin
@@ -223,6 +237,14 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   git('remote', 'set-url', '--push', 'origin', bare);
   const execution = executionAt(runtime.root);
   const { sandbox } = execution.workspace;
+  for (const operation of ['read', 'changes', 'diff']) {
+    const invalid = await builder.call(
+      'observability_checkout',
+      { operation, path: 'checkout.cjs', offset: 1 },
+      execution,
+    );
+    assert.match(JSON.stringify(invalid), /contentId/);
+  }
   const readPages = async (path: string) => {
     let offset = 0;
     let text = '';
@@ -627,7 +649,7 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
     await readFile(join(checkout, 'checkout.cjs'), 'utf8'),
     oldSource.replace('quantity > 1', 'quantity >= 1'),
   );
-  assert.equal(issuePosts, 5);
+  assert.equal(issuePosts, postsBeforeDirect, 'Direct remediation must not file an issue');
   assert.ok(
     (await runtime.integration.store.investigation(direct.incidentId))!.changeRequest,
     'Direct remediation must complete native verified review/publication through local provider fixtures',

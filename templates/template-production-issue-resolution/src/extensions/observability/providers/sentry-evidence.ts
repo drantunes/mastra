@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import type {
   Evidence,
   EvidenceKind,
@@ -191,6 +192,8 @@ function metricValues(value: unknown) {
   );
 }
 
+const deployTimestamp = z.iso.datetime({ offset: true });
+
 function selected(value: unknown, kind: EvidenceKind): string[] {
   const data = object(value);
   const rows = Array.isArray(value) ? value : Array.isArray(data.data) ? data.data : [value];
@@ -223,6 +226,12 @@ function selected(value: unknown, kind: EvidenceKind): string[] {
     ]) {
       if ((typeof row[key] === 'string' || typeof row[key] === 'number') && !(kind === 'logs' && key === 'message'))
         findings.push(`${key}: ${redact(String(row[key])).slice(0, 300)}`);
+    }
+    if (kind === 'deploys') {
+      for (const key of ['dateStarted', 'dateFinished']) {
+        const timestamp = deployTimestamp.safeParse(row[key]);
+        if (timestamp.success) findings.push(`${key}: ${timestamp.data}`);
+      }
     }
     if (kind === 'logs') findings.push('A matching scoped log observation is present; raw log text withheld.');
     if (kind === 'stack') {

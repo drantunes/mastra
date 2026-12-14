@@ -72,7 +72,7 @@ export async function fileIssue(governance: ObservabilityGovernance, bound: Boun
     });
     return await completeIssue(governance, bound, issue);
   } catch (error) {
-    const rejected = error instanceof GitHubResponseError && (error.status === 410 || error.status === 422);
+    const rejected = error instanceof GitHubResponseError && [403, 410, 422].includes(error.status);
     const known = await governance.store.updateInvestigation(
       bound.connection,
       bound.incident.id,

@@ -180,8 +180,15 @@ export const configurationSchema = z
       context.addIssue({ code: 'custom', message: 'Pre-triage lease must exceed its model timeout' });
   });
 export type PollingOrigin = z.input<typeof reconciliationSchema>['origin'];
-export type ConnectionInput = z.input<typeof connectionSchema>;
+// These fields can also come from dotted environment keys before validation.
+type WithDefaults<T, K extends keyof T> = Omit<T, K> & Partial<Pick<T, K>>;
+type ApplicationInput = WithDefaults<z.input<typeof applicationSchema>, 'factoryProjectId' | 'repository'>;
+export type ConnectionInput = Omit<WithDefaults<z.input<typeof connectionSchema>, 'installation'>, 'applications'> & {
+  applications: ApplicationInput[];
+};
 export type Connection = z.infer<typeof connectionSchema>;
 export type Application = z.infer<typeof applicationSchema>;
 export type ObservabilityConfiguration = z.infer<typeof configurationSchema>;
-export type ObservabilityConfigurationInput = z.input<typeof configurationSchema>;
+export type ObservabilityConfigurationInput = Omit<z.input<typeof configurationSchema>, 'connections'> & {
+  connections?: ConnectionInput[];
+};

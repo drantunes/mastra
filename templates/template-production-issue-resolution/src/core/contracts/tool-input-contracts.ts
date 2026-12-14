@@ -30,6 +30,10 @@ export const checkoutInputSchema = z
   })
   .strict()
   .refine(
+    input => !input.offset || !['read', 'diff', 'changes'].includes(input.operation) || Boolean(input.contentId),
+    { path: ['contentId'], message: 'Continuations require the previous contentId' },
+  )
+  .refine(
     input =>
       (input.operation !== 'read' && input.operation !== 'write') ||
       (input.path.split('/').some(part => part && part !== '.') &&

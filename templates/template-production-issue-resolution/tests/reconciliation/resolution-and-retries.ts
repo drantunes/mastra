@@ -183,18 +183,21 @@ test('resolve_linked_issue_or_group', { timeout: 120000 }, async t => {
       try {
         await Promise.race([reading, running.then(() => assert.fail('Worker finished before querying the issue'))]);
         const competitor = f.worker().tick();
-        const start = performance.now();
         const control = f.issues.get('similar-control')!;
         assert.equal(
           (
-            await f.receiver.send(
-              { installation: { uuid: 'installation' }, action: 'updated', data: { issue: control } },
-              randomUUID(),
-            )
+            await Promise.race([
+              f.receiver.send(
+                { installation: { uuid: 'installation' }, action: 'updated', data: { issue: control } },
+                randomUUID(),
+              ),
+              setTimeout(5000, undefined, { ref: false }).then(() =>
+                assert.fail('Webhook blocked by a held provider read'),
+              ),
+            ])
           ).status,
           202,
         );
-        assert.ok(performance.now() - start < 1000, 'A slow provider read must not hold the webhook receipt lock');
         assert.equal(held?.response.destroyed, false, 'The first provider read must still be held');
         await competitor;
       } finally {

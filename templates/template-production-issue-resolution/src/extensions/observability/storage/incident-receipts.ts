@@ -163,7 +163,7 @@ export async function receiveInTransaction(
     // may already include the incoming occurrence.
     terminalRecurrence =
       binding?.cardId === terminalEntry.cardId &&
-      (await store.terminalCardEntry?.(binding)) === terminalEntry.enteredAt;
+      (await store.terminalCardEntry?.(binding, ops)) === terminalEntry.enteredAt;
   }
   const incident: Incident = previous
     ? { ...previous }

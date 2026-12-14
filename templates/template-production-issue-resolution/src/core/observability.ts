@@ -82,6 +82,7 @@ export async function loadObservabilityConfiguration(
     });
     const usedKeys = new Set<string>();
     for (const connection of config.connections) {
+      if (!connection.enabled) continue;
       if (connection.mode !== 'webhook' && !env[connection.polling!.tokenEnv]?.trim()) throw new Error();
       if (
         connection.mode !== 'poll' &&

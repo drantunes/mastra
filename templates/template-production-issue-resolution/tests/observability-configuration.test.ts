@@ -42,6 +42,45 @@ test('editable monitoring configuration starts empty and uses one shared trusted
   assert.ok(!JSON.stringify(configuration).includes(essential.SENTRY_AUTH_TOKEN!));
 });
 
+test('dotted mappings fill blank settings without replacing explicit values', async () => {
+  const env = {
+    ...essential,
+    'APPLICATION.FACTORY_PROJECT_ID': 'fallback-project',
+    'APPLICATION.REPOSITORY': 'example/fallback',
+    'CONNECTION.INSTALLATION': 'fallback-installation',
+  };
+  const [fallback] = (
+    await load({ ...env, FACTORY_PROJECT_ID: ' ', APPLICATION_REPOSITORY: '', SENTRY_INSTALLATION_ID: undefined })
+  ).connections;
+  assert.equal(fallback.installation, 'fallback-installation');
+  assert.equal(fallback.applications[0].factoryProjectId, 'fallback-project');
+  assert.equal(fallback.applications[0].repository, 'example/fallback');
+  assert.deepEqual(await load(env), await load(essential));
+});
+
+test('only enabled connections require credentials and reserve signing keys', async () => {
+  const input = observabilityConfiguration(essential);
+  const sentry = input.connections![0];
+  sentry.enabled = false;
+  sentry.mode = 'both';
+  const generic = {
+    ...sentry,
+    id: 'generic',
+    provider: 'generic',
+    mode: 'webhook' as const,
+    secretEnv: 'GENERIC_KEY',
+    enabled: true,
+  };
+  input.connections!.push(generic, { ...generic, id: 'paused', enabled: false });
+  const env = { GENERIC_KEY: 'whsec_' + Buffer.alloc(32, 1).toString('base64') };
+  assert.deepEqual(
+    (await load(env, input)).connections.map(connection => connection.enabled),
+    [false, true, false],
+  );
+  input.connections![2].enabled = true;
+  await assert.rejects(load(env, input), /Invalid observability/);
+});
+
 test('connections can be added independently when the optional Sentry entry is unconfigured', async () => {
   const input = observabilityConfiguration({});
   assert.equal(input.connections!.length, 0);
@@ -345,6 +384,7 @@ test('native loadEnvFile supports dotted keys, injected precedence and fresh bla
       .map(([key, value]) => `${key}=${value}`)
       .join('\n'),
   );
+  assert.deepEqual((await readConnections())[0].environments, ['staging']);
   assert.deepEqual(await readConnections({ 'POLICY.ENVIRONMENTS': 'production,staging' }), [
     {
       projects: ['001234567890'],

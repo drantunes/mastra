@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Capture the bounded operator API as JSON (summary) or NDJSON (one collection).
 import { once } from 'node:events';
+import { isIPv4 } from 'node:net';
 
 const [address, collection] = process.argv.slice(2);
 if (!address) throw new Error('Usage: node scripts/observability-diagnostics.mjs <connection-url> [collection]');
@@ -15,9 +16,16 @@ if (
 base.search = '';
 base.hash = '';
 base.pathname = base.pathname.replace(/\/$/, '');
-const headers = process.env.OBSERVABILITY_ADMIN_COOKIE ? { cookie: process.env.OBSERVABILITY_ADMIN_COOKIE } : {};
+const cookie = process.env.OBSERVABILITY_ADMIN_COOKIE;
+const loopback =
+  base.hostname === 'localhost' ||
+  base.hostname === '[::1]' ||
+  (isIPv4(base.hostname) && base.hostname.startsWith('127.'));
+if (cookie && base.protocol !== 'https:' && !loopback)
+  throw new Error('Remote diagnostic captures with an admin cookie require HTTPS');
+const headers = cookie ? { cookie } : {};
 async function read(url) {
-  const response = await fetch(url, { headers, redirect: 'error' });
+  const response = await fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(15000) });
   if (!response.ok) throw new Error(`Diagnostic request failed (${response.status})`);
   return response.json();
 }

@@ -68,6 +68,24 @@ test('JSON request parsing rejects malformed, wrong media type and oversized str
       InputError,
     );
   }
+  const streamed = new ReadableStream({
+    start(controller) {
+      controller.enqueue(Buffer.from('{"name":"' + 'x'.repeat(600)));
+      controller.enqueue(Buffer.from('y'.repeat(500) + '"}'));
+      controller.close();
+    },
+  });
+  await assert.rejects(
+    readJson(
+      new Request('http://localhost/api/items', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: streamed,
+        duplex: 'half',
+      }),
+    ),
+    /exceeds 1024 bytes/,
+  );
   assert.deepEqual(
     await readJson(
       new Request('http://localhost/api/items', {

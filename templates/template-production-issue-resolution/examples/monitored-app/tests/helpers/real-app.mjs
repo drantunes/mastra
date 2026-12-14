@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { createServer } from 'node:http';
-import { cp, mkdtemp, mkdir, rm, symlink, readFile, writeFile } from 'node:fs/promises';
+import { createServer, request as httpRequest } from 'node:http';
+import { cp, lstat, mkdtemp, mkdir, rm, symlink, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,10 +27,11 @@ export async function isolatedApp(t) {
   });
   await cp(appRoot, root, {
     recursive: true,
-    filter: source =>
+    filter: async source =>
       !['node_modules', '.next', '.data', '.git', 'tests'].includes(basename(source)) &&
       !basename(source).startsWith('.env') &&
-      !source.endsWith('.tsbuildinfo'),
+      !source.endsWith('.tsbuildinfo') &&
+      !(await lstat(source)).isSymbolicLink(),
   });
   await symlink(join(appRoot, 'node_modules'), join(root, 'node_modules'), 'dir');
   await mkdir(join(root, '.data'));
@@ -186,6 +187,20 @@ export async function supplierReceiver(t) {
   };
 }
 
+// A one-off HTTP agent keeps local fixture traffic off the environment proxy.
+function directRequest(url, { body, ...options }) {
+  return new Promise((resolve, reject) => {
+    const request = httpRequest(url, { ...options, agent: false }, response => {
+      const chunks = [];
+      response.on('data', chunk => chunks.push(chunk));
+      response.on('error', reject);
+      response.on('end', () => resolve({ status: response.statusCode, text: Buffer.concat(chunks).toString('utf8') }));
+    });
+    request.on('error', reject);
+    request.end(body);
+  });
+}
+
 export async function startApp(t, root, options = {}, retries = 2) {
   const reservation = createServer();
   const port = await listen(reservation);
@@ -208,6 +223,7 @@ export async function startApp(t, root, options = {}, retries = 2) {
     SENTRY_SERVICE: scope.service,
     ...options,
   });
+  env.NO_PROXY = env.no_proxy = [env.no_proxy, env.NO_PROXY, 'localhost,127.0.0.1,::1,[::1]'].filter(Boolean).join(',');
   const child = spawn(
     process.execPath,
     [
@@ -268,12 +284,12 @@ export async function startApp(t, root, options = {}, retries = 2) {
       continue;
     }
     try {
-      const response = await fetch(`${base}/api/items`, { signal: AbortSignal.timeout(1500) });
-      if (response.ok) {
+      const response = await directRequest(`${base}/api/items`, { signal: AbortSignal.timeout(1500) });
+      if (response.status === 200) {
         // Compile the real dev fixture before measuring the bounded upstream call.
         // Production builds have no on-demand compilation inside the 500ms timeout.
         if (env.DEMO_SCENARIOS_ENABLED === 'true')
-          await fetch(`${base}/api/demo-supplier`, {
+          await directRequest(`${base}/api/demo-supplier`, {
             headers: { authorization: `Bearer ${supplierToken}` },
             signal: AbortSignal.timeout(30000),
           });
@@ -287,7 +303,7 @@ export async function startApp(t, root, options = {}, retries = 2) {
 }
 
 export async function request(app, path, { method = 'GET', body, authorized = false, headers = {} } = {}) {
-  const response = await fetch(`${app.base}${path}`, {
+  const { status, text } = await directRequest(`${app.base}${path}`, {
     method,
     headers: {
       ...(body === undefined ? {} : { 'content-type': 'application/json' }),
@@ -297,8 +313,7 @@ export async function request(app, path, { method = 'GET', body, authorized = fa
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     signal: AbortSignal.timeout(30000),
   });
-  const text = await response.text();
-  return { status: response.status, body: text ? JSON.parse(text) : null };
+  return { status, body: text ? JSON.parse(text) : null };
 }
 
 export async function observe(app, scenario) {

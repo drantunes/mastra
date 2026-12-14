@@ -98,6 +98,15 @@ test(
       const published = git(source, 'for-each-ref', '--format=%(objectname)', 'refs/heads/fix').split('\n');
       if (!compareAvailable || !published.includes(work)) return json(request.response, {}, {}, 404);
       const mergeBase = git(source, 'merge-base', base, work);
+      // GitHub includes changed files only on the first page. The initial
+      // comparison is too large to download, but its ancestry is still available.
+      if (request.url.searchParams.get('page') !== '1')
+        return json(request.response, {
+          base_commit: { sha: base },
+          merge_base_commit: { sha: mergeBase },
+          commits: [],
+        });
+      if (base === target) return json(request.response, { files: [{ patch: 'x'.repeat(270000) }] });
       const patch = git(source, '--no-pager', 'diff', mergeBase, work, '--', 'checkout.cjs');
       json(request.response, {
         base_commit: { sha: base },

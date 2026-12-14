@@ -1,5 +1,6 @@
 /** Scrub the entire input before taking any excerpt. */
 export function redactSensitiveText(value: string, onTruncate?: () => void): string {
+  value = value.replace(/\bpostgres(?:ql)?:\/\/[^\s]+/gi, '[redacted]');
   // Credential text can be quoted, escaped, nested or truncated. Keep the
   // symptom prefix and discard the remainder of a credential assignment rather
   // than risk retaining a suffix after a misleading quote or delimiter.

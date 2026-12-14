@@ -4,10 +4,10 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { observabilityConfiguration } from '../src/configs/observability.ts';
-import { loadObservabilityConfiguration, type ObservabilityConfigurationInput } from '../src/core/observability.ts';
+import { loadObservabilityConfiguration } from '../src/core/observability.ts';
 
 const execute = promisify(execFile);
 const essential: NodeJS.ProcessEnv = {
@@ -323,19 +323,16 @@ test('malformed legacy nested values cannot be coerced into empty configuration 
 test('native loadEnvFile supports dotted keys, injected precedence and fresh blank setup through the real configuration entry', async t => {
   const root = await mkdtemp(join(tmpdir(), 'monitoring-env-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const environment = new URL('../src/core/environment.ts', import.meta.url).href;
-  const editable = new URL('../src/configs/observability.ts', import.meta.url).href;
-  const core = new URL('../src/core/observability.ts', import.meta.url).href;
-  const imports = `import assert from 'node:assert/strict'; import { loadProjectEnvironment } from ${JSON.stringify(environment)}; import { observabilityConfiguration } from ${JSON.stringify(editable)}; import { loadObservabilityConfiguration } from ${JSON.stringify(core)}; loadProjectEnvironment(); const config = await loadObservabilityConfiguration(process.env, observabilityConfiguration(process.env));`;
+  const probe = fileURLToPath(new URL('./fixtures/environment-probe.ts', import.meta.url));
+  async function readConnections(overrides: NodeJS.ProcessEnv = {}) {
+    const { stdout } = await execute(process.execPath, [probe], {
+      cwd: tmpdir(),
+      env: { PATH: process.env.PATH, MASTRA_PROJECT_ROOT: root, ...overrides },
+    });
+    return JSON.parse(stdout);
+  }
   await writeFile(join(root, '.env'), await readFile(new URL('../.env.example', import.meta.url), 'utf8'));
-  await execute(
-    process.execPath,
-    ['--input-type=module', '-e', `${imports} assert.equal(config.connections.length, 0);`],
-    {
-      cwd: root,
-      env: { PATH: process.env.PATH, MASTRA_PROJECT_ROOT: root },
-    },
-  );
+  assert.deepEqual(await readConnections(), []);
   await writeFile(
     join(root, '.env'),
     Object.entries({
@@ -348,24 +345,15 @@ test('native loadEnvFile supports dotted keys, injected precedence and fresh bla
       .map(([key, value]) => `${key}=${value}`)
       .join('\n'),
   );
-  await execute(
-    process.execPath,
-    [
-      '--input-type=module',
-      '-e',
-      `${imports}
-    assert.equal(process.env['POLICY.ENVIRONMENTS'], 'production,staging');
-    assert.deepEqual(config.connections[0].policy.environments, ['production','staging']);
-    assert.equal(config.connections[0].enabled, false); assert.equal(config.connections[0].policy.budget, 0);
-    assert.equal(config.connections[0].policy.allowSelfObservation, false);
-    assert.equal(config.connections[0].projects[0], '001234567890');
-  `,
-    ],
+  assert.deepEqual(await readConnections({ 'POLICY.ENVIRONMENTS': 'production,staging' }), [
     {
-      cwd: root,
-      env: { PATH: process.env.PATH, MASTRA_PROJECT_ROOT: root, 'POLICY.ENVIRONMENTS': 'production,staging' },
+      projects: ['001234567890'],
+      environments: ['production', 'staging'],
+      enabled: false,
+      budget: 0,
+      allowSelfObservation: false,
     },
-  );
+  ]);
 });
 
 test('generic intake maps its explicit service when the shared Sentry service differs', async t => {

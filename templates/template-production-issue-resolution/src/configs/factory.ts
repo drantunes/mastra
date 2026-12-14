@@ -1,10 +1,10 @@
+import type { FactoryStorage } from '@mastra/core/storage';
+import type { MastraFactoryConfig, StoredBoardScope } from '@mastra/factory';
+import { createFactorySecretEncryption, LocalFactorySandbox } from '@mastra/factory';
 import { createHmac } from 'node:crypto';
 import { resolve } from 'node:path';
-import { createFactorySecretEncryption, LocalFactorySandbox } from '@mastra/factory';
-import type { MastraFactoryConfig, StoredBoardScope } from '@mastra/factory';
-import type { FactoryStorage } from '@mastra/core/storage';
-import { isMastraPlatform } from '../core/storage.ts';
 import { localOperatorAuth } from '../core/local-auth.ts';
+import { isMastraPlatform } from '../core/storage.ts';
 import { dedicatedGithubAppId } from './source-control.ts';
 
 export function isHostedExecution(env: NodeJS.ProcessEnv): boolean {

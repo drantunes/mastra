@@ -1,9 +1,9 @@
-import {
-  environmentString,
-  type ObservabilityConfigurationInput,
-  type PollingOrigin,
-  type ConnectionInput,
-} from '../core/observability.ts';
+import type {
+  ConnectionInput,
+  ObservabilityConfigurationInput,
+  PollingOrigin,
+} from '../core/contracts/observability-config-contracts.ts';
+import { environmentString } from '../helpers/environment-values.ts';
 
 /** Edit this configuration to add connections or specialize their policies. */
 export function observabilityConfiguration(env: NodeJS.ProcessEnv): ObservabilityConfigurationInput {

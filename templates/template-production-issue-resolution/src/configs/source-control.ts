@@ -1,6 +1,6 @@
+import type { FactoryIntegration } from '@mastra/factory';
 import { GithubIntegration } from '@mastra/factory/integrations/github/integration';
 import { PlatformGithubIntegration } from '@mastra/factory/integrations/platform/github/integration';
-import type { FactoryIntegration } from '@mastra/factory';
 
 export function dedicatedGithubAppId(env: NodeJS.ProcessEnv): string | undefined {
   return env.GITHUB_APP_ID?.trim() || undefined;

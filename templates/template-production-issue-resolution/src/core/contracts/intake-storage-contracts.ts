@@ -1,0 +1,85 @@
+import type { Application } from './observability-config-contracts.ts';
+import type { Decision, Signal } from './signal-contracts.ts';
+
+export type Incident = {
+  id: string;
+  connection: string;
+  provider: string;
+  signal: Signal;
+  version: number;
+  fingerprint: string;
+  latestOccurrence?: Pick<Signal, 'project' | 'service' | 'environment' | 'release' | 'observedAt' | 'references'>;
+  ingressRevision?: number;
+  distinctEvents: number;
+  issueObservation?: { observedAt: string; count: number };
+  terminalRecurrence?: TerminalCardEntry;
+  snapshotCount: number;
+  count: number;
+  firstSeen: string;
+  lastSeen: string;
+  eligibility: string;
+  reconcile: boolean;
+  application?: Application;
+  scope?: { orgId: string; installation: string };
+  destination?: string;
+  evaluation?: string;
+  snapshotThrough?: string;
+  snapshotFrom?: string;
+  decision?: { version: number; brief: Decision };
+  history: { version: number; disposition: string; reason: string }[];
+  lastScheduledAt?: number;
+  triageHeldByPause?: boolean;
+};
+export type Task = {
+  id: string;
+  incidentId: string;
+  version: number;
+  status: 'pending' | 'running' | 'complete' | 'obsolete' | 'exhausted' | 'pause_held';
+  attempts: number;
+  due: number;
+  leaseUntil: number;
+  token?: string;
+  reason?: string;
+};
+export type Handoff = {
+  incidentId: string;
+  version: number;
+  status: 'pending' | 'running' | 'complete' | 'held' | 'pause_held';
+  application: Application;
+  brief: Decision;
+  source: { provider: string; connection: string; project: string; incidentId: string };
+  count: number;
+  references: Signal['references'];
+  token?: string;
+  leaseUntil?: number;
+  due?: number;
+  attempts?: number;
+  workItemId?: string;
+  reason?: string;
+  investigationStarted?: boolean;
+};
+export type Row<T> = Record<string, unknown> & { id: string; connection: string; data: T };
+export type LegacyBuildApproval = { cardId: string; userId: string; transitionId: string; version: number };
+export type BuildIntent = { cardId: string; userId: string; ingressId: string; version: number };
+export type RecordedBuildIntent = BuildIntent & {
+  transitionId: string;
+  expectedRevision: number;
+  transitionPending?: boolean;
+  transitionPendingAt?: number;
+};
+export type Guard = {
+  orgId: string;
+  installation: string;
+  provider: string;
+  configuration: string;
+  paused: boolean;
+  budgetStart: number;
+  used: number;
+  revision: number;
+};
+export type CardBinding = { cardId: string; application: Application };
+export type TerminalCardEntry = { cardId: string; enteredAt: string };
+export type ObservedTerminalEntry = TerminalCardEntry & { incidentVersion: number };
+export type Occurrence = Row<{ mode: Signal['countMode']; observedAt: string }> & { observedAtMs: number | null };
+
+export type TerminalCardReader = (binding: CardBinding) => Promise<string | undefined>;

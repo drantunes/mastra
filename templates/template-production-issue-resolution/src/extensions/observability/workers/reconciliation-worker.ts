@@ -1,213 +1,36 @@
-import { randomUUID } from 'node:crypto';
-import { MastraWorker } from '@mastra/core/worker';
 import type { FactoryStorageOps } from '@mastra/core/storage';
 import type { IntegrationContext } from '@mastra/factory';
-import type { Connection, ObservabilityConfiguration } from '../../core/observability.ts';
-import { ProviderReadError, type ProviderAdapter, type IssueState } from './contracts.ts';
-import { identity, configurationIdentity, IntakeStorage, tables, type Incident } from './storage.ts';
-import { claimPageSize, issueActionCheckpointComplete, issueActionsIndexed, type QueueIndex } from './queue-index.ts';
+import { randomUUID } from 'node:crypto';
+import { tables } from '../../../core/contracts/intake-collection-contracts.ts';
+import type { Incident, Row } from '../../../core/contracts/intake-storage-contracts.ts';
+import type { Connection, ObservabilityConfiguration } from '../../../core/contracts/observability-config-contracts.ts';
+import {
+  ProviderReadError,
+  type IssueState,
+  type ProviderAdapter,
+} from '../../../core/contracts/provider-contracts.ts';
+import type { QueueIndex } from '../../../core/contracts/queue-index-contracts.ts';
+import type { FinalDisposition, IssueAction } from '../../../core/contracts/reconciliation-contracts.ts';
+import { configurationIdentity } from '../../../helpers/observability-identity.ts';
+import { actionCurrent, disposition, exactIssueCount, incidentIssueActions } from '../issue-reconciliation.ts';
+import type { IntakeStorage } from '../storage.ts';
+import { claimPageSize, issueActionCheckpointComplete } from '../storage/queue-index.ts';
+import { ScheduledWorker } from './scheduled-worker.ts';
 
-export type DispositionMember = { incidentId: string; cardId: string; version: number };
-export type FinalDisposition = {
-  id: string;
-  ingressId: string;
-  orgId: string;
-  factoryProjectId: string;
-  cardId: string;
-  revision: number;
-  disposition: 'resolved' | 'no_remediation';
-  rationale: string;
-  actor: string;
-  createdAt: string;
-  members: DispositionMember[];
-};
-export type IssueAction = {
-  id: string;
-  decisionId: string;
-  incidentId: string;
-  version: number;
-  cardId: string;
-  issueId: string;
-  project: string;
-  requested: 'resolved' | 'ignored';
-  baseline: Pick<Incident['signal'], 'observedAt' | 'count' | 'issueCount' | 'occurrenceId'> & {
-    countMode?: Incident['signal']['countMode'];
-    eventCountLowerBound?: number;
-  };
-  status: 'pending' | 'confirmed' | 'blocked' | 'retired';
-  reason: string;
-  observed?: IssueState;
-  writeStartedAt?: string;
-  writeBaselineIssueCount?: number;
-  attempts: number;
-  due: number;
-  leaseUntil: number;
-  token?: string;
-  history: { at: string; outcome: string }[];
-};
-type Row<T> = Record<string, unknown> & { id: string; connection: string; data: T };
-export async function disposition(store: IntakeStorage, id: string) {
-  return (await store.storage.ops.findOne<Row<FinalDisposition>>(tables.dispositions, { id }))?.data;
-}
-export function actionCurrent(incident: Incident | undefined, action: IssueAction) {
-  return Boolean(
-    incident &&
-    !incident.reconcile &&
-    incident.version === action.version &&
-    incident.signal.references.some(ref => ref.kind === 'issue' && ref.id === action.issueId),
-  );
-}
-async function incidentIssueActions(ops: FactoryStorageOps, connection: string, incidentId: string) {
-  const indexed = await issueActionsIndexed(ops, connection);
-  const rows = await ops.findMany<Row<IssueAction>>(tables.issueActions, {
-    connection,
-    ...(indexed ? { incident: incidentId } : {}),
-  });
-  return rows.filter(row => row.data.incidentId === incidentId);
-}
-function exactIssueCount(action: IssueAction, provider: string) {
-  return (
-    action.writeBaselineIssueCount ??
-    action.baseline.issueCount ??
-    (provider === 'sentry' ? undefined : action.baseline.count)
-  );
-}
-export async function observeIssueActions(
-  ops: FactoryStorageOps,
-  connection: string,
-  incidentId: string,
-  provider: string,
-  signal: Incident['signal'],
-  statusOnly: boolean,
-  newOccurrence: boolean,
-  incident: Incident | undefined,
-) {
-  const rows = await incidentIssueActions(ops, connection, incidentId);
-  let confirmation = false;
-  let recurrence = false;
-  for (const row of rows) {
-    const action = row.data;
-    if (['retired', 'blocked'].includes(action.status)) continue;
-    const baseline = action.baseline;
-    const baselineCount = exactIssueCount(action, provider);
-    const issueCount = signal.issueCount ?? (provider === 'sentry' ? undefined : signal.count);
-    const expectedCount = baselineCount ?? baseline.eventCountLowerBound ?? baseline.count;
-    const order = Date.parse(signal.observedAt) - Date.parse(baseline.observedAt);
-    const later = order > 0 || (baselineCount !== undefined && issueCount !== undefined && issueCount > baselineCount);
-    const requestedStatus =
-      signal.status === action.requested && statusOnly && action.attempts > 0 && actionCurrent(incident, action);
-    // Poll and webhook snapshots can name the same observation using different scoped counts.
-    const sameSnapshot =
-      action.status === 'pending' &&
-      !action.writeStartedAt &&
-      statusOnly &&
-      signal.countMode === 'snapshot' &&
-      (baseline.countMode === 'snapshot' || baseline.eventCountLowerBound !== undefined) &&
-      (issueCount === undefined ||
-        (baselineCount === undefined && !baseline.eventCountLowerBound) ||
-        issueCount === expectedCount);
-    if (
-      (signal.status === 'open' &&
-        (later || (order === 0 && !sameSnapshot && signal.occurrenceId !== baseline.occurrenceId && newOccurrence))) ||
-      (requestedStatus && action.status === 'pending' && action.writeBaselineIssueCount !== undefined && later)
-    ) {
-      action.status = 'retired';
-      recurrence = true;
-      action.reason = 'Later recurrence or ambiguous reopening; fresh decision required';
-    } else if (
-      requestedStatus &&
-      issueCount !== undefined &&
-      (action.writeBaselineIssueCount === undefined && baseline.eventCountLowerBound === undefined
-        ? issueCount <= expectedCount
-        : issueCount === expectedCount && issueCount >= (baseline.eventCountLowerBound ?? 0)) &&
-      order >= 0
-    ) {
-      // Status webhooks do not prove archive conditions. Keep pending archival
-      // eligible for policy-aware provider readback without changing its version.
-      confirmation = true;
-      if (action.status === 'confirmed') continue;
-      if (action.requested === 'ignored')
-        action.reason = 'Provider webhook received; archive policy verification pending';
-      else {
-        action.status = 'confirmed';
-        action.reason = 'Provider webhook acknowledged existing action';
-      }
-    } else continue;
-    action.history.push({ at: new Date().toISOString(), outcome: action.reason });
-    await ops.updateMany(tables.issueActions, { id: row.id }, { data: action });
-  }
-  return { confirmation, recurrence };
-}
-
-/** Durable per-issue reconciliation, serialized with intake and newer decisions. */
-export class ReconciliationWorker extends MastraWorker {
+/** Apply provider updates only after Factory has accepted the corresponding decision. */
+export class ReconciliationWorker extends ScheduledWorker {
   readonly name = 'observability-reconciliation';
-  private running = false;
-  private stopping?: Promise<void>;
-  private restartRequested = false;
-  private timer?: ReturnType<typeof setTimeout>;
-  private inFlight?: Promise<void>;
-  private schedulerAbort?: AbortController;
-  readonly store: IntakeStorage;
-  readonly config: ObservabilityConfiguration;
-  readonly registry: Map<string, ProviderAdapter>;
-  readonly env: NodeJS.ProcessEnv;
-  readonly context: IntegrationContext;
+
   constructor(
-    store: IntakeStorage,
-    config: ObservabilityConfiguration,
-    registry: Map<string, ProviderAdapter>,
-    env: NodeJS.ProcessEnv,
-    context: IntegrationContext,
+    readonly store: IntakeStorage,
+    readonly config: ObservabilityConfiguration,
+    readonly registry: Map<string, ProviderAdapter>,
+    readonly env: NodeJS.ProcessEnv,
+    readonly context: IntegrationContext,
   ) {
-    super();
-    this.store = store;
-    this.config = config;
-    this.registry = registry;
-    this.env = env;
-    this.context = context;
+    super(1000, 1000);
   }
-  get isRunning() {
-    return this.running;
-  }
-  async start(): Promise<void> {
-    if (this.stopping) {
-      this.restartRequested = true;
-      await this.stopping;
-      if (this.restartRequested) return this.start();
-      return;
-    }
-    if (this.running) return;
-    this.running = true;
-    this.schedulerAbort = new AbortController();
-    this.schedule(this.schedulerAbort.signal);
-  }
-  private schedule(signal: AbortSignal) {
-    this.timer = setTimeout(() => {
-      this.inFlight = this.tick(signal)
-        .catch(() => {})
-        .finally(() => {
-          this.inFlight = undefined;
-          if (!signal.aborted) this.schedule(signal);
-        });
-    }, 1000);
-    this.timer.unref();
-  }
-  stop(): Promise<void> {
-    this.restartRequested = false;
-    if (!this.stopping) {
-      this.stopping = this.stopCurrentRun().finally(() => {
-        this.stopping = undefined;
-      });
-    }
-    return this.stopping;
-  }
-  private async stopCurrentRun() {
-    this.running = false;
-    clearTimeout(this.timer);
-    this.schedulerAbort?.abort();
-    await this.inFlight;
-  }
+
   async tick(signal?: AbortSignal) {
     for (const connection of this.config.connections) {
       if (signal?.aborted) return;
@@ -268,6 +91,7 @@ export class ReconciliationWorker extends MastraWorker {
       }
     }
   }
+
   private async *dueActions(connection: string) {
     // Check the reader version and page together so rollback and activation
     // cannot change visibility between the checkpoint and the selection.
@@ -313,6 +137,7 @@ export class ReconciliationWorker extends MastraWorker {
       if (page.rows.length < claimPageSize) return;
     }
   }
+
   private async reconcile(connection: Connection, id: string, token: string) {
     let action = (await this.store.storage.ops.findOne<Row<IssueAction>>(tables.issueActions, { id }))?.data;
     if (!action || action.token !== token || action.status !== 'pending') return;

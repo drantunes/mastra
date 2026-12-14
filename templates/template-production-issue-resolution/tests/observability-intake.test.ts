@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { tables } from '../src/core/contracts/intake-collection-contracts.ts';
 import { fixtureModel, runtime, signal, until } from './helpers/intake-runtime.ts';
 
 for (const backend of ['libsql', 'postgres'] as const)
@@ -360,8 +361,8 @@ for (const backend of ['libsql', 'postgres'] as const)
       model.setHold(true);
       await send('retry', 'late', { summary: 'late-original' });
       await until(
-        async () => model.requests.length,
-        value => model.requests.some(request => JSON.stringify(request).includes('late-original')),
+        async () => model.requests,
+        requests => requests.some(request => JSON.stringify(request).includes('late-original')),
         'Original request must cross HTTP',
       );
       await send('retry', 'late', {
@@ -804,9 +805,9 @@ for (const backend of ['libsql', 'postgres'] as const)
   });
 
 test('trace changes and aggregate snapshots retain one task and the applicable event', async t => {
-  const { connectionSchema } = await import('../src/core/observability.ts');
+  const { connectionSchema } = await import('../src/core/contracts/observability-config-contracts.ts');
   const { createFactoryStorage } = await import('../src/core/storage.ts');
-  const { IntakeStorage, tables } = await import('../src/extensions/observability/storage.ts');
+  const { IntakeStorage } = await import('../src/extensions/observability/storage.ts');
   const { mkdtemp, rm } = await import('node:fs/promises');
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');

@@ -47,13 +47,13 @@ A `202` confirms receipt. As an organization administrator, check `GET /observab
 
 ## Implement a provider-specific adapter
 
-Create a cohesive module under `src/extensions/observability/providers/`, implement [`ProviderAdapter`](../src/extensions/observability/contracts.ts) and add it to the default list in [`providerRegistry`](../src/extensions/observability/providers/index.ts). Use the [Sentry implementation](../src/extensions/observability/providers/sentry.ts) for provider-specific webhook/poll normalization.
+Create a cohesive module under `src/extensions/observability/providers/`, implement [`ProviderAdapter`](../src/core/contracts/provider-contracts.ts) and add it to the default list in [`providerRegistry`](../src/extensions/observability/providers/index.ts). Use the [Sentry implementation](../src/extensions/observability/providers/sentry.ts) for provider-specific webhook/poll normalization.
 
 - Give the adapter a unique `id` and declare `webhook`, `polling` and `evidence` capabilities accurately. Implement `healthCheck` and report unsupported evidence explicitly.
 - `verifyWebhook(bytes, headers, secret, now)` authenticates the original bytes and returns a stable delivery ID. Verify before parsing; use constant-time signature comparison and bound timestamp/replay semantics appropriate to the provider.
 - `normalizeWebhook(payload, headers)` validates the envelope and returns `{ installation, signal }`. Parse through `signalSchema` and redact through `safeSignal`. Keep provider IDs in typed references. Never retain raw stacks, logs, request/user data or credentials in durable summaries.
 - Installation, provider project and application mapping are separate identities. The receiver enforces installation/project scope; the server configuration supplies repository, branch, application path and Factory destination. Provider payloads cannot choose those destinations or authorize a repair.
-- Keep schemas and shared configuration defaults in `src/core/observability.ts`; an ordinary webhook adapter and connection should not need core changes. Global dotted overrides fill omitted settings, while explicit per-connection values take precedence. Add provider-specific identities to the editable mapping instead of copying Sentry defaults.
+- The [configuration schemas](../src/core/contracts/observability-config-contracts.ts) define shared defaults. The [configuration loader](../src/core/observability.ts) applies them. A typical webhook adapter needs no changes to either file. Global dotted overrides fill omitted settings, while explicit per-connection values take precedence. Add provider-specific identities to the editable mapping instead of copying Sentry defaults.
 
 Set `capabilities.evidence` and implement `readEvidence({ kind, incident, settings, signal })` to return `{ status, findings, uncertainty }`. The session supplies the bound normalized signal and read credential and assigns the citation. Use the abort signal for provider requests. The [fixture adapter and session test](../tests/observability-investigation.test.ts) exercise the contract end to end.
 

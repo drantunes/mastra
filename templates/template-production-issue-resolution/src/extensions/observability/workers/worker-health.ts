@@ -1,11 +1,4 @@
-type Worker = 'pretriage' | 'handoff' | 'approval-recovery' | 'polling';
-type Failure = {
-  worker: Worker;
-  connection: string;
-  operation: 'claim' | 'persist';
-  attempts: number;
-  retryAt: number;
-};
+import type { Failure, Worker } from '../../../core/contracts/worker-health-contracts.ts';
 
 // Local health remains inspectable when storage itself fails. Durable task and
 // handoff leases continue to coordinate other replicas.

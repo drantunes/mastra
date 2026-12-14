@@ -1,22 +1,8 @@
 import './investigation-environment.ts';
-import { MessageList } from '@mastra/core/agent';
-import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { createHmac, randomUUID } from 'node:crypto';
-import { once } from 'node:events';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { createServer as httpServer, request as httpRequest } from 'node:http';
-import type { ServerResponse } from 'node:http';
-import { createServer as httpsServer } from 'node:https';
-import { createRequire } from 'node:module';
-import { connect as tlsConnect } from 'node:tls';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { Mastra } from '@mastra/core';
+import { MessageList } from '@mastra/core/agent';
 import { RequestContext } from '@mastra/core/request-context';
 import { LocalSandbox } from '@mastra/core/workspace';
-import { MastraFactory } from '@mastra/factory';
-import { Hono } from 'hono';
 import type {
   Card,
   FactoryBoardEngineContext,
@@ -24,260 +10,36 @@ import type {
   FactoryTransitionRequest,
   FactoryTransitionResult,
 } from '@mastra/factory';
-import { CustomProvidersStorage } from '@mastra/factory/storage/domains/custom-providers/base';
-import { createFactoryOutcomeTools } from '@mastra/factory/rules/tools';
+import { MastraFactory } from '@mastra/factory';
 import { findSessionRunBinding } from '@mastra/factory/rules/binding-context';
+import { createFactoryOutcomeTools } from '@mastra/factory/rules/tools';
 import { createSourceControlTools } from '@mastra/factory/session/source-control-tools';
-import { AuditDomain } from '@mastra/factory/storage/domains/audit/domain';
 import type { AuditStorage } from '@mastra/factory/storage/domains/audit/base';
+import { AuditDomain } from '@mastra/factory/storage/domains/audit/domain';
+import { CustomProvidersStorage } from '@mastra/factory/storage/domains/custom-providers/base';
 import { factoryProjectSettingsUserId } from '@mastra/factory/storage/domains/projects/base';
-import { createFactoryStorage } from '../../src/core/storage.ts';
-import { loadObservabilityConfiguration } from '../../src/core/observability.ts';
-import type { Connection } from '../../src/core/observability.ts';
+import { Hono } from 'hono';
+import assert from 'node:assert/strict';
+import { createHmac, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import type { ServerResponse } from 'node:http';
+import { request as httpRequest, createServer as httpServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { observabilityBoard, registerObservabilityBoard } from '../../src/configs/observability-board.ts';
+import type { Connection } from '../../src/core/contracts/observability-config-contracts.ts';
+import type { ProviderAdapter } from '../../src/core/contracts/provider-contracts.ts';
+import type { Signal } from '../../src/core/contracts/signal-contracts.ts';
+import { loadObservabilityConfiguration } from '../../src/core/observability.ts';
+import { createFactoryStorage } from '../../src/core/storage.ts';
 import { ObservabilityIntegration } from '../../src/extensions/observability/integration.ts';
-import { HandoffWorker } from '../../src/extensions/observability/handoff.ts';
-import { PollingWorker } from '../../src/extensions/observability/polling.ts';
-import type { ProviderAdapter, Signal } from '../../src/extensions/observability/contracts.ts';
 import { providerRegistry } from '../../src/extensions/observability/providers/index.ts';
-import { observabilityInvestigation } from '../../src/extensions/observability/skill.ts';
 import { githubRequest } from '../../src/extensions/observability/repository.ts';
+import { observabilityInvestigation } from '../../src/extensions/observability/skill.ts';
+import { HandoffWorker } from '../../src/extensions/observability/workers/handoff-worker.ts';
+import { PollingWorker } from '../../src/extensions/observability/workers/polling-worker.ts';
 import { signal } from './intake-runtime.ts';
-import { json } from './sentry-server.ts';
-
-const require = createRequire(import.meta.url);
-// This is the already-installed HTTP transport, not a substitute for fetch.
-const { Agent, getGlobalDispatcher, setGlobalDispatcher } = require('undici');
-type Dispatch = { matches: (origin: URL) => boolean; dispatch: (options: any, handler: any) => boolean };
-const wireDispatchers: Dispatch[] = [];
-let baseDispatcher: ReturnType<typeof getGlobalDispatcher>;
-
-export type WireRequest = { url: URL; method: string; body: any; authorization: string; response: ServerResponse };
-const fixtureCommit = 'a'.repeat(40);
-const fixtureTree = 'b'.repeat(40);
-export const fixtureBlob = 'c'.repeat(40);
-const repositoryEndpoint = '/repos/example/checkout';
-export function isRepositoryObject(path: string) {
-  return path.startsWith(repositoryEndpoint + '/git/');
-}
-export function repositoryResponse(request: WireRequest, commit = fixtureCommit) {
-  assert.equal(request.authorization, 'Bearer fixture-installation-token');
-  switch (request.url.pathname) {
-    case repositoryEndpoint + '/git/ref/heads/main':
-      return json(request.response, { ref: 'refs/heads/main', object: { type: 'commit', sha: commit } });
-    case repositoryEndpoint + '/git/commits/' + commit:
-      return json(request.response, { sha: commit, tree: { sha: fixtureTree } });
-    case repositoryEndpoint + '/git/trees/' + fixtureTree:
-      return json(request.response, {
-        sha: fixtureTree,
-        truncated: false,
-        tree: [
-          { path: 'checkout.cjs', type: 'blob', mode: '100644', sha: fixtureBlob },
-          { path: 'secrets', type: 'blob', mode: '100644', sha: fixtureBlob },
-          { path: 'linked.cjs', type: 'blob', mode: '120000', sha: fixtureBlob },
-        ],
-      });
-    case repositoryEndpoint + '/git/blobs/' + fixtureBlob: {
-      const content = Buffer.from('module.exports = quantity => quantity > 1;');
-      return json(request.response, {
-        sha: fixtureBlob,
-        encoding: 'base64',
-        size: content.length,
-        content: content.toString('base64'),
-      });
-    }
-    default:
-      assert.fail(`Unexpected repository endpoint: ${request.url.pathname}`);
-  }
-}
-
-export function investigationModel(request: WireRequest) {
-  const body = request.body;
-  const messages = body.messages;
-  const results = messages.filter((message: any) => message.role === 'tool');
-  const previous = results.at(-1);
-  let name = 'skill';
-  let args: any = { name: 'factory-triage' };
-  if (results.length === 1) args = { name: 'observability-investigation' };
-  else if (results.length === 2) {
-    name = 'observability_evidence';
-    args = { kind: 'summary' };
-  } else if (results.length === 3) {
-    name = 'observability_record_investigation';
-    const evidence = JSON.parse(previous.content);
-    const text = JSON.stringify(messages);
-    args = {
-      classification: text.includes('expected-validation')
-        ? 'expected_behavior'
-        : /insufficient-evidence|misleading-log/.test(text)
-          ? 'insufficient_evidence'
-          : 'external_dependency',
-      findings: 'Provider observations establish the reported symptom and do not establish an application defect.',
-      uncertainty: 'Provider facts alone cannot establish repository cause.',
-      citations: [evidence.citation],
-    };
-  } else if (results.length === 4) {
-    name = 'factory_report_outcome';
-    args = { outcome: 'closed', reason: 'Reported provider observations; no repository change' };
-  } else if (results.length > 4) name = '';
-  const message = name
-    ? {
-        role: 'assistant',
-        content: null,
-        tool_calls: [
-          { id: `call-${results.length}`, type: 'function', function: { name, arguments: JSON.stringify(args) } },
-        ],
-      }
-    : { role: 'assistant', content: 'Reported with uncertainty; no change.' };
-  if (body.stream) {
-    request.response.writeHead(200, { 'content-type': 'text/event-stream' });
-    request.response.end(
-      `data: ${JSON.stringify({ id: randomUUID(), object: 'chat.completion.chunk', created: 0, model: body.model, choices: [{ index: 0, delta: name ? { role: 'assistant', tool_calls: [{ index: 0, ...message.tool_calls![0] }] } : message, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ id: randomUUID(), object: 'chat.completion.chunk', created: 0, model: body.model, choices: [{ index: 0, delta: {}, finish_reason: name ? 'tool_calls' : 'stop' }] })}\n\ndata: [DONE]\n\n`,
-    );
-  } else
-    json(request.response, {
-      id: randomUUID(),
-      object: 'chat.completion',
-      created: 0,
-      model: body.model,
-      choices: [{ index: 0, message, finish_reason: name ? 'tool_calls' : 'stop' }],
-      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-    });
-}
-export async function investigationWire(options: { modelOnly?: boolean; pretriageEndpoint?: string } = {}) {
-  const root = await mkdtemp(join(tmpdir(), 'investigation-wire-'));
-  const ca = join(root, 'cert.pem');
-  const key = join(root, 'key.pem');
-  const listeners: ReturnType<typeof httpServer>[] = [];
-  async function cleanup() {
-    await Promise.all(
-      listeners.map(
-        server =>
-          new Promise<void>(resolve => {
-            server.close(() => resolve());
-            server.closeAllConnections();
-          }),
-      ),
-    );
-    await rm(root, { recursive: true, force: true });
-  }
-  try {
-    execFileSync(
-      'openssl',
-      [
-        'req',
-        '-x509',
-        '-newkey',
-        'rsa:2048',
-        '-nodes',
-        '-keyout',
-        key,
-        '-out',
-        ca,
-        '-days',
-        '1',
-        '-subj',
-        '/CN=de.sentry.io',
-        '-addext',
-        'subjectAltName=DNS:de.sentry.io,DNS:api.github.com',
-      ],
-      { stdio: 'ignore' },
-    );
-    const requests: WireRequest[] = [];
-    let handler = (request: WireRequest) => json(request.response, []);
-    const receive: import('node:http').RequestListener = async (req, response) => {
-      const chunks = [];
-      for await (const chunk of req) chunks.push(chunk);
-      const text = Buffer.concat(chunks).toString();
-      const request = {
-        url: new URL(req.url!, `https://${req.headers.host}`),
-        method: req.method!,
-        body: text ? JSON.parse(text) : undefined,
-        authorization: req.headers.authorization || '',
-        response,
-      };
-      requests.push(request);
-      handler(request);
-    };
-    const server = httpsServer({ key: await readFile(key), cert: await readFile(ca) }, receive);
-    const model = httpServer(receive);
-    listeners.push(model, server);
-    model.listen(0, '127.0.0.1');
-    await once(model, 'listening');
-    const modelAddress = model.address();
-    assert.ok(modelAddress && typeof modelAddress === 'object');
-    server.listen(0, '127.0.0.1');
-    await once(server, 'listening');
-    const address = server.address();
-    assert.ok(address && typeof address === 'object');
-    const certificate = await readFile(ca);
-    // The connector cannot use an origin's host/port: its only TCP destination
-    // is this fixture's literal loopback address and allocated port.
-    const agent = new Agent({
-      connect(_options: unknown, callback: (error: Error | null, socket?: any) => void) {
-        const socket = tlsConnect({
-          host: '127.0.0.1',
-          port: address.port,
-          servername: 'de.sentry.io',
-          ca: certificate,
-        });
-        socket.once('secureConnect', () => callback(null, socket));
-        socket.once('error', (error: Error) => callback(error));
-      },
-    });
-    // Deny unknown destinations before the transport can open a socket. The
-    // scripted Factory model has a literal loopback URL, never a public origin.
-    const modelOnly = options.modelOnly === true;
-    const pretriageOrigin = options.pretriageEndpoint && new URL(options.pretriageEndpoint).origin;
-    const modelOrigin = `http://127.0.0.1:${modelAddress.port}`;
-    const local = (origin: URL) =>
-      origin.origin === modelOrigin || (origin.hostname === '127.0.0.1' && origin.origin === pretriageOrigin);
-    const dispatch: Dispatch = {
-      matches: origin =>
-        local(origin) ||
-        (!modelOnly &&
-          ['https://de.sentry.io', 'https://api.github.com', 'https://monitor.example.test'].includes(origin.origin)),
-      dispatch: (options, handler) =>
-        (local(new URL(String(options.origin))) ? baseDispatcher : agent).dispatch(options, handler),
-    };
-    if (!wireDispatchers.length) {
-      baseDispatcher = getGlobalDispatcher();
-      setGlobalDispatcher({
-        dispatch(options: any, handler: any) {
-          const origin = new URL(String(options.origin));
-          const route = wireDispatchers.findLast(route => route.matches(origin));
-          if (route) return route.dispatch(options, handler);
-          handler.onError(new Error(`Network destination outside local fixtures: ${options.origin}`));
-          return false;
-        },
-        close: () => Promise.resolve(),
-        destroy: () => Promise.resolve(),
-      });
-    }
-    wireDispatchers.push(dispatch);
-    return {
-      modelEndpoint: `http://127.0.0.1:${modelAddress.port}/v1`,
-      requests,
-      handle(fn: typeof handler) {
-        handler = fn;
-      },
-      async close() {
-        const index = wireDispatchers.indexOf(dispatch);
-        if (index < 0) return;
-        wireDispatchers.splice(index, 1);
-        if (!wireDispatchers.length) setGlobalDispatcher(baseDispatcher);
-        try {
-          await agent.destroy();
-        } finally {
-          await cleanup();
-        }
-      },
-    };
-  } catch (error) {
-    await cleanup();
-    throw error;
-  }
-}
 
 export async function investigationRuntime(
   options: {

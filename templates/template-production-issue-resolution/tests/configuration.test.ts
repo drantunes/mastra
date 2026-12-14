@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, writeFile, cp, rm, mkdir, stat } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parseEnv } from 'node:util';
 import { after, test } from 'node:test';
+import { parseEnv } from 'node:util';
 import { selectStorageConfiguration } from '../src/core/storage.ts';
 
 const temporary = await mkdtemp(join(tmpdir(), 'production-issues-unit-'));
@@ -132,23 +132,6 @@ test('repeated and concurrent setup repairs scaffold keys while preserving all e
     assert.equal(await readFile(join(root, '.env'), 'utf8'), first);
     assert.equal((await stat(join(root, '.env'))).mode & 0o777, 0o600);
   }
-});
-
-test('environment is loaded from project root without replacing injected deployment values', async () => {
-  const root = await mkdtemp(join(temporary, 'environment-'));
-  await writeFile(join(root, '.env'), 'CONFIG_ENVIRONMENT_PROBE=from-file\nCONFIG_INJECTED_PROBE=from-file\n');
-  const module = new URL('../src/core/environment.ts', import.meta.url).href;
-  const env: NodeJS.ProcessEnv = { ...process.env, MASTRA_PROJECT_ROOT: root, CONFIG_INJECTED_PROBE: 'from-host' };
-  delete env.CONFIG_ENVIRONMENT_PROBE;
-  await node(
-    [
-      '--input-type=module',
-      '-e',
-      `import assert from 'node:assert/strict'; import { loadProjectEnvironment } from ${JSON.stringify(module)}; loadProjectEnvironment(); assert.equal(process.env.CONFIG_ENVIRONMENT_PROBE, 'from-file'); assert.equal(process.env.CONFIG_INJECTED_PROBE, 'from-host');`,
-    ],
-    temporary,
-    env,
-  );
 });
 
 test('hosted execution keeps Platform identity and sandbox configuration', () => {

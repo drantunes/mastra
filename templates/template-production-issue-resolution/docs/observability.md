@@ -74,7 +74,7 @@ Send `POST /webhooks/observability/<id>` using [Standard Webhooks](https://www.s
 
 - Reuse `incidentId` for an issue and `occurrenceId` for retries of the same event.
 - For cumulative totals, send `countMode: "snapshot"`, `count`, `firstSeen` and `lastSeen`.
-- For metrics, include a measure and a window with `windowStart < windowEnd`. Supply units, baseline, threshold and sample count when available. See the [signal schema](../src/extensions/observability/contracts.ts).
+- For metrics, include a measure and a window with `windowStart < windowEnd`. Supply units, baseline, threshold and sample count when available. See the [signal schema](../src/core/contracts/signal-contracts.ts).
 
 ### Webhook responses
 
@@ -126,7 +126,7 @@ If GitHub issue creation returns an uncertain result, inspect the repository for
 
 ## Advanced configuration
 
-[Connection settings](../src/configs/observability.ts) override dotted environment settings, then [schema defaults](../src/core/observability.ts) apply. Blank values keep defaults. Lists accept comma-separated values or JSON arrays. Use `[]` to clear a list.
+[Connection settings](../src/configs/observability.ts) override dotted environment settings, then [schema defaults](../src/core/contracts/observability-config-contracts.ts) apply. Blank values keep defaults. Lists accept comma-separated values or JSON arrays. Use `[]` to clear a list.
 
 - **Multiple services**. Add one application per project and service pair. Add independent connections after the optional Sentry block. `OBSERVABILITY_CONFIG_PATH` replaces the TypeScript connection list with a JSON file.
 - **Filters**. Set `POLICY.SERVICES`, `POLICY.MINIMUM_COUNT`, `POLICY.MINIMUM_SAMPLES` or `POLICY.MINIMUM_REGRESSION_RATIO` to restrict intake. Missing required evidence holds the incident.

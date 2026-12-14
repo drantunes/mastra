@@ -1,24 +1,14 @@
 import type { FactoryIntegration, IntegrationContext } from '@mastra/factory';
-import { githubRepository } from '../../core/observability.ts';
-import type { Application } from '../../core/observability.ts';
-import { redact } from './contracts.ts';
-import { z } from 'zod';
 import { posix } from 'node:path';
-
-export function sameGitHubRepository(left: string | undefined, right: string) {
-  return left?.toLowerCase() === right.toLowerCase();
-}
+import { blobSchema, gitSha, treeSchema, type Entry } from '../../core/contracts/github-contracts.ts';
+import type { Application } from '../../core/contracts/observability-config-contracts.ts';
+import { githubRepository, sameGitHubRepository } from '../../helpers/github-repository.ts';
+import { redact } from '../../helpers/redact-sensitive-text.ts';
 
 export class GitHubResponseError extends Error {
   constructor(readonly status: number) {
     super('Configured GitHub operation unavailable');
   }
-}
-
-export function githubResourceNumber(url: unknown, repository: string, resource: 'pull' | 'issues') {
-  if (typeof url !== 'string') return;
-  const match = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(pull|issues)\/([1-9][0-9]*)$/.exec(url);
-  if (match?.[2] === resource && sameGitHubRepository(match[1], repository)) return match[3];
 }
 
 /** Resolves only a repository linked to this Factory project through its configured integration. */
@@ -60,6 +50,7 @@ export async function repositoryAccess(
     throw new Error('Repository credential scope mismatch');
   return access.authorization.token;
 }
+
 export async function githubRequest(token: string, path: string, method = 'GET', body?: unknown): Promise<any> {
   const response = await fetch(new URL(path, 'https://api.github.com'), {
     method,
@@ -97,6 +88,7 @@ export async function githubRequest(token: string, path: string, method = 'GET',
   }
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
+
 export function scopedRepositoryPath(app: Application, path: string) {
   if (
     path.includes('\\') ||
@@ -112,6 +104,7 @@ export function scopedRepositoryPath(app: Application, path: string) {
   const root = normalized === '.' ? '' : normalized;
   return [root, path.split('/').filter(Boolean).join('/')].filter(Boolean).join('/');
 }
+
 export async function repositoryEvidence(
   ctx: IntegrationContext,
   provider: FactoryIntegration | undefined,
@@ -126,20 +119,17 @@ export async function repositoryEvidence(
     token,
     api + '/git/ref/heads/' + app.branch.split('/').map(encodeURIComponent).join('/'),
   );
-  const sha = /^[a-f0-9]{40}$/i;
+
   const commitId = ref?.object?.sha;
-  if (ref?.ref !== 'refs/heads/' + app.branch || ref.object.type !== 'commit' || !sha.test(commitId))
+  if (ref?.ref !== 'refs/heads/' + app.branch || ref.object.type !== 'commit' || !gitSha.test(commitId))
     throw new Error('Mapped repository branch unavailable');
   const commit = await githubRequest(token, api + '/git/commits/' + commitId);
-  if (commit?.sha !== commitId || !sha.test(commit.tree?.sha)) throw new Error('Mapped repository commit unavailable');
-  const treeEntry = z.object({ path: z.string(), mode: z.string(), type: z.string(), sha: z.string().regex(sha) });
-  type Entry = z.infer<typeof treeEntry>;
+  if (commit?.sha !== commitId || !gitSha.test(commit.tree?.sha))
+    throw new Error('Mapped repository commit unavailable');
   const file = (entry: Entry) => entry.type === 'blob' && ['100644', '100755'].includes(entry.mode);
   const directory = (entry: Entry) => entry.type === 'tree' && entry.mode === '040000';
   const entries = async (tree: string) => {
-    const data = z
-      .object({ sha: z.literal(tree), truncated: z.literal(false), tree: z.array(treeEntry) })
-      .parse(await githubRequest(token, api + '/git/trees/' + tree));
+    const data = treeSchema(tree).parse(await githubRequest(token, api + '/git/trees/' + tree));
     return data.tree;
   };
   const components = scoped.split('/').filter(Boolean);
@@ -174,14 +164,7 @@ export async function repositoryEvidence(
       })),
     };
   }
-  const result = z
-    .object({
-      sha: z.literal(blob),
-      size: z.number().int().nonnegative().max(64000),
-      encoding: z.literal('base64'),
-      content: z.string(),
-    })
-    .parse(await githubRequest(token, api + '/git/blobs/' + blob));
+  const result = blobSchema(blob).parse(await githubRequest(token, api + '/git/blobs/' + blob));
   const bytes = Buffer.from(result.content, 'base64');
   if (bytes.length !== result.size) throw new Error('Repository evidence size mismatch');
   let content: string;

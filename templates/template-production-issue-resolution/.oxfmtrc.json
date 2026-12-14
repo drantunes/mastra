@@ -13,6 +13,7 @@
   "ignorePatterns": [
     "node_modules/**",
     ".mastra/**",
+    "src/mastra/public/observability-scripts/**",
     "package-lock.json",
     "src/mastra/public/factory/**",
     "examples/monitored-app/**"

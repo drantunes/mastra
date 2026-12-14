@@ -1,18 +1,17 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 import { randomBytes } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { connectionSchema } from '../src/core/observability.ts';
-import { createFactoryStorage } from '../src/core/storage.ts';
-import { IntakeStorage } from '../src/extensions/observability/storage.ts';
-import { signal } from './helpers/intake-runtime.ts';
 import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
-import { fixtureModel, runtime, until } from './helpers/intake-runtime.ts';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { connectionSchema } from '../src/core/contracts/observability-config-contracts.ts';
+import { createFactoryStorage } from '../src/core/storage.ts';
+import { IntakeStorage } from '../src/extensions/observability/storage.ts';
+import { fixtureModel, runtime, signal, until } from './helpers/intake-runtime.ts';
 import { issue, json, sentryServer, type ProviderRequest } from './helpers/sentry-server.ts';
 
 const postgresUrl = process.env.OBSERVABILITY_TEST_POSTGRES_URL;

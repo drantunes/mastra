@@ -1,10 +1,13 @@
 import type { IMastraAuthProvider } from '@mastra/core/server';
-
-type AuthRequest = Parameters<IMastraAuthProvider['authenticateToken']>[1];
+import type { AuthRequest } from './contracts/factory-contracts.ts';
 
 const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
-/** Single-user identity for a server bound to one exact loopback origin. */
+/**
+ * Give a local Factory operator a single identity without a sign-in flow.
+ * Requests must target the configured loopback origin. Only the optional
+ * GitHub OAuth callback can return from a different site.
+ */
 export function localOperatorAuth(origin: string, githubCallback = false): IMastraAuthProvider {
   const expected = new URL(origin);
   if (!['127.0.0.1', '[::1]', 'localhost'].includes(expected.hostname)) {

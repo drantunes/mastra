@@ -1,5 +1,6 @@
 import type { Card, FactoryBoardEngine } from '@mastra/factory';
-import type { Investigation } from './storage.ts';
+import type { InvestigationRefresh } from '../../core/contracts/governance-contracts.ts';
+import type { Investigation } from '../../core/contracts/investigation-contracts.ts';
 
 export const actionable = (report?: Pick<Investigation, 'classification'>) =>
   report && ['confirmed_defect', 'performance_regression'].includes(report.classification);
@@ -9,13 +10,7 @@ export function mayRefreshDirectInvestigation({
   human,
   currentReport,
   currentApproval,
-}: {
-  stage: string | undefined;
-  direct: boolean;
-  human: boolean;
-  currentReport: boolean;
-  currentApproval: boolean;
-}) {
+}: InvestigationRefresh) {
   if (!direct || !human) return false;
   if (stage === 'awaiting-approval') return !currentReport;
   return (

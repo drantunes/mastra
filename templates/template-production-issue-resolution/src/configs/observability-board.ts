@@ -1,10 +1,9 @@
+import type { IntegrationContext, MastraFactory, StoredBoardInput, StoredBoardScope } from '@mastra/factory';
 import { BoardWriteError } from '@mastra/factory';
 import { toBoardSource } from '@mastra/factory/boards/project-boards';
-import type { IntegrationContext } from '@mastra/factory';
-import type { MastraFactory, StoredBoardInput, StoredBoardScope } from '@mastra/factory';
-import { isFactoryProjectId } from '../core/observability.ts';
-import type { ObservabilityConfiguration } from '../core/observability.ts';
+import type { ObservabilityConfiguration } from '../core/contracts/observability-config-contracts.ts';
 import { investigationInstructions } from '../extensions/observability/skill.ts';
+import { isFactoryProjectId } from '../helpers/factory-project.ts';
 
 export const observabilityBoard: StoredBoardInput = {
   key: 'observability',
@@ -71,6 +70,7 @@ export const observabilityBoard: StoredBoardInput = {
     { key: 'archived', name: 'No remediation required', kind: 'terminal', nextPhases: ['investigating'] },
   ],
 };
+
 export async function registerObservabilityBoard(
   factory: MastraFactory,
   scope?: StoredBoardScope,

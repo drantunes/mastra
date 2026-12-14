@@ -1,10 +1,12 @@
-import { randomUUID } from 'node:crypto';
 import { MastraWorker } from '@mastra/core/worker';
-import type { ObservabilityConfiguration } from '../../core/observability.ts';
-import { ProviderReadError, type ProviderAdapter } from './contracts.ts';
-import { IntakeStorage, pollQuotaIdentity, type PollClaim } from './storage.ts';
+import { randomUUID } from 'node:crypto';
+import type { ObservabilityConfiguration } from '../../../core/contracts/observability-config-contracts.ts';
+import type { PollClaim } from '../../../core/contracts/polling-contracts.ts';
+import { ProviderReadError, type ProviderAdapter } from '../../../core/contracts/provider-contracts.ts';
+import { pollQuotaIdentity } from '../../../helpers/observability-identity.ts';
+import type { IntakeStorage } from '../storage.ts';
 
-/** One bounded page per turn allows the earliest due connection to progress. */
+/** Fetch one bounded page per turn so other due connections can make progress. */
 export class PollingWorker extends MastraWorker {
   readonly name = 'observability-polling';
   private readonly owner = randomUUID();
@@ -25,9 +27,11 @@ export class PollingWorker extends MastraWorker {
   ) {
     super();
   }
+
   get isRunning() {
     return this.running;
   }
+
   async start(): Promise<void> {
     if (this.stopping) {
       this.restartRequested = true;
@@ -51,6 +55,7 @@ export class PollingWorker extends MastraWorker {
     });
     return this.startup;
   }
+
   private schedule(delay: number) {
     this.timer = setTimeout(() => {
       let delay = 1000;
@@ -68,6 +73,7 @@ export class PollingWorker extends MastraWorker {
     }, delay);
     this.timer.unref();
   }
+
   private async tick(): Promise<number> {
     const schedules = await Promise.all(
       this.config.connections
@@ -151,6 +157,7 @@ export class PollingWorker extends MastraWorker {
     }
     return Math.max(25, nextWake - Date.now());
   }
+
   stop(): Promise<void> {
     this.restartRequested = false;
     if (!this.stopping) {
@@ -160,6 +167,7 @@ export class PollingWorker extends MastraWorker {
     }
     return this.stopping;
   }
+
   private async stopCurrentRun() {
     this.lifecycle++;
     this.running = false;

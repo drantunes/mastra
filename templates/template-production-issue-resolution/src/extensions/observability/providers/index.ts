@@ -1,4 +1,4 @@
-import type { ProviderAdapter } from '../contracts.ts';
+import type { ProviderAdapter } from '../../../core/contracts/provider-contracts.ts';
 import { genericProvider } from './generic.ts';
 import { sentryProvider } from './sentry.ts';
 

@@ -2,16 +2,14 @@ import './investigation-environment.ts';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test, type TestContext } from 'node:test';
-import { createPretriageAgent, PretriageWorker } from '../../src/extensions/observability/pretriage.ts';
-import { ReconciliationWorker, type IssueAction } from '../../src/extensions/observability/reconciliation.ts';
+import type { IssueAction } from '../../src/core/contracts/reconciliation-contracts.ts';
+import { createPretriageAgent } from '../../src/extensions/observability/pretriage-agent.ts';
 import { providerRegistry } from '../../src/extensions/observability/providers/index.ts';
-import {
-  investigationRuntime,
-  investigationWire,
-  repositoryResponse,
-  type WireRequest,
-} from './investigation-runtime.ts';
+import { PretriageWorker } from '../../src/extensions/observability/workers/pretriage-worker.ts';
+import { ReconciliationWorker } from '../../src/extensions/observability/workers/reconciliation-worker.ts';
 import { fixtureModel, until } from './intake-runtime.ts';
+import { investigationRuntime } from './investigation-runtime.ts';
+import { investigationWire, repositoryResponse, type WireRequest } from './investigation-wire.ts';
 import { issue, json } from './sentry-server.ts';
 
 export function terminalRecurrence(overlap: boolean, backend: 'libsql' | 'postgres' = 'libsql') {

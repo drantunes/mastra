@@ -1,18 +1,12 @@
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { unitCapture, unitCaptureWithSeparateDuplicateScenario } from './fixtures/capture.ts';
-import {
-  captureSchema,
-  loadCapture,
-  verifyProviderExtension,
-  verifyReplay,
-  verifyReview,
-} from './helpers/capture-validation.ts';
-import type { Capture } from './helpers/capture-validation.ts';
+import { captureSchema, type Capture } from '../src/core/contracts/live-capture-contracts.ts';
+import { loadCapture, verifyProviderExtension, verifyReplay, verifyReview } from './helpers/capture-validation.ts';
 
 type Failure = string | { field: string };
 type Mutation = [Failure, (capture: Capture) => void];

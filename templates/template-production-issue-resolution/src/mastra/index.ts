@@ -1,7 +1,4 @@
 import { Mastra } from '@mastra/core';
-import { receiverPath, ObservabilityIntegration } from '../extensions/observability/integration.ts';
-import { observabilityConfiguration } from '../configs/observability.ts';
-import { loadObservabilityConfiguration } from '../core/observability.ts';
 import { MastraFactory } from '@mastra/factory';
 import {
   factoryConfiguration,
@@ -11,10 +8,15 @@ import {
   serverAddress,
 } from '../configs/factory.ts';
 import { registerObservabilityBoard } from '../configs/observability-board.ts';
-import { loadProjectEnvironment } from '../core/environment.ts';
+import { observabilityConfiguration } from '../configs/observability.ts';
 import { configuredGithub } from '../configs/source-control.ts';
-import { observabilityInvestigation } from '../extensions/observability/skill.ts';
+import { loadProjectEnvironment } from '../core/environment.ts';
+import { loadObservabilityConfiguration } from '../core/observability.ts';
 import { createFactoryStorage, selectStorageConfiguration } from '../core/storage.ts';
+import { ObservabilityIntegration, receiverPath } from '../extensions/observability/integration.ts';
+import { observabilityInvestigation } from '../extensions/observability/skill.ts';
+
+// 1. Load configuration and prepare storage and provider integrations.
 
 loadProjectEnvironment();
 const hostedGithubApp = hostedGithubAppConfiguration(process.env);
@@ -27,6 +29,9 @@ const storage = createFactoryStorage(selection);
 const github = configuredGithub(process.env);
 const observability = new ObservabilityIntegration(monitoring, storage, process.env, undefined, github);
 await observability.prepare();
+
+// 2. Create Mastra Factory and register the observability board.
+
 export const factory = new MastraFactory({
   ...factoryConfiguration(storage, process.env, hostedGithubApp),
   integrations: [...(github ? [github] : []), observability],
@@ -41,6 +46,8 @@ await registerObservabilityBoard(
   observability.governance.context?.runtime,
   observability.governance.context?.storage.projects,
 );
+
+// 3. Start the Mastra entry point for incident intake and triage.
 
 export const mastra = new Mastra({
   ...prepared,

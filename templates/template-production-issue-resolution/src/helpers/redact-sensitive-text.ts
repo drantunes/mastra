@@ -1,0 +1,24 @@
+/** Scrub the entire input before taking any excerpt. */
+export function redactSensitiveText(value: string, onTruncate?: () => void): string {
+  // Credential text can be quoted, escaped, nested or truncated. Keep the
+  // symptom prefix and discard the remainder of a credential assignment rather
+  // than risk retaining a suffix after a misleading quote or delimiter.
+  const assignment =
+    /[\\"']*\b(?:password|passwd|pwd|secret|token|access[ _-]?token|refresh[ _-]?token|api[ _-]?key|authorization|client[ _-]?secret|private[ _-]?key|credentials?|cookie|set[ _-]?cookie)\b[\\"']*\s*[:=]\s*/i.exec(
+      value,
+    );
+  if (assignment) onTruncate?.();
+  const safe = assignment ? value.slice(0, assignment.index) + '[redacted]' : value;
+  return safe
+    .replace(/-----BEGIN[^\n]*PRIVATE KEY-----[\s\S]*?(?:(-----END[^\n]*PRIVATE KEY-----)|$)/gi, (_match, end) => {
+      if (!end) onTruncate?.();
+      return '[redacted]';
+    })
+    .replace(/\b(?:Bearer\s+|sk-)[A-Za-z0-9_.\-]+/gi, '[redacted]')
+    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[redacted-email]')
+    .replace(/https?:\/\/[^\s]+/gi, '[provider-link]');
+}
+
+export function redact(value: string): string {
+  return redactSensitiveText(value).slice(0, 2000);
+}

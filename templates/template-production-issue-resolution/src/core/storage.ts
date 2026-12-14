@@ -1,10 +1,11 @@
-import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { expandConfig, isInMemoryConfig } from '@libsql/core/config';
 import { encodeBaseUrl, parseUri } from '@libsql/core/uri';
 import { LibSQLFactoryStorage } from '@mastra/libsql';
 import { PgFactoryStorage } from '@mastra/pg';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { parse as parsePostgresConnectionString } from 'pg-connection-string';
+import type { StorageConfiguration } from './contracts/factory-contracts.ts';
 
 const STORAGE_ID = 'mastra-storage';
 const TURSO_PROTOCOLS = ['libsql:', 'https:', 'http:', 'wss:', 'ws:'];
@@ -14,11 +15,6 @@ const POSTGRES_PROTOCOLS = ['postgres:', 'postgresql:'];
 export function isMastraPlatform(env: NodeJS.ProcessEnv = process.env): boolean {
   return Boolean(env.MASTRA_ENVIRONMENT_ID || env.MASTRA_ENVIRONMENT_NAME || env.MASTRA_PLATFORM_REGION);
 }
-
-export type StorageProvider = 'local' | 'turso' | 'neon' | 'postgres';
-export type StorageConfiguration =
-  | { provider: 'local' | 'turso'; url: string; authToken?: string }
-  | { provider: 'neon' | 'postgres'; connectionString: string };
 
 /**
  * Selects and validates the configured LibSQL or PostgreSQL backend. Local development can use a file

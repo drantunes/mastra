@@ -1,32 +1,8 @@
-import type { Connection } from '../../core/observability.ts';
-import { redact, type ProviderAdapter } from './contracts.ts';
-import type { Incident } from './storage.ts';
-
-export const evidenceKinds = [
-  'summary',
-  'issue',
-  'events',
-  'stack',
-  'release',
-  'deploys',
-  'trace',
-  'logs',
-  'metrics',
-] as const;
-export type EvidenceKind = (typeof evidenceKinds)[number];
-export type Evidence = {
-  status: 'available' | 'unsupported' | 'unavailable' | 'denied' | 'expired' | 'empty';
-  citation: string;
-  findings: string[];
-  uncertainty: string;
-};
-export type IncidentEvidenceRequest = {
-  kind: Exclude<EvidenceKind, 'summary'>;
-  incident: Pick<Incident, 'signal' | 'lastSeen'>;
-  settings?: { origin: string; organization: string; token?: string };
-  signal: AbortSignal;
-};
-export type ProviderEvidence = Omit<Evidence, 'citation'>;
+import type { Evidence, EvidenceKind } from '../../core/contracts/evidence-contracts.ts';
+import type { Incident } from '../../core/contracts/intake-storage-contracts.ts';
+import type { Connection } from '../../core/contracts/observability-config-contracts.ts';
+import type { ProviderAdapter } from '../../core/contracts/provider-contracts.ts';
+import { redact } from '../../helpers/redact-sensitive-text.ts';
 
 export async function collectEvidence(
   adapter: ProviderAdapter,

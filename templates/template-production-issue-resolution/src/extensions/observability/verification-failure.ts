@@ -1,76 +1,6 @@
-// Resolve the process hierarchy relative to the mount root. A delegated
-// cgroup namespace can expose a subtree at /sys/fs/cgroup.
-const memoryCgroups = String.raw`
-const fs = require('node:fs');
-const path = require('node:path').posix;
-const read = p => { try { return fs.readFileSync(p, 'utf8').trim(); } catch { return ''; } };
-const decodeMountPath = value => value.replace(/\\([0-7]{3})/g, (_, code) => String.fromCharCode(parseInt(code, 8)));
-function memoryHierarchy() {
-  const memberships = read('/proc/self/cgroup').split('\n').map(line => /^([^:]*):([^:]*):(.*)$/.exec(line));
-  for (const line of read('/proc/self/mountinfo').split('\n')) {
-    const [left, right] = line.split(' - ');
-    const [type, , options] = (right || '').split(' ');
-    const version = type === 'cgroup2' ? 2 : type === 'cgroup' && options?.split(',').includes('memory') ? 1 : 0;
-    if (!version) continue;
-    const [, , , source, target] = left.split(' ');
-    const group = memberships.find(match => match &&
-      (version === 2 ? match[1] === '0' : match[2].split(',').includes('memory')))?.[3];
-    if (!group) continue;
-    const root = decodeMountPath(source);
-    const mount = decodeMountPath(target);
-    const inside = path.relative(root, group);
-    if (inside === '..' || inside.startsWith('../')) continue;
-    let current = path.join(mount, inside);
-    const directories = [];
-    while (true) {
-      directories.push(current);
-      if (current === mount) break;
-      current = path.dirname(current);
-    }
-    const marker = version === 2 ? 'memory.max' : 'memory.limit_in_bytes';
-    if (directories.some(directory => fs.existsSync(path.join(directory, marker)))) return { version, directories };
-  }
-  return { version: 2, directories: ['/sys/fs/cgroup'] };
-}
-`;
+import type { VerificationResult } from '../../core/contracts/checkout-contracts.ts';
 
-// A test runner can survive a child being killed. Some isolated VMs expose
-// the kernel counter but do not mount the memory cgroup controller.
-export const readOomKills =
-  memoryCgroups +
-  String.raw`
-const count = text => text.match(/^oom_kill\s+(\d+)$/m)?.[1];
-const { version, directories } = memoryHierarchy();
-const counterFile = version === 2 ? 'memory.events' : 'memory.oom_control';
-let cg;
-for (const directory of directories) {
-  cg = count(read(path.join(directory, counterFile)));
-  if (cg !== undefined) break;
-}
-const vm = count(read('/proc/vmstat'));
-const kib = read('/proc/meminfo').match(/^MemTotal:\s+(\d+) kB$/m)?.[1];
-process.stdout.write([cg ?? '-', vm ?? '-', kib ?? '-'].join(' '));
-`;
-
-/** In a small Linux VM the Node test runner and its child builds share one memory limit.
- * Bound their inherited CPU affinity while preserving the operator's command and package hooks.
- */
-export const verificationCpu =
-  memoryCgroups +
-  String.raw`
-const os = require('node:os');
-if (process.platform === 'linux' && os.availableParallelism() > 1) {
-  const { version, directories } = memoryHierarchy();
-  const caps = directories.map(directory => Number(read(path.join(directory, version === 2 ? 'memory.max' : 'memory.limit_in_bytes'))));
-  const memory = Math.min(os.totalmem(), ...caps.filter(cap => Number.isFinite(cap) && cap > 0));
-  const cpu = read('/proc/self/status').match(/^Cpus_allowed_list:\s*(\d+)/m)?.[1];
-  if (memory <= 3 * 1024 ** 3 && cpu && fs.existsSync('/usr/bin/taskset')) {
-    const result = require('node:child_process').spawnSync('/usr/bin/taskset', ['-c',cpu,'/bin/true']);
-    if (result.status === 0) process.stdout.write(cpu);
-  }
-}
-`;
-
+/** Compare sandbox counters before and after a check, ignoring missing or reset counters. */
 export function memoryDiagnostics(before: string, after: string): string[] {
   const parse = (s: string) => /^(\d+|-) (\d+|-) (\d+|-)$/.exec(s.trim());
   const start = parse(before);
@@ -92,16 +22,7 @@ export function memoryDiagnostics(before: string, after: string): string[] {
 /** Report fixed diagnostic labels. Test runners can print credentials, source,
  * provider payloads and arbitrary assertion values in both output streams.
  */
-export function verificationFailure(
-  result: {
-    exitCode?: number | null;
-    timedOut?: boolean;
-    killed?: boolean;
-    stdout?: string;
-    stderr?: string;
-  },
-  diagnostics: string[] = [],
-) {
+export function verificationFailure(result: VerificationResult, diagnostics: string[] = []) {
   const output = [result.stdout, result.stderr].join('\n');
   const indicators: [RegExp, string][] = [
     [/SIGKILL|Killed process|out of memory|ENOMEM|heap limit/i, 'memory exhaustion or SIGKILL'],

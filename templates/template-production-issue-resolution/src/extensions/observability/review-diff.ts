@@ -1,11 +1,9 @@
-import { createHash } from 'node:crypto';
-import { githubRepository, type Application } from '../../core/observability.ts';
-import { patchContentId, textPage } from './checkout-boundary.ts';
-import { redactSensitiveText } from './contracts.ts';
+import { gitSha, type Access, type Run } from '../../core/contracts/github-contracts.ts';
+import type { Application } from '../../core/contracts/observability-config-contracts.ts';
+import { checkoutPage } from '../../helpers/checkout-page.ts';
+import { githubRepository } from '../../helpers/github-repository.ts';
 import { githubRequest, scopedRepositoryPath } from './repository.ts';
 
-const sha = /^[a-f0-9]{40}$/i;
-export type Run = (command: string, args: string[]) => Promise<string>;
 export class BoundCommandError extends Error {
   readonly exitCode?: number | null;
   constructor(exitCode?: number | null) {
@@ -13,8 +11,9 @@ export class BoundCommandError extends Error {
     this.exitCode = exitCode;
   }
 }
-type Access = () => Promise<string>;
-const commitId = (value: unknown) => (typeof value === 'string' && sha.test(value) ? value.toLowerCase() : undefined);
+
+const commitId = (value: unknown) =>
+  typeof value === 'string' && gitSha.test(value) ? value.toLowerCase() : undefined;
 
 export async function mappedComparisonTarget(app: Application, run: Run, access: Access) {
   const targetRef = 'refs/heads/' + app.branch;
@@ -155,12 +154,8 @@ export async function publishedPatch(
     parts.push('diff --git a/' + (file.previous_filename || name) + ' b/' + name + '\n' + file.patch);
   }
   const text = parts.join('\n');
-  let incomplete = false;
-  const safe = redactSensitiveText(text, () => {
-    incomplete = true;
-  });
-  const contentId = patchContentId(createHash, safe, incomplete);
-  if (offset > 0 && contentId !== expectedContentId) throw new Error('Scoped patch changed; restart at offset zero');
-  const { result, ...rest } = textPage(text, safe, offset, contentId);
-  return { diff: result, ...rest, ...(incomplete ? { incomplete: true } : {}) };
+  const page = checkoutPage(text, offset, expectedContentId);
+  if ('unavailable' in page) throw new Error('Scoped patch changed; restart at offset zero');
+  const { result, ...rest } = page;
+  return { diff: result, ...rest };
 }

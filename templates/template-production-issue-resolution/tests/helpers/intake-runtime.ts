@@ -3,17 +3,18 @@ import { spawn } from 'node:child_process';
 import { createHmac, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:http';
 import type { ServerResponse } from 'node:http';
+import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import type { Incident, Task } from '../../src/core/contracts/intake-storage-contracts.ts';
+import type { PollState } from '../../src/core/contracts/polling-contracts.ts';
+import type { Signal } from '../../src/core/contracts/signal-contracts.ts';
 import { createFactoryStorage } from '../../src/core/storage.ts';
-import type { Signal } from '../../src/extensions/observability/contracts.ts';
 import { IntakeStorage } from '../../src/extensions/observability/storage.ts';
-import type { Incident, Task } from '../../src/extensions/observability/storage.ts';
 
 const require = createRequire(import.meta.url);
 const entry = fileURLToPath(new URL('../../.mastra/output/index.mjs', import.meta.url));
@@ -22,7 +23,7 @@ export type Snapshot = {
   tasks: { id: string; data: Task }[];
   receipts: unknown[];
   occurrences: unknown[];
-  polls: { id: string; data: import('../../src/extensions/observability/storage.ts').PollState }[];
+  polls: { id: string; data: PollState }[];
   handoffs: { id: string; data: Record<string, any> }[];
 };
 export async function until<T>(
@@ -545,10 +546,8 @@ async function startRuntime(
       );
       try {
         await new IntakeStorage(storage).init([]);
-        return (await storage.ops.findOne<{ data: import('../../src/extensions/observability/storage.ts').PollState }>(
-          'observability_polls',
-          { id: `${namespace}-${id}` },
-        ))!.data;
+        return (await storage.ops.findOne<{ data: PollState }>('observability_polls', { id: `${namespace}-${id}` }))!
+          .data;
       } finally {
         await storage.close();
       }

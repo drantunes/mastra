@@ -1,4 +1,4 @@
-import type { Capture } from '../helpers/capture-validation.ts';
+import type { Capture } from '../../src/core/contracts/live-capture-contracts.ts';
 
 /** Unit fixture: never use this as evidence of a live journey. */
 export function unitCapture(): Capture {

@@ -2,25 +2,50 @@
 
 ## Local checks
 
-Run from the template root with Node 24. Use isolated PostgreSQL databases.
+Run the commands from the template root. Use Node.js 24.11 or later in the 24 release line and install Git and OpenSSL for the integration suites. Start with the checks that need no external services.
 
-| Command                                                     | Setup                                                                                                                                                             |
-| ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `npm run test:unit`                                         | No external services required.                                                                                                                                    |
-| `npm run test:queues`                                       | Tests indexing, migration, rollback, concurrent workers and pagination. Set `QUEUE_TEST_POSTGRES_URL` or `OBSERVABILITY_TEST_POSTGRES_URL` to include PostgreSQL. |
-| `npm run test:investigation`, `npm run test:reconciliation` | Set `GOVERNANCE_TEST_POSTGRES_URL` to include PostgreSQL alongside LibSQL.                                                                                        |
-| `npm run test:intake`, `npm run test:polling`               | Set `OBSERVABILITY_TEST_POSTGRES_URL`. Intake temporarily renames a table. Polling requires OpenSSL.                                                              |
+```sh
+npm ci
+npm run format:check
+npm run typecheck
+npm run test:unit
+```
+
+The unit suite checks configuration and validates synthetic capture records. It does not require a live capture.
+
+### Integration suites
+
+Use a separate disposable database for each suite. Intake temporarily renames a table. The intake, polling and Factory lifecycle commands each rebuild the app, so run them one at a time.
+
+| Command                             | What it covers                                                    | Database setup                                                                                                                                    |
+| ----------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `npm run test:queues`               | Index migrations, rollback, concurrent workers and pagination     | LibSQL. Set `QUEUE_TEST_POSTGRES_URL` or `OBSERVABILITY_TEST_POSTGRES_URL` to include PostgreSQL.                                                 |
+| `npm run test:investigation`        | Evidence, session checkouts, approvals and repair verification    | LibSQL. Set `GOVERNANCE_TEST_POSTGRES_URL` to include PostgreSQL.                                                                                 |
+| `npm run test:reconciliation`       | Issue updates, retries, recovery and archival                     | LibSQL. Set `GOVERNANCE_TEST_POSTGRES_URL` to include PostgreSQL.                                                                                 |
+| `npm run test:intake`               | Authenticated webhook delivery and persistence                    | Set `OBSERVABILITY_TEST_POSTGRES_URL` to a local PostgreSQL database.                                                                             |
+| `npm run test:polling`              | Polling recovery and deduplication across delivery modes          | Set `OBSERVABILITY_TEST_POSTGRES_URL` to a local PostgreSQL database.                                                                             |
+| `npm run test:integration:postgres` | Factory startup and persistence with local storage and PostgreSQL | Set `FACTORY_TEST_POSTGRES_URL`.                                                                                                                  |
+| `npm run test:integration`          | The same lifecycle checks plus Turso and Neon                     | Also set `FACTORY_TEST_TURSO_URL`, `FACTORY_TEST_TURSO_TOKEN` and `FACTORY_TEST_NEON_URL`. See [storage tests](../docs/storage.md#storage-tests). |
+
+### Run one scenario
+
+The [investigation](observability-investigation.test.ts) and [reconciliation](observability-reconciliation.test.ts) entry points set up a temporary data directory before loading the Factory SDK. Use the entry point to select a scenario from the corresponding subdirectory. Compile the [sandbox programs](../CONTRIBUTING.md#sandbox-programs) first when running checkout tests directly with Node.
+
+```sh
+npm run build:sandbox
+node --experimental-transform-types --test --test-name-pattern='checkout rejects' tests/observability-investigation.test.ts
+```
 
 ## Acceptance tests
 
-The [acceptance suite](captured-journeys.acceptance.test.ts) checks whether the events, Factory cards, approvals, commits and pull requests from a live run agree. It reads one JSON file offline. Review the original evidence separately.
+The [acceptance suite](captured-journeys.acceptance.test.ts) checks whether the events, Factory cards, approvals, commits and pull requests from a live run agree. It reads one JSON file offline. The record indexes evidence across several systems. It shares field definitions with incoming signals and adds links between journeys that the [validator](helpers/capture-validation.ts) checks. Review the original evidence separately.
 
 ### Prepare the live capture record
 
 1. Follow the [operator guide](../docs/operator-guide.md) to investigate an error and a performance issue, review the repairs and reproduce the original error.
 2. Set `CONNECTION.MODE=both` and retain the webhook and polling receipts for the same Sentry issue. Verify one incident and one Factory card. If the repair uses another connection, [record a separate scenario](#separate-duplicate-and-repair-journeys).
 3. [Connect a second provider](../docs/provider-adapters.md). Keep its configuration diff, receipt, normalized incident, decision and card. For the supplier outage, keep the supplier response, report and unchanged revisions.
-4. Assemble the record manually using the [schema](helpers/capture-validation.ts) and [sample structure](fixtures/capture.ts). Remove credentials, raw logs and personal data. Save the UTF-8 JSON file outside the checkout.
+4. Assemble the record manually using the [capture schema](../src/core/contracts/live-capture-contracts.ts) and [sample structure](fixtures/capture.ts). Remove credentials, raw logs and personal data. Save the UTF-8 JSON file outside the checkout.
 
 ### Run the checks
 

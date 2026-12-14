@@ -1,85 +1,23 @@
-import { sentryOrigins } from './sentry-origins.ts';
-import { hasConcreteSentryMetricScope, readSentryEvidence } from './sentry-evidence.ts';
 import { createHmac } from 'node:crypto';
-import { z } from 'zod';
-import { sentryAlertPopulationSchema, signalSchema, safeSignal, ProviderReadError } from '../contracts.ts';
-import type { ProviderAdapter, Signal, IssueRequest, IssueState } from '../contracts.ts';
+import {
+  ProviderReadError,
+  type IssueRequest,
+  type IssueState,
+  type ProviderAdapter,
+} from '../../../core/contracts/provider-contracts.ts';
+import {
+  isSentryOrigin,
+  type SentryMetricAlert,
+  sentryPollPageSchema,
+  sentryEnvelope,
+  sentryIdSchema,
+  sentryIssueStateSchema,
+  sentryOrigins,
+} from '../../../core/contracts/sentry-contracts.ts';
+import { sentryAlertPopulationSchema, signalSchema, type Signal } from '../../../core/contracts/signal-contracts.ts';
+import { safeSignal } from '../../../helpers/safe-signal.ts';
+import { hasConcreteSentryMetricScope, readSentryEvidence } from './sentry-evidence.ts';
 import { equal } from './utils/signatures.ts';
-
-const short = z.union([z.string().min(1).max(200), z.number().int().nonnegative()]).transform(String);
-const project = z.union([short, z.object({ id: short, slug: z.string().max(200).optional() })]);
-const issueSchema = z.object({
-  id: short,
-  project,
-  title: z.string().min(1).max(2000),
-  status: z.enum(['unresolved', 'resolved', 'ignored']).default('unresolved'),
-  level: z.enum(['debug', 'info', 'warning', 'error', 'fatal']).default('error'),
-  count: z.coerce.number().int().min(1).optional(),
-  firstSeen: z.iso.datetime({ offset: true }).optional(),
-  lastSeen: z.iso.datetime({ offset: true }).optional(),
-  environment: z.string().max(200).optional(),
-});
-const metricAlertSchema = z.object({
-  id: short,
-  title: z.string().min(1).max(2000),
-  projects: z.tuple([short]),
-  date_created: z.iso.datetime({ offset: true }),
-  date_detected: z.iso.datetime({ offset: true }).optional(),
-  date_closed: z.iso.datetime({ offset: true }).nullable().optional(),
-  environment: z.unknown().optional(),
-  // Population fields are optional for intake. Only a proven subset is retained.
-  alert_rule: z.looseObject({
-    aggregate: z.string().min(1).max(200),
-    environment: z.string().max(200).nullish(),
-    time_window: z.number().int().min(1).max(1440),
-    triggers: z
-      .array(z.object({ label: z.string().optional(), alert_threshold: z.number().finite().optional() }))
-      .max(20)
-      .default([]),
-  }),
-});
-const eventSchema = z.object({
-  event_id: short,
-  project: short.optional(),
-  issue_id: short.optional(),
-  level: z.enum(['debug', 'info', 'warning', 'error', 'fatal']).optional(),
-  title: z.string().max(2000).optional(),
-  message: z.string().max(2000).optional(),
-  datetime: z.iso.datetime({ offset: true }).optional(),
-  timestamp: z.union([z.number(), z.string()]).optional(),
-  environment: z.string().max(200).optional(),
-  release: z.union([z.string().max(200), z.object({ version: z.string().max(200) })]).nullish(),
-  contexts: z
-    .object({
-      trace: z
-        .object({
-          trace_id: z
-            .string()
-            .regex(/^[a-fA-F0-9]{32}$/)
-            .refine(id => !/^0+$/.test(id))
-            .optional()
-            .catch(undefined),
-        })
-        .nullish()
-        .catch(undefined),
-    })
-    .nullish()
-    .catch(undefined),
-  tags: z
-    .array(z.tuple([z.string(), z.string()]))
-    .max(100)
-    .optional(),
-});
-const sentryEnvelope = z.object({
-  installation: z.object({ uuid: short }),
-  action: z.string().min(1).max(100),
-  data: z.object({
-    issue: issueSchema.optional(),
-    event: eventSchema.optional(),
-    error: eventSchema.optional(),
-    metric_alert: metricAlertSchema.optional(),
-  }),
-});
 
 // The documented legacy webhook and current monitor serializer carry these rule fields.
 // A new field could affect grouping or population and needs to be understood before reading evidence.
@@ -122,12 +60,12 @@ const metricRuleFields = new Set([
   'weekly_avg',
 ]);
 
-function metricPopulation(metric: z.infer<typeof metricAlertSchema>) {
+function metricPopulation(metric: SentryMetricAlert) {
   const rule = metric.alert_rule;
   if (
     !Array.isArray(rule.projects) ||
     rule.projects.length !== 1 ||
-    short.safeParse(rule.projects[0]).data !== metric.projects[0] ||
+    sentryIdSchema.safeParse(rule.projects[0]).data !== metric.projects[0] ||
     !hasConcreteSentryMetricScope(metric.projects[0], rule.environment) ||
     (metric.environment !== undefined && metric.environment !== rule.environment) ||
     (rule.include_all_projects !== undefined && rule.include_all_projects !== false) ||
@@ -166,9 +104,6 @@ function metricPopulation(metric: z.infer<typeof metricAlertSchema>) {
   }
 }
 
-const pollIssueSchema = issueSchema.extend({
-  status: z.enum(['unresolved', 'resolved', 'ignored', 'reprocessing']).default('unresolved'),
-});
 export const sentryProvider: ProviderAdapter = {
   id: 'sentry',
   pollingOrigins: sentryOrigins,
@@ -306,7 +241,7 @@ export const sentryProvider: ProviderAdapter = {
     return { installation: parsed.installation.uuid, signal: safeSignal(signal) };
   },
   async poll(request) {
-    if (!sentryOrigins.includes(request.origin)) throw new ProviderReadError('denied');
+    if (!isSentryOrigin(request.origin)) throw new ProviderReadError('denied');
     // Rebuild every request from server configuration. Provider links never choose
     // an outbound credential destination, path, project, environment or query.
     const url = new URL(`/api/0/organizations/${encodeURIComponent(request.organization)}/issues/`, request.origin);
@@ -372,10 +307,7 @@ export const sentryProvider: ProviderAdapter = {
     } finally {
       reader.releaseLock();
     }
-    const issues = z
-      .array(pollIssueSchema)
-      .max(request.limit)
-      .parse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+    const issues = sentryPollPageSchema(request.limit).parse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
     const signals = issues.flatMap<Signal>(issue => {
       const projectId = typeof issue.project === 'object' ? issue.project.id : issue.project;
       if (!request.projects.includes(projectId) || (issue.environment && issue.environment !== environment))
@@ -457,7 +389,7 @@ async function readSentryIssue(request: IssueRequest): Promise<IssueState> {
   );
   const response = await issueRequest(url, request);
   const value = await issueJSON(response);
-  const parsed = issueSchema.extend({ status: z.enum(['unresolved', 'resolved', 'ignored']) }).safeParse(value);
+  const parsed = sentryIssueStateSchema.safeParse(value);
   if (!parsed.success) throw new ProviderReadError('invalid');
   const issue = parsed.data;
   const projectId = typeof issue.project === 'object' ? issue.project.id : issue.project;
@@ -474,7 +406,7 @@ async function readSentryIssue(request: IssueRequest): Promise<IssueState> {
 
 async function issueRequest(url: URL, request: IssueRequest, init: RequestInit = {}) {
   if (
-    !sentryOrigins.includes(request.origin) ||
+    !isSentryOrigin(request.origin) ||
     !/^[A-Za-z0-9_-]+$/.test(request.organization) ||
     !/^[A-Za-z0-9_-]+$/.test(request.project) ||
     !/^[A-Za-z0-9_-]+$/.test(request.issueId)

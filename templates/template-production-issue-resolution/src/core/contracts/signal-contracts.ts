@@ -1,6 +1,6 @@
-import type { IncidentEvidenceRequest, ProviderEvidence } from './evidence.ts';
-import { z } from 'zod';
 import { createHash } from 'node:crypto';
+import { z } from 'zod';
+import { redact } from '../../helpers/redact-sensitive-text.ts';
 
 export const identifier = z.string().min(1).max(200);
 // Provider identifiers are tokens, never arbitrary text. Unsafe opaque IDs stay
@@ -59,6 +59,7 @@ export const metricSchema = z
     'Metric window must have a positive duration',
   );
 
+export const severitySchema = z.enum(['debug', 'info', 'warning', 'error', 'fatal']);
 export const signalSchema = z.object({
   incidentId: opaqueIdentifier,
   occurrenceId: opaqueIdentifier,
@@ -68,7 +69,7 @@ export const signalSchema = z.object({
   issueCount: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
   kind: kindSchema,
   status: z.enum(['open', 'resolved', 'ignored']).default('open'),
-  severity: z.enum(['debug', 'info', 'warning', 'error', 'fatal']),
+  severity: severitySchema,
   summary: z.string().min(1).max(2000),
   project: providerLabel,
   service: providerLabel,
@@ -82,70 +83,6 @@ export const signalSchema = z.object({
   metric: metricSchema.optional(),
 });
 export type Signal = z.infer<typeof signalSchema>;
-export type EvidenceResult = { status: 'unsupported' | 'unavailable' | 'denied' | 'expired' | 'empty'; reason: string };
-export type PollRequest = {
-  deadline?: number;
-  origin: string;
-  organization: string;
-  token: string;
-  projects: string[];
-  environments: string[];
-  start: string;
-  end: string;
-  captureIssueCounts?: boolean;
-  cursor?: string;
-  limit: number;
-  signal: AbortSignal;
-};
-export type PollPage = { signals: Signal[]; nextCursor?: string; retainedFrom?: string; quotaRetryAt?: number };
-export class ProviderReadError extends Error {
-  readonly status: 'denied' | 'unavailable' | 'throttled' | 'invalid' | 'expired';
-  readonly retryAt?: number;
-  constructor(status: ProviderReadError['status'], retryAt?: number) {
-    super(`Provider read ${status}`);
-    this.status = status;
-    this.retryAt = retryAt;
-  }
-}
-export type IssueRequest = {
-  origin: string;
-  organization: string;
-  project: string;
-  issueId: string;
-  token: string;
-  signal: AbortSignal;
-};
-export type IssueState = {
-  status: 'open' | 'resolved' | 'ignored';
-  lastSeen: string;
-  count: number;
-  substatus?: string;
-  ignoreDuration?: number;
-};
-export type IssueMutation = {
-  status: 'resolved' | 'ignored';
-  archivePolicy?: { kind: 'forever' } | { kind: 'duration'; minutes: number };
-};
-export interface ProviderAdapter {
-  readonly id: string;
-  readonly capabilities: {
-    webhook: boolean;
-    polling: boolean;
-    evidence: boolean;
-    resolve?: boolean;
-    archive?: boolean;
-  };
-  readonly pollingOrigins?: readonly string[];
-  readEvidence?(request: IncidentEvidenceRequest): Promise<ProviderEvidence>;
-  readIssue?(request: IssueRequest): Promise<IssueState>;
-  updateIssue?(request: IssueRequest, mutation: IssueMutation): Promise<void>;
-  poll?(request: PollRequest): Promise<PollPage>;
-  healthCheck(): Promise<{ status: 'configured' }>;
-  verifyWebhook(bytes: Buffer, headers: Headers, secret: string, now: number): string;
-  normalizeWebhook(payload: unknown, headers: Headers): { installation: string; signal: Signal };
-  getEvidence(reference?: { kind: string; id: string }): Promise<EvidenceResult>;
-}
-
 export const decisionSchema = z
   .object({
     disposition: z.enum(['forward', 'dismiss', 'await_evidence']),
@@ -157,31 +94,3 @@ export const decisionSchema = z
   })
   .strict();
 export type Decision = z.infer<typeof decisionSchema>;
-
-/** Scrub the entire input before taking any excerpt. */
-export function redactSensitiveText(value: string, onTruncate?: () => void): string {
-  // Credential text can be quoted, escaped, nested or truncated. Keep the
-  // symptom prefix and discard the remainder of a credential assignment rather
-  // than risk retaining a suffix after a misleading quote or delimiter.
-  const assignment =
-    /[\\"']*\b(?:password|passwd|pwd|secret|token|access[ _-]?token|refresh[ _-]?token|api[ _-]?key|authorization|client[ _-]?secret|private[ _-]?key|credentials?|cookie|set[ _-]?cookie)\b[\\"']*\s*[:=]\s*/i.exec(
-      value,
-    );
-  if (assignment) onTruncate?.();
-  const safe = assignment ? value.slice(0, assignment.index) + '[redacted]' : value;
-  return safe
-    .replace(/-----BEGIN[^\n]*PRIVATE KEY-----[\s\S]*?(?:(-----END[^\n]*PRIVATE KEY-----)|$)/gi, (_match, end) => {
-      if (!end) onTruncate?.();
-      return '[redacted]';
-    })
-    .replace(/\b(?:Bearer\s+|sk-)[A-Za-z0-9_.\-]+/gi, '[redacted]')
-    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[redacted-email]')
-    .replace(/https?:\/\/[^\s]+/gi, '[provider-link]');
-}
-export function redact(value: string): string {
-  return redactSensitiveText(value).slice(0, 2000);
-}
-
-export function safeSignal(signal: Signal): Signal {
-  return signalSchema.parse({ ...signal, summary: redact(signal.summary) });
-}

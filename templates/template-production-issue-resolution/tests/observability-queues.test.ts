@@ -1,3 +1,4 @@
+import type { FactoryStorageOps } from '@mastra/core/storage';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -6,11 +7,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { test } from 'node:test';
-import type { FactoryStorageOps } from '@mastra/core/storage';
-import { connectionSchema } from '../src/core/observability.ts';
+import { tables } from '../src/core/contracts/intake-collection-contracts.ts';
+import type { Task } from '../src/core/contracts/intake-storage-contracts.ts';
+import { connectionSchema } from '../src/core/contracts/observability-config-contracts.ts';
 import { createFactoryStorage } from '../src/core/storage.ts';
-import { IntakeStorage, tables, type Task } from '../src/extensions/observability/storage.ts';
-import { claimPageSize, issueActionsIndexed } from '../src/extensions/observability/queue-index.ts';
+import { IntakeStorage } from '../src/extensions/observability/storage.ts';
+import { claimPageSize, issueActionsIndexed } from '../src/extensions/observability/storage/queue-index.ts';
 import { signal } from './helpers/intake-runtime.ts';
 
 const require = createRequire(import.meta.url);

@@ -1,23 +1,16 @@
 import type { FactoryStorageOps } from '@mastra/core/storage';
+import {
+  bindingTable,
+  indexTables,
+  issueActionIndexVersion,
+  issueActionTable,
+  legacyIndexTableCount,
+  queueIndexTable,
+  queueTables,
+  type QueueIndex,
+} from '../../../core/contracts/queue-index-contracts.ts';
 
-export const queueTables = ['observability_pretriage', 'observability_handoffs'];
-export const bindingTable = 'observability_card_bindings';
-export const issueActionTable = 'observability_issue_actions';
-export const queueIndexTable = 'observability_queue_index';
-export const legacyIndexTableCount = queueTables.length + 1;
-export const indexTables = [...queueTables, bindingTable, issueActionTable];
-export const issueActionIndexVersion = 3;
 export const claimPageSize = 32;
-export type QueueIndex = {
-  mode: 'compatibility' | 'reconciling' | 'indexed';
-  version?: 2 | typeof issueActionIndexVersion;
-  legacyReadersIndexed?: boolean;
-  table: number;
-  cursor?: string;
-  complete: boolean;
-  checked: number;
-  repaired: number;
-};
 // Before checkpoints existed, writers stored only JSON. An empty connection
 // has nothing to backfill and can use every index immediately.
 export async function initialQueueIndex(ops: FactoryStorageOps, connection: string): Promise<QueueIndex> {
@@ -35,15 +28,18 @@ export function queueReadersIndexed(state?: QueueIndex) {
     (state?.legacyReadersIndexed === true && (state.mode === 'reconciling' || state.table >= legacyIndexTableCount))
   );
 }
+
 export function issueActionCheckpointComplete(state?: QueueIndex) {
   return state?.version === issueActionIndexVersion && state.complete && state.table === indexTables.length;
 }
+
 export async function issueActionsIndexed(ops: FactoryStorageOps, connection: string) {
   const state = (await ops.findOne<{ data: QueueIndex }>(queueIndexTable, { id: connection }))?.data;
   return (
     state?.mode === 'indexed' && state.complete && state.table === indexTables.length && state.version !== undefined
   );
 }
+
 export function indexColumns(table: string, data: unknown): Record<string, unknown> {
   const value = data as Record<string, unknown>;
   if (queueTables.includes(table))

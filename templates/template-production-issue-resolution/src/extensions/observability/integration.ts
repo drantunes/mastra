@@ -1,46 +1,31 @@
-import { sentryOrigins } from './providers/sentry-origins.ts';
+import type { RequestContext } from '@mastra/core/request-context';
 import { registerApiRoute, type ApiRoute } from '@mastra/core/server';
 import type { FactoryStorage } from '@mastra/core/storage';
 import type { FactoryIntegration, IntegrationContext } from '@mastra/factory';
-import type { ObservabilityConfiguration } from '../../core/observability.ts';
-import { safeSignal, type ProviderAdapter } from './contracts.ts';
-import { providerRegistry } from './providers/index.ts';
-import { IntakeStorage, QueueMigrationConflict } from './storage.ts';
-import { PollingWorker } from './polling.ts';
-import { createPretriageAgent, PretriageWorker } from './pretriage.ts';
+import {
+  diagnosticPageSchema,
+  dispositionBodySchema,
+  migrationActionSchema,
+  migrationInputSchema,
+  operatorSchema,
+} from '../../core/contracts/observability-api-contracts.ts';
+import type { ObservabilityConfiguration } from '../../core/contracts/observability-config-contracts.ts';
+import type { ProviderAdapter } from '../../core/contracts/provider-contracts.ts';
+import { sentryOrigins } from '../../core/contracts/sentry-contracts.ts';
+import { BodyLimitError, readBounded } from '../../helpers/bounded-request.ts';
+import { safeSignal } from '../../helpers/safe-signal.ts';
 import { ObservabilityGovernance } from './governance.ts';
-import { ReconciliationWorker } from './reconciliation.ts';
-import { z } from 'zod';
-import { HandoffWorker, terminalCardEntry } from './handoff.ts';
-import type { RequestContext } from '@mastra/core/request-context';
+import { terminalCardEntry } from './handoff-routing.ts';
+import { createPretriageAgent } from './pretriage-agent.ts';
+import { providerRegistry } from './providers/index.ts';
+import { IntakeStorage } from './storage.ts';
+import { QueueMigrationConflict } from './storage/queue-migration.ts';
+import { HandoffWorker } from './workers/handoff-worker.ts';
+import { PollingWorker } from './workers/polling-worker.ts';
+import { PretriageWorker } from './workers/pretriage-worker.ts';
+import { ReconciliationWorker } from './workers/reconciliation-worker.ts';
 
 export const receiverPath = '/webhooks/observability/:connectionId';
-const BODY_LIMIT = 1024 * 1024;
-class BodyLimitError extends Error {}
-async function readBounded(request: Request): Promise<Buffer> {
-  const declared = request.headers.get('content-length');
-  if (declared && (!/^\d+$/.test(declared) || Number(declared) > BODY_LIMIT)) throw new BodyLimitError();
-  if (!request.body) return Buffer.alloc(0);
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > BODY_LIMIT) {
-        await reader.cancel();
-        throw new BodyLimitError();
-      }
-      chunks.push(value);
-    }
-    return Buffer.concat(chunks, size);
-  } finally {
-    reader.releaseLock();
-  }
-}
-
 export class ObservabilityIntegration implements FactoryIntegration {
   readonly id = 'observability';
   readonly store: IntakeStorage;
@@ -49,12 +34,15 @@ export class ObservabilityIntegration implements FactoryIntegration {
   get boardEngine() {
     return this.governance.boardEngine;
   }
+
   get processors() {
     return this.governance.processors;
   }
+
   sessionTools({ requestContext }: { requestContext: RequestContext }) {
     return this.governance.tools(requestContext);
   }
+
   private readonly registry: Map<string, ProviderAdapter>;
   constructor(
     private readonly config: ObservabilityConfiguration,
@@ -75,6 +63,7 @@ export class ObservabilityIntegration implements FactoryIntegration {
     this.governance = new ObservabilityGovernance(this.store, config, env, this.registry, github);
     this.agent = createPretriageAgent(config.pretriage, env.OPENAI_API_KEY);
   }
+
   async prepare() {
     for (const connection of this.config.connections) {
       const adapter = this.registry.get(connection.provider);
@@ -88,6 +77,7 @@ export class ObservabilityIntegration implements FactoryIntegration {
     }
     await this.store.init(this.config.connections);
   }
+
   private capabilities(connection: ObservabilityConfiguration['connections'][number]) {
     const adapter = this.registry.get(connection.provider)!;
     return {
@@ -96,6 +86,7 @@ export class ObservabilityIntegration implements FactoryIntegration {
       archive: Boolean(adapter.capabilities.archive && connection.reconciliation?.archive),
     };
   }
+
   diagnostics() {
     return {
       connections: this.config.connections.map(connection => ({
@@ -137,6 +128,7 @@ export class ObservabilityIntegration implements FactoryIntegration {
       },
     };
   }
+
   routes(ctx: IntegrationContext) {
     this.governance.context = ctx;
     const connections = new Map(this.config.connections.map(connection => [connection.id, connection]));
@@ -235,12 +227,7 @@ export class ObservabilityIntegration implements FactoryIntegration {
           await ctx.auth.ensureUser(c as never);
           if (!(await ctx.auth.isOrganizationAdmin(c as never, connection.orgId)))
             return c.json({ error: 'Forbidden' }, 403);
-          const query = z
-            .object({
-              limit: z.coerce.number().int().min(1).max(100).default(50),
-              cursor: z.string().max(2000).optional(),
-            })
-            .safeParse({ limit: c.req.query('limit'), cursor: c.req.query('cursor') });
+          const query = diagnosticPageSchema.safeParse({ limit: c.req.query('limit'), cursor: c.req.query('cursor') });
           const collection = c.req.param('collection');
           if (!query.success) return c.json({ error: 'Invalid diagnostic page' }, 400);
           try {
@@ -261,17 +248,11 @@ export class ObservabilityIntegration implements FactoryIntegration {
           await ctx.auth.ensureUser(c as never);
           if (!(await ctx.auth.isOrganizationAdmin(c as never, connection.orgId)))
             return c.json({ error: 'Forbidden' }, 403);
-          const action = z.enum(['backfill', 'reconcile', 'activate', 'rollback']).safeParse(c.req.param('action'));
+          const action = migrationActionSchema.safeParse(c.req.param('action'));
           if (!action.success) return c.json({ error: 'Unknown migration action' }, 404);
           let input;
           try {
-            input = z
-              .object({
-                limit: z.number().int().min(1).max(250).default(100),
-                writersMaintained: z.boolean().default(false),
-              })
-              .strict()
-              .parse(JSON.parse((await readBounded(c.req.raw)).toString('utf8') || '{}'));
+            input = migrationInputSchema.parse(JSON.parse((await readBounded(c.req.raw)).toString('utf8') || '{}'));
           } catch (error) {
             if (error instanceof BodyLimitError) return c.json({ error: 'Request body too large' }, 413);
             return c.json({ error: 'Invalid migration request' }, 400);
@@ -292,34 +273,12 @@ export class ObservabilityIntegration implements FactoryIntegration {
         handler: async c => {
           const connection = connections.get(c.req.param('connectionId'));
           if (!connection) return c.json({ error: 'Unknown connection' }, 404);
-          const user = z.object({ id: z.string().min(1) }).parse(await ctx.auth.ensureUser(c as never));
+          const user = operatorSchema.parse(await ctx.auth.ensureUser(c as never));
           if (!(await ctx.auth.isOrganizationAdmin(c as never, connection.orgId)))
             return c.json({ error: 'Forbidden' }, 403);
           let input;
           try {
-            input = z
-              .object({
-                factoryProjectId: z.string().min(1),
-                workItemId: z.string().min(1),
-                expectedRevision: z.number().int().nonnegative(),
-                ingressId: z.string().min(1).max(200),
-                disposition: z.enum(['resolved', 'no_remediation']),
-                rationale: z.string().trim().min(1).max(1500),
-                members: z
-                  .array(
-                    z
-                      .object({
-                        incidentId: z.string().min(1),
-                        cardId: z.string().min(1),
-                        version: z.number().int().nonnegative(),
-                      })
-                      .strict(),
-                  )
-                  .min(1)
-                  .max(100),
-              })
-              .strict()
-              .parse(JSON.parse((await readBounded(c.req.raw)).toString('utf8')));
+            input = dispositionBodySchema.parse(JSON.parse((await readBounded(c.req.raw)).toString('utf8')));
           } catch (error) {
             if (error instanceof BodyLimitError) return c.json({ error: 'Request body too large' }, 413);
             return c.json({ error: 'Invalid final disposition request' }, 400);
@@ -387,6 +346,7 @@ export class ObservabilityIntegration implements FactoryIntegration {
       }),
     ];
   }
+
   workers(ctx: IntegrationContext) {
     return [
       new PretriageWorker(this.store, this.config, this.agent),

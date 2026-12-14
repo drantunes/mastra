@@ -9,6 +9,10 @@
     "node": "^22.22.0 || ^24.11.0"
   },
   "scripts": {
+    "build:sandbox": "tsc -p tsconfig.sandbox.json",
+    "predev": "npm run build:sandbox",
+    "prebuild": "npm run build:sandbox",
+    "pretest:investigation": "npm run build:sandbox",
     "setup": "npm ci && node scripts/setup.mjs",
     "format": "oxfmt .",
     "format:check": "oxfmt --check .",

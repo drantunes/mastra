@@ -1,6 +1,14 @@
-import type { Evidence, EvidenceKind, IncidentEvidenceRequest, ProviderEvidence } from '../evidence.ts';
-import { metricSchema, redact } from '../contracts.ts';
-import { sentryOrigins } from './sentry-origins.ts';
+import type {
+  Evidence,
+  EvidenceKind,
+  IncidentEvidenceRequest,
+  MetricPeriod,
+  ProviderEvidence,
+} from '../../../core/contracts/evidence-contracts.ts';
+import { isSentryOrigin } from '../../../core/contracts/sentry-contracts.ts';
+import { metricSchema } from '../../../core/contracts/signal-contracts.ts';
+import { redact } from '../../../helpers/redact-sensitive-text.ts';
+
 // Credential destinations are an operator allowlist, never provider links.
 async function readJson(
   url: URL,
@@ -40,17 +48,21 @@ async function readJson(
   }
   return { status: 200, value: JSON.parse(Buffer.concat(chunks).toString('utf8')), link: response.headers.get('link') };
 }
+
 function object(value: unknown): Record<string, any> {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, any>) : {};
 }
+
 function quote(value: string) {
   return `"${value.replace(/[\\"\r\n]/g, '')}"`;
 }
+
 function readStatus(code: number): Evidence['status'] {
   if (code === 401 || code === 403) return 'denied';
   if (code === 404 || code === 410) return 'expired';
   return code === 400 ? 'unsupported' : 'unavailable';
 }
+
 export function hasConcreteSentryMetricScope(project: string, environment: string | null | undefined) {
   // A leading sign or dollar sigil would allow Sentry's all-project selectors.
   return (
@@ -67,7 +79,6 @@ const errorCountQueries = {
   'error-only': '(event.type:error) AND (level:error)',
   'default-and-error': '(event.type:default OR event.type:error) AND (level:error)',
 };
-type MetricPeriod = { value: number } | { limitation: string; status: ProviderEvidence['status'] };
 
 async function readMetricPeriod(url: URL, token: string, signal: AbortSignal, field: string): Promise<MetricPeriod> {
   let response;
@@ -125,7 +136,7 @@ async function readSentryAlertMetrics({
     return unproven;
   if (
     !settings?.token ||
-    !sentryOrigins.includes(settings.origin) ||
+    !isSentryOrigin(settings.origin) ||
     !/^[A-Za-z0-9][A-Za-z0-9_-]{0,199}$/.test(settings.organization)
   )
     return { status: 'unavailable', uncertainty: sentrySettingsRequired, findings: [] };
@@ -179,6 +190,7 @@ function metricValues(value: unknown) {
     }),
   );
 }
+
 function selected(value: unknown, kind: EvidenceKind): string[] {
   const data = object(value);
   const rows = Array.isArray(value) ? value : Array.isArray(data.data) ? data.data : [value];
@@ -254,8 +266,7 @@ export async function readSentryEvidence({
   });
   const ref = (type: string) => incident.signal.references.find(reference => reference.kind === type)?.id;
   if (kind === 'metrics' && ref('alert')) return readSentryAlertMetrics({ incident, settings, signal });
-  if (!settings?.token || !sentryOrigins.includes(settings.origin))
-    return result('unavailable', sentrySettingsRequired);
+  if (!settings?.token || !isSentryOrigin(settings.origin)) return result('unavailable', sentrySettingsRequired);
   const issue = ref('issue');
   const event = ref('event');
   const release = incident.signal.release || ref('release');

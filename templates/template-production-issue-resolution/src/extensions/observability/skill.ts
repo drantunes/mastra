@@ -1,4 +1,5 @@
 import { createSkill } from '@mastra/core/skills';
+
 export const observabilityInvestigation = createSkill({
   name: 'observability-investigation',
   description: 'Investigate a native observability incident with bound provider evidence and a scoped repository.',

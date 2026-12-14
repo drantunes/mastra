@@ -1,5 +1,5 @@
 import { sentryOrigins } from './providers/sentry-origins.ts';
-import { registerApiRoute } from '@mastra/core/server';
+import { registerApiRoute, type ApiRoute } from '@mastra/core/server';
 import type { FactoryStorage } from '@mastra/core/storage';
 import type { FactoryIntegration, IntegrationContext } from '@mastra/factory';
 import type { ObservabilityConfiguration } from '../../core/observability.ts';
@@ -104,6 +104,37 @@ export class ObservabilityIntegration implements FactoryIntegration {
         enabled: connection.enabled,
         capabilities: this.capabilities(connection),
       })),
+    };
+  }
+  // Factory identifies human moves in its board engine, but organization roles
+  // are available only on the authenticated HTTP request.
+  protectResolution(route: ApiRoute): ApiRoute {
+    if (
+      route.method !== 'POST' ||
+      route.path !== '/web/factory/projects/:id/work-items/:workItemId/transition' ||
+      !('handler' in route) ||
+      '_mastraSchemaRoute' in route
+    )
+      return route;
+    return {
+      ...route,
+      handler: async (c, next) => {
+        const body = await c.req.json().catch(() => undefined);
+        if (body?.stage === 'resolved') {
+          const ctx = this.governance.context;
+          if (!ctx?.runtime) return c.json({ error: 'Factory unavailable' }, 503);
+          await ctx.auth.ensureUser(c as never);
+          const orgId = ctx.auth.tenant(c as never)?.orgId;
+          if (!orgId) return c.json({ error: 'Organization required' }, 403);
+          const card = await ctx.runtime.workItems.getForProject(orgId, c.req.param('id')!, c.req.param('workItemId')!);
+          if (
+            card?.externalSource?.integrationId === this.id &&
+            !(await ctx.auth.isOrganizationAdmin(c as never, orgId))
+          )
+            return c.json({ error: 'Only an organization administrator can confirm recovery' }, 403);
+        }
+        return route.handler(c, next);
+      },
     };
   }
   routes(ctx: IntegrationContext) {

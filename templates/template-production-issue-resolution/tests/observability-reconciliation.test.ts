@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
+import { Hono } from 'hono';
+import type { FactoryAuthUser } from '@mastra/factory/auth';
 import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
 import {
@@ -279,6 +281,96 @@ async function fixture(
   };
 }
 
+test('a human board resolution updates only its Sentry issue after Factory accepts the move', async t => {
+  for (const backend of backends)
+    await t.test(backend, async subtest => {
+      const f = await fixture(backend, subtest);
+      const reviewed = await f.deliver('reviewed');
+      const closed = await f.deliver('closed');
+      const { move, ctx } = f.runtime;
+      const workItems = ctx.runtime!.workItems;
+      // Start at the end of the independent review, with a real incident and investigation.
+      const review = await workItems.update({
+        orgId: 'local',
+        userId: 'local',
+        id: reviewed.cardId,
+        patch: { stages: ['human-review'] },
+      });
+      assert.ok(review);
+      assert.equal((await move(closed.cardId, 'closed')).status, 'accepted');
+      assert.equal(
+        (await move(reviewed.cardId, 'resolved', { type: 'agent', bindingId: reviewed.bound.binding.id })).status,
+        'rejected',
+      );
+      assert.equal(
+        (await move(reviewed.cardId, 'resolved', undefined, undefined, randomUUID(), review.item.revision - 1)).status,
+        'rejected',
+      );
+      await f.worker().tick();
+      assert.deepEqual(await f.actions(), []);
+      assert.deepEqual(f.mutations, []);
+
+      const route = f.runtime.mastra
+        .getServer()
+        ?.apiRoutes?.flat()
+        .find(
+          route =>
+            route.method === 'POST' && route.path === '/web/factory/projects/:id/work-items/:workItemId/transition',
+        );
+      assert.ok(route);
+      const guarded = f.runtime.integration.protectResolution(route);
+      assert.ok('handler' in guarded);
+      const app = new Hono<{ Variables: { factoryAuthUser: FactoryAuthUser } }>();
+      let role = 'member';
+      app.use(async (c, next) => {
+        c.set('factoryAuthUser', { id: 'local', organizationId: 'local', organizationRoles: { local: [role] } });
+        await next();
+      });
+      app.post(guarded.path, guarded.handler as never);
+      const body = JSON.stringify({
+        board: 'observability',
+        stage: 'resolved',
+        expectedRevision: review.item.revision,
+        requestId: randomUUID(),
+        cause: 'Moved card to Confirmed resolution',
+      });
+      const confirm = () =>
+        app.request(`/web/factory/projects/${f.runtime.project.id}/work-items/${reviewed.cardId}/transition`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body,
+        });
+      assert.equal((await confirm()).status, 403);
+      assert.deepEqual(await f.actions(), []);
+      role = 'owner';
+      const accepted = await confirm();
+      assert.equal(accepted.status, 200, await accepted.text());
+      assert.equal((await confirm()).status, 200);
+      assert.deepEqual(f.mutations, []);
+      await f.worker().tick();
+      assert.deepEqual(f.mutations, [reviewed.id]);
+      assert.equal(f.issues.get(reviewed.id)!.status, 'resolved');
+      assert.equal(f.issues.get(closed.id)!.status, 'unresolved');
+      assert.deepEqual(
+        (await f.actions()).map(action => action.status),
+        ['confirmed'],
+      );
+
+      const env = f.runtime.integration.governance.env;
+      const token = env.SENTRY_WRITE;
+      delete env.SENTRY_WRITE;
+      try {
+        assert.equal((await move(closed.cardId, 'resolved')).status, 'rejected');
+        assert.equal((await f.actions()).length, 1);
+      } finally {
+        env.SENTRY_WRITE = token;
+      }
+      assert.equal((await move(closed.cardId, 'resolved')).status, 'accepted');
+      await f.worker().tick();
+      assert.deepEqual(f.mutations, [reviewed.id, closed.id]);
+    });
+});
+
 test('resolve_linked_issue_or_group', { timeout: 120000 }, async t => {
   for (const backend of backends)
     await t.test(backend, async subtest => {
@@ -343,7 +435,7 @@ test('resolve_linked_issue_or_group', { timeout: 120000 }, async t => {
       assert.equal(
         (await f.runtime.move(second.cardId, 'resolved')).status,
         'rejected',
-        'A plain native move cannot invent a final decision',
+        'An investigating card cannot skip directly to confirmed resolution',
       );
       let held: WireRequest | undefined;
       let seen!: () => void;

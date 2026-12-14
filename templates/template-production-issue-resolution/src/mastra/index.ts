@@ -53,13 +53,13 @@ export const mastra = new Mastra({
     ...address,
     // Factory's routes resolve their own tenants. Require the same local boundary
     // first, including routes which Factory normally marks framework-public.
-    ...(!isHostedExecution(process.env)
-      ? {
-          apiRoutes: prepared.server?.apiRoutes
-            ?.flat()
-            .map(route => ({ ...route, requiresAuth: !(route.path === receiverPath && route.method === 'POST') })),
-        }
-      : {}),
+    apiRoutes: prepared.server?.apiRoutes
+      ?.flat()
+      .map(route =>
+        isHostedExecution(process.env)
+          ? observability.protectResolution(route)
+          : { ...route, requiresAuth: !(route.path === receiverPath && route.method === 'POST') },
+      ),
   },
 });
 await factory.finalize();

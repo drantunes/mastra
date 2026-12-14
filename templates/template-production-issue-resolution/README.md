@@ -33,7 +33,7 @@ A single bug can trigger dozens of monitoring alerts. Grouping them into one inc
 
 - [Enable webhooks alongside polling](https://github.com/mastra-ai/mastra/blob/main/templates/template-production-issue-resolution/docs/observability.md#sentry). Deliver the same issue both ways and check that Factory shows a single card.
 - [Run the optional demo](https://github.com/mastra-ai/mastra/blob/main/templates/template-production-issue-resolution/examples/monitored-app/README.md). Trigger `external-dependency` and check that the investigation identifies the supplier outage without changing application code.
-- [Review a proposed fix](https://github.com/mastra-ai/mastra/blob/main/templates/template-production-issue-resolution/docs/operator-guide.md#review-a-fix). Compare the commit tested by the builder and the independent reviewer with the pull request head.
+- [Review a proposed fix](https://github.com/mastra-ai/mastra/blob/main/templates/template-production-issue-resolution/docs/operator-guide.md#review-a-fix). Compare the verified commit with the pull request head. After verifying recovery, [move the card to **Confirmed resolution**](https://github.com/mastra-ai/mastra/blob/main/templates/template-production-issue-resolution/docs/operator-guide.md#confirm-recovery-in-factory) to resolve the linked Sentry issue.
 
 ## Customization
 

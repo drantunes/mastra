@@ -176,6 +176,18 @@ function matchesChangeScope(pr: z.infer<typeof pullRequestRecord>, scope: Change
 
 const checkoutContentKey = randomBytes(32).toString('hex');
 
+type DispositionInput = {
+  orgId: string;
+  factoryProjectId: string;
+  workItemId: string;
+  expectedRevision: number;
+  ingressId: string;
+  actor: Parameters<FactoryBoardEngine['requestMove']>[0]['actor'];
+  disposition: 'resolved' | 'no_remediation';
+  rationale: string;
+  members: DispositionMember[];
+};
+
 export class ObservabilityGovernance {
   context?: IntegrationContext;
   engine?: FactoryBoardEngine;
@@ -348,18 +360,23 @@ export class ObservabilityGovernance {
     }
     return this.toolAllowed(bound, name);
   }
-  async requestDisposition(input: {
-    orgId: string;
-    factoryProjectId: string;
-    workItemId: string;
-    expectedRevision: number;
-    ingressId: string;
-    actor: Parameters<FactoryBoardEngine['requestMove']>[0]['actor'];
-    disposition: 'resolved' | 'no_remediation';
-    rationale: string;
-    members: DispositionMember[];
-  }) {
-    if (!this.engine || !this.context?.runtime) throw new Error('Factory runtime unavailable');
+  async requestDisposition(input: DispositionInput) {
+    if (!this.engine) throw new Error('Factory runtime unavailable');
+    const { board, decision } = await this.recordDisposition(input);
+    return this.engine.requestMove({
+      orgId: input.orgId,
+      factoryProjectId: input.factoryProjectId,
+      workItemId: input.workItemId,
+      board,
+      stage: input.disposition === 'resolved' ? 'resolved' : 'archived',
+      expectedRevision: input.expectedRevision,
+      actor: input.actor,
+      ingress: { type: input.actor.type === 'human' ? 'human' : 'agent', identity: input.ingressId },
+      cause: decision.rationale,
+    });
+  }
+  private async recordDisposition(input: DispositionInput) {
+    if (!this.context?.runtime) throw new Error('Factory runtime unavailable');
     const schema = z.object({
       orgId: z.string().min(1),
       factoryProjectId: z.string().min(1),
@@ -391,6 +408,7 @@ export class ObservabilityGovernance {
     const bound = await this.authorizeCard(card);
     const id = identity(input.orgId, input.factoryProjectId, input.ingressId);
     const previous = await disposition(this.store, id);
+    const board = bound.incident.application!.board;
     if (previous) {
       if (
         previous.cardId !== input.workItemId ||
@@ -404,6 +422,7 @@ export class ObservabilityGovernance {
         !isDeepStrictEqual(JSON.parse(previous.actor), input.actor)
       )
         throw new Error('Disposition ingress already identifies a different decision');
+      return { board, decision: previous };
     } else {
       if (card.revision !== input.expectedRevision) throw new Error('Stale Factory revision');
       const current = await this.store.investigation(bound.incident.id);
@@ -476,7 +495,7 @@ export class ObservabilityGovernance {
       }
       if (new Set(members.map(target => target.member.incidentId)).size !== members.length)
         throw new Error('Duplicate group member');
-      await this.store.transaction(bound.connection.id, async (ops, guard) => {
+      return this.store.transaction(bound.connection.id, async (ops, guard) => {
         if (guard.paused || guard.configuration !== configurationIdentity(bound.connection))
           throw new Error('Connection configuration changed');
         const existing = await ops.findOne(tables.dispositions, { id });
@@ -541,19 +560,9 @@ export class ObservabilityGovernance {
           await ops.insertOne(tables.issueActions, { id: actionId, connection: bound.connection.id, data: action });
         }
         await ops.insertOne(tables.dispositions, { id, connection: bound.connection.id, data: decision });
+        return { board, decision };
       });
     }
-    return this.engine.requestMove({
-      orgId: input.orgId,
-      factoryProjectId: input.factoryProjectId,
-      workItemId: input.workItemId,
-      board: bound.incident.application!.board,
-      stage: input.disposition === 'resolved' ? 'resolved' : 'archived',
-      expectedRevision: input.expectedRevision,
-      actor: input.actor,
-      ingress: { type: input.actor.type === 'human' ? 'human' : 'agent', identity: input.ingressId },
-      cause: redact(value.rationale),
-    });
   }
   readonly boardEngine: FactoryBoardEngineFactory = context => {
     const delegate = createDispatcherBoardEngine({
@@ -761,10 +770,48 @@ export class ObservabilityGovernance {
           report?.workItemId === card.id && report.version === bound.incident.version && Boolean(report.findings);
         const eligibleForApproval = app.remediation === 'direct' && reported && Boolean(actionable(report));
         if (request.stage === 'resolved' || request.stage === 'archived') {
-          const final = await disposition(
-            this.store,
-            identity(request.orgId, request.factoryProjectId, request.ingress.identity),
-          );
+          const decisionId = identity(request.orgId, request.factoryProjectId, request.ingress.identity);
+          let final = await disposition(this.store, decisionId);
+          // A board move confirms only the incident bound to this card. The worker
+          // waits for Factory to accept this exact ingress and revision before writing.
+          if (
+            !final &&
+            request.stage === 'resolved' &&
+            request.actor.type === 'human' &&
+            request.ingress.type === 'human'
+          ) {
+            const { connection, incident } = bound;
+            const policy = connection.reconciliation;
+            if (
+              !policy?.resolve ||
+              !this.registry.get(connection.provider)?.capabilities.resolve ||
+              !this.env[policy.writeTokenEnv]?.trim()
+            )
+              return reject('Enable issue resolution and configure the provider write token first');
+            if (
+              request.expectedRevision !== card.revision ||
+              !reported ||
+              !actionable(report) ||
+              (stage !== 'human-review' && stage !== 'closed')
+            )
+              return reject('Confirm recovery from Human review or Closed with a current actionable investigation');
+            try {
+              const recordedDecision = await this.recordDisposition({
+                orgId: request.orgId,
+                factoryProjectId: request.factoryProjectId,
+                workItemId: card.id,
+                expectedRevision: request.expectedRevision,
+                ingressId: request.ingress.identity,
+                actor: request.actor,
+                disposition: 'resolved',
+                rationale: 'Recovery confirmed by moving the Factory card to Confirmed resolution.',
+                members: [{ incidentId: incident.id, cardId: card.id, version: incident.version }],
+              });
+              final = recordedDecision.decision;
+            } catch {
+              return reject('Could not confirm the current bound issue. Refresh the card and check the investigation.');
+            }
+          }
           if (
             !final ||
             final.cardId !== card.id ||

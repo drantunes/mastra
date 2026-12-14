@@ -72,10 +72,26 @@ Use the [scenario requests](../examples/monitored-app/docs/demo-guide.md) with w
 
 Writes are off by default. To enable them, set `SENTRY_WRITES_ENABLED=true`, `SENTRY_ORGANIZATION` and a server-only `SENTRY_WRITE_TOKEN` with `event:read` and `event:write`. Restart the server. Configure `resolve`, `archive` and `archivePolicy` independently in [observability.ts](../src/configs/observability.ts).
 
-- **Archive**. For a cited `expected_behavior` or `duplicate` finding, the investigator can call `observability_finalize_no_remediation` with a rationale. **No remediation required** archives the issue indefinitely by default. Use `archivePolicy: { kind: 'duration', minutes: 60 }` for a temporary archive.
-- **Resolve**. After confirming recovery, an organization administrator can submit the current actionable card from **Human review** or **Closed**. A merge or report closure alone leaves Sentry unchanged.
+### Confirm recovery in Factory
 
-Send `POST /observability/connections/<id>/dispositions` with the current card revision and incident versions. List each verified member of the same application and connection explicitly.
+After verifying recovery, open **Factory → your project → Production issues**. On hosted Factory, an organization administrator must confirm recovery.
+
+| Move the card to         | Result                                                           |
+| ------------------------ | ---------------------------------------------------------------- |
+| **Closed**               | Finish the work in Factory. The Sentry issue stays unchanged.    |
+| **Confirmed resolution** | Queue resolution of the single Sentry issue linked to this card. |
+
+Move a card from **Human review** or **Closed** to **Confirmed resolution** after a confirmed defect or performance regression. A merge alone leaves the issue unchanged. The move requires an up-to-date investigation, an open issue and configured write access.
+
+Factory records who confirmed recovery. The worker checks Sentry for newer occurrences before writing and verifies the result afterward. Check `collections/issueActions` under the [connection](observability.md#inspect-and-recover) for `confirmed`, `pending`, `blocked` or `retired`. For blocked actions, check permissions, project scope and newer events before confirming again.
+
+### Archive an issue
+
+For a cited `expected_behavior` or `duplicate` finding, the investigator can call `observability_finalize_no_remediation` with a rationale. **No remediation required** archives the issue indefinitely by default. Use `archivePolicy: { kind: 'duration', minutes: 60 }` for a temporary archive.
+
+### Resolve multiple issues with one decision
+
+An organization administrator can use the API to confirm a group of issues covered by the same fix. Send `POST /observability/connections/<id>/dispositions` with the current card revision and incident versions. List each verified member of the same application and connection explicitly.
 
 ```json
 {
@@ -89,6 +105,4 @@ Send `POST /observability/connections/<id>/dispositions` with the current card r
 }
 ```
 
-Reuse `ingressId` only for an identical retry. **Confirmed resolution** authorizes the worker to update Sentry. Check `collections/dispositions` and `collections/issueActions` under the same connection for the decision and provider readback.
-
-For a blocked action, check permissions, project scope and newer occurrences. After an uncertain write, let the worker read the issue before retrying. A reopened issue or a higher event count may require a fresh observation and decision. Preserve the action history.
+Reuse `ingressId` only for an identical retry. Check `collections/dispositions` for the recorded decision.

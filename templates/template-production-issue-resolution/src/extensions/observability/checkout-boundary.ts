@@ -61,7 +61,7 @@ process.stdout.write(JSON.stringify({ root: checked.root, application: checked.a
 
 export const checkoutFileLimit = 64000;
 
-export function textPage(source: string, safe: string, offset: number) {
+export function textPage(source: string, safe: string, offset: number, contentId?: string) {
   if (!Number.isSafeInteger(offset) || offset < 0 || offset > safe.length) throw new Error('Invalid read offset');
   // Keep the serialized response below the sandbox's 4096-byte stdout cap,
   // including escaped control characters and multibyte UTF-8.
@@ -72,13 +72,30 @@ export function textPage(source: string, safe: string, offset: number) {
     if (bytes > 3500 || end + character.length - offset > 2000) break;
     end += character.length;
   }
-  return { result: safe.slice(offset, end), nextOffset: end < safe.length ? end : null, redacted: safe !== source };
+  return {
+    result: safe.slice(offset, end),
+    nextOffset: end < safe.length ? end : null,
+    redacted: safe !== source,
+    ...(end < safe.length && contentId ? { contentId } : {}),
+  };
 }
 
-const pageSource = `function page(source, offsetArg) {
+export function patchContentId(createHash: typeof import('node:crypto').createHash, safe: string, incomplete: boolean) {
+  return createHash('sha256')
+    .update(incomplete ? '1' : '0')
+    .update(safe)
+    .digest('hex');
+}
+
+const pageSource = `function page(source, offsetArg, expectedContentId) {
   let incomplete = false;
   const safe = (${redactSensitiveText.toString()})(source, () => { incomplete = true; });
-  return { ...(${textPage.toString()})(source, safe, Number(offsetArg ?? 0)), ...(incomplete ? { incomplete: true } : {}) };
+  const offset = Number(offsetArg ?? 0);
+  const contentId = expectedContentId === undefined
+    ? undefined
+    : (${patchContentId.toString()})(require('node:crypto').createHash, safe, incomplete);
+  if (offset > 0 && contentId !== expectedContentId) return { unavailable: 'changed' };
+  return { ...(${textPage.toString()})(source, safe, offset, contentId), ...(incomplete ? { incomplete: true } : {}) };
 }`;
 
 export const checkoutFileScript = `${validation}
@@ -100,7 +117,7 @@ if (operation === 'write') {
 /** Page after redaction, inside the sandbox, so retained stdout cannot lose part of a hunk or secret. */
 export const checkoutDiffScript = `${validation}
 ${pageSource}
-const [app, base, head, file, offset, operation] = process.argv.slice(1);
+const [app, base, head, file, offset, operation, expectedContentId = ''] = process.argv.slice(1);
 const { execFileSync, spawnSync } = require('node:child_process');
 const checked = validate(fs, path, process.cwd(), app, []);
 const relative = path.relative(checked.root, checked.application);
@@ -149,6 +166,6 @@ if (!base) {
     }
   }
 }
-const {result, ...rest} = page(diff, offset);
+const {result, ...rest} = page(diff, offset, expectedContentId);
 process.stdout.write(JSON.stringify({diff: result, ...rest}));
 `;

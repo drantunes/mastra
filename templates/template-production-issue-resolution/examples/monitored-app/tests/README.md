@@ -2,6 +2,8 @@
 
 Run `npm run test:unit` and `npm run test:integration` from the app directory with Node 24, Git on PATH and installed npm dependencies. Integration tests need permission to bind loopback HTTP ports. They do not need external accounts, credentials, Factory or a remote database.
 
+On Windows, all three commands require Developer Mode or permission to create symbolic links. The browser and integration fixtures create a directory symlink, and the replay unit test creates a file symlink.
+
 The three integration test names match the F5 acceptance proofs:
 
 - `shopping_list_persists_across_requests` sends real list HTTP requests and restarts Next twice against the same local libSQL file, proving purchase status and deletion survive fresh processes.

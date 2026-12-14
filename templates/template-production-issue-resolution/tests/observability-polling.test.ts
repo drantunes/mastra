@@ -198,20 +198,21 @@ for (const backend of ['libsql', 'postgres'] as const) {
     const calls = provider.requests.length;
     await app.crash();
     await app.start();
-    if (Date.now() < deadline - 200) {
-      await setTimeout(Math.min(200, deadline - Date.now() - 100));
-      assert.equal(
-        provider.requests.filter(
-          request => request.url.pathname.includes('/sentry/') && request.url.searchParams.has('cursor'),
-        ).length,
-        1,
-        'Restart must honor the persisted throttle deadline',
-      );
-    }
     await until(
       async () => held,
       value => Boolean(value),
       'The committed cursor must resume after the later provider reset',
+    );
+    assert.equal(
+      provider.requests.filter(
+        request =>
+          request.at < deadline &&
+          request.url.pathname.includes('/sentry/') &&
+          request.url.searchParams.get('project') === 'checkout' &&
+          request.url.searchParams.get('cursor') === 'resume',
+      ).length,
+      1,
+      'Restart must honor the persisted throttle deadline',
     );
     assert.ok(held!.at >= deadline);
     assert.equal(held!.url.searchParams.get('start'), throttled.polls[0].data.windowStart);

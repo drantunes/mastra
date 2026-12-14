@@ -1492,11 +1492,15 @@ test('evidence_tools_enforce_binding_and_retention', { timeout: 120000 }, async 
 test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => {
   const wire = await investigationWire();
   t.after(() => wire.close());
-  const runtime = await investigationRuntime();
+  let beforeRepositoryAccess: (() => Promise<void>) | undefined;
+  const runtime = await investigationRuntime({
+    beforeRepositoryAccess: async () => beforeRepositoryAccess?.(),
+  });
   t.after(() => runtime.close());
   let issue: any;
   let ambiguous = true;
   let visible = false;
+  let duplicateOnSecondPage = false;
   let issuePosts = 0;
   let issueNumber = 16;
   let publishedHead = '';
@@ -1557,6 +1561,15 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
       }
       return json(request.response, issue);
     }
+    if (visible && issue && duplicateOnSecondPage) {
+      const duplicate = { ...issue, number: 160, html_url: 'https://github.com/Example/Checkout/issues/160' };
+      return json(
+        request.response,
+        request.url.searchParams.get('page') === '1'
+          ? [issue, ...Array.from({ length: 99 }, () => ({ body: 'Unrelated issue' }))]
+          : [duplicate],
+      );
+    }
     json(request.response, visible && issue ? [issue] : []);
   });
   const reportOnly = await runtime.deliver('report-only-defect');
@@ -1569,7 +1582,28 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   const issueMode = await runtime.deliver('issue-defect', 'issue-driven');
   const issueBound = await runtime.bind(issueMode.card);
   assert.equal((await report(issueBound, 'performance_regression')).next, 'observability_file_issue');
+  const store = runtime.integration.store;
+  const originalReport = (await store.investigation(issueMode.incidentId))!;
+  const reviseReport = async (value: typeof originalReport) =>
+    store.updateInvestigation(issueMode.connection, issueMode.incidentId, originalReport.version, () => ({
+      value,
+      result: undefined,
+    }));
+  for (const revised of [
+    { ...originalReport, classification: 'expected_behavior' as const },
+    { ...originalReport, bindingId: randomUUID() },
+  ]) {
+    beforeRepositoryAccess = () => reviseReport(revised);
+    await assert.rejects(issueBound.call('observability_file_issue', {}), /Investigation changed/);
+    assert.equal(issuePosts, 0);
+    assert.equal((await store.investigation(issueMode.incidentId))?.issue, undefined);
+    await reviseReport(originalReport);
+  }
+  const latestFindings = 'The latest performance report confirms the bounded checkout regression.';
+  beforeRepositoryAccess = () => reviseReport({ ...originalReport, findings: latestFindings });
   await assert.rejects(issueBound.call('observability_file_issue', {}), /ambiguous/);
+  beforeRepositoryAccess = undefined;
+  assert.ok(issue.body.includes(latestFindings));
   assert.equal((await runtime.move(issueMode.card.id, 'closed')).status, 'rejected');
   await assert.rejects(issueBound.call('observability_file_issue', {}), /ambiguous/);
   assert.equal(issuePosts, 1);
@@ -1577,6 +1611,10 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   ambiguous = false;
   const recovered = await runtime.bind(issueMode.card);
   await report(recovered);
+  duplicateOnSecondPage = true;
+  await assert.rejects(recovered.call('observability_file_issue', {}), /Ambiguous duplicate issue references/);
+  assert.equal(issuePosts, 1);
+  duplicateOnSecondPage = false;
   assert.equal((await recovered.call('observability_file_issue', {})).number, 17);
   assert.equal((await recovered.call('observability_file_issue', {})).number, 17);
   assert.equal(issuePosts, 1);
@@ -1695,6 +1733,17 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   assert.match(added.diff, /new file mode/);
   assert.equal(added.incomplete, true, 'A truncated patch must be marked even before its final page');
   assert.doesNotMatch(added.diff, /private-value/);
+  const diffContinuation = {
+    operation: 'diff',
+    path: 'sensitive.cjs',
+    offset: added.nextOffset,
+    contentId: added.contentId,
+  };
+  assert.ok(added.nextOffset > 0);
+  assert.equal(typeof (await builder.call('observability_checkout', diffContinuation, execution)).diff, 'string');
+  await writeFile(join(checkout, 'sensitive.cjs'), 'A new first line\n' + padding + 'const token = "private-value";\n');
+  await assert.rejects(builder.call('observability_checkout', diffContinuation, execution), /restart at offset zero/i);
+  await writeFile(join(checkout, 'sensitive.cjs'), padding + 'const token = "private-value";\n');
   assert.match(
     JSON.stringify(await builder.call('observability_checkout', { operation: 'read', path: '.' }, execution)),
     /require a file path/,
@@ -1767,10 +1816,12 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   assert.equal(reviewChanges.diff, 'M\tcheckout.cjs\n');
   let patch = '';
   let offset = 0;
+  let contentId: string | undefined;
   do {
-    const page = await reviewer.call('observability_checkout', { operation: 'diff', offset }, execution);
+    const page = await reviewer.call('observability_checkout', { operation: 'diff', offset, contentId }, execution);
     patch += page.diff;
     offset = page.nextOffset;
+    contentId = page.contentId;
   } while (offset !== null);
   assert.match(patch, /\+module.exports = quantity => quantity >= 1/);
   assert.doesNotMatch(reviewChanges.diff + patch, /credentials|secrets|node_modules|protected-value/i);

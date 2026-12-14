@@ -56,7 +56,9 @@ const schemas: CollectionSchema[] = [...Object.values(tables), pollProgressTable
           readyAt: { type: 'bigint' as const, default: 0 },
         }
       : {}),
-    ...(name === tables.occurrences ? { mode: { type: 'text' as const, nullable: true } } : {}),
+    ...(name === tables.occurrences
+      ? { mode: { type: 'text' as const, nullable: true }, observedAtMs: { type: 'bigint' as const, nullable: true } }
+      : {}),
     ...(name === bindingTable ? { cardId: { type: 'text' as const, nullable: true } } : {}),
     ...(name === tables.buildIntents
       ? {
@@ -77,7 +79,13 @@ const schemas: CollectionSchema[] = [...Object.values(tables), pollProgressTable
     ...(queueTables.includes(name) || name === tables.issueActions
       ? [{ name: `${name}_ready`, columns: ['connection', 'runnable', 'readyAt', 'id'] }]
       : []),
-    ...(name === tables.occurrences ? [{ name: `${name}_mode_incident`, columns: ['mode', 'incident', 'id'] }] : []),
+    ...(name === tables.occurrences
+      ? [
+          { name: `${name}_mode_incident`, columns: ['mode', 'incident', 'id'] },
+          { name: `${name}_snapshot_overlap`, columns: ['incident', 'mode', 'observedAtMs', 'id'] },
+          { name: `${name}_legacy_observed_at`, columns: ['observedAtMs', 'id'] },
+        ]
+      : []),
     ...(name === bindingTable ? [{ name: `${name}_card`, columns: ['cardId', 'id'] }] : []),
     ...(name === tables.issueActions
       ? [{ name: `${name}_connection_incident`, columns: ['connection', 'incident'] }]
@@ -463,6 +471,8 @@ function scopedIncidentId(connection: Connection, provider: string, signal: Sign
   );
 }
 
+type Occurrence = Row<{ mode: Signal['countMode']; observedAt: string }> & { observedAtMs: number | null };
+
 export class QueueMigrationConflict extends Error {}
 
 export class IntakeStorage {
@@ -473,6 +483,58 @@ export class IntakeStorage {
     this.storage = storage;
     this.terminalCardEntry = terminalCardEntry;
   }
+  private async countUncoveredEvents(ops: FactoryStorageOps, incident: string, through: number, from: number) {
+    let count = 0;
+    const pageSize = 100;
+    // A keyset cursor doubles as the range boundary. The empty ID sorts before
+    // every occurrence ID, so each traversal starts just outside the interval.
+    const ranges = [
+      [through + 1, 'asc'],
+      [Math.min(from, through + 1), 'desc'],
+    ] as const;
+    for (const [boundary, dir] of ranges) {
+      if (!Number.isFinite(boundary)) continue;
+      let cursor: [number, string] = [boundary, ''];
+      for (;;) {
+        const page = await ops.findMany<Occurrence>(
+          tables.occurrences,
+          { incident, mode: 'event' },
+          {
+            orderBy: [
+              ['observedAtMs', dir],
+              ['id', dir],
+            ],
+            cursor: { values: cursor },
+            limit: pageSize,
+          },
+        );
+        count += page.length;
+        if (page.length < pageSize) break;
+        const last = page.at(-1)!;
+        cursor = [last.observedAtMs!, last.id];
+      }
+    }
+    // Older replicas can still write rows with neither timestamp projection
+    // nor mode. Read only those unprojected candidates in bounded batches.
+    let legacyCursor: string | undefined;
+    for (;;) {
+      const page = await ops.findMany<Occurrence>(
+        tables.occurrences,
+        { incident, observedAtMs: null, mode: { in: ['event', null] } },
+        {
+          orderBy: [['id', 'asc']],
+          ...(legacyCursor ? { cursor: { values: [legacyCursor] } } : {}),
+          limit: pageSize,
+        },
+      );
+      for (const row of page) {
+        const at = Date.parse(row.data.observedAt);
+        if (row.data.mode === 'event' && (at > through || at < from)) count++;
+      }
+      if (page.length < pageSize) return count;
+      legacyCursor = page.at(-1)!.id;
+    }
+  }
   async init(connections: Connection[]): Promise<void> {
     await this.storage.ensureCollections(schemas);
     // Backfill the occurrence projection in bounded batches. Null rows remain
@@ -480,9 +542,9 @@ export class IntakeStorage {
     let occurrenceCursor: string | undefined;
     for (;;) {
       const next = await this.storage.withTransaction(async ops => {
-        const legacy = await ops.findMany<Row<{ mode: Signal['countMode'] }>>(
+        const legacy = await ops.findMany<Occurrence>(
           tables.occurrences,
-          { mode: null },
+          { observedAtMs: null },
           {
             orderBy: [['id', 'asc']],
             limit: 100,
@@ -490,9 +552,10 @@ export class IntakeStorage {
           },
         );
         for (const row of legacy) {
-          const { mode } = row.data;
-          if (mode === 'event' || mode === 'snapshot')
-            await ops.updateMany(tables.occurrences, { id: row.id, mode: null }, { mode });
+          const { mode, observedAt } = row.data;
+          const observedAtMs = Date.parse(observedAt);
+          if ((mode === 'event' || mode === 'snapshot') && Number.isFinite(observedAtMs))
+            await ops.updateMany(tables.occurrences, { id: row.id, observedAtMs: null }, { mode, observedAtMs });
         }
         return legacy.length === 100 ? legacy.at(-1)!.id : undefined;
       });
@@ -757,12 +820,14 @@ export class IntakeStorage {
     const existingOccurrence = await ops.findOne(tables.occurrences, { id: occurrenceId });
     if (existingOccurrence && authoritativeBeforeRevision === undefined) return { duplicate: true, incidentId };
     const newEvent = !existingOccurrence && signal.countMode === 'event';
+    const observedAtMs = Date.parse(signal.observedAt);
     if (!existingOccurrence)
       await ops.insertOne(tables.occurrences, {
         id: occurrenceId,
         connection: connection.id,
         incident: incidentId,
         mode: signal.countMode,
+        observedAtMs,
         data: { incidentId, mode: signal.countMode, observedAt: signal.observedAt },
       });
     const previous = (await ops.findOne<Row<Incident>>(tables.incidents, { id: incidentId }))?.data;
@@ -882,20 +947,11 @@ export class IntakeStorage {
     }
     // A cumulative snapshot already covers events in its interval. Distinct
     // later events add to that baseline until a newer snapshot covers them.
-    const outsideSnapshot = (observedAt: string) =>
-      !incident.snapshotThrough ||
-      Date.parse(observedAt) > Date.parse(incident.snapshotThrough) ||
-      Boolean(incident.snapshotFrom && Date.parse(observedAt) < Date.parse(incident.snapshotFrom));
-    if (newEvent && outsideSnapshot(signal.observedAt)) incident.count++;
+    const through = Date.parse(incident.snapshotThrough ?? '');
+    const from = Date.parse(incident.snapshotFrom ?? '');
+    if (newEvent && (!incident.snapshotThrough || observedAtMs > through || observedAtMs < from)) incident.count++;
     if (snapshotChanged) {
-      // Only a new snapshot needs historical overlap reconciliation. Ordinary
-      // event receipts increment stored counters without reading history.
-      type Occurrence = Row<{ mode: string; observedAt: string }>;
-      const events = await ops.findMany<Occurrence>(tables.occurrences, { incident: incidentId, mode: 'event' });
-      const legacy = await ops.findMany<Occurrence>(tables.occurrences, { incident: incidentId, mode: null });
-      const uncovered = [...events, ...legacy].filter(
-        row => row.data.mode === 'event' && outsideSnapshot(row.data.observedAt),
-      ).length;
+      const uncovered = await this.countUncoveredEvents(ops, incidentId, through, from);
       incident.count = Math.max(incident.count, incident.snapshotCount + uncovered);
     }
     if (Date.parse(signal.firstSeen || signal.observedAt) < Date.parse(incident.firstSeen))

@@ -264,6 +264,7 @@ const numberFields = new Set([
 ]);
 function environmentValue(group: string, name: string, raw: string): unknown {
   const field = `${group}.${name}`;
+  if (field === 'CONNECTION.sentryProjectSlugs') return JSON.parse(raw);
   if (arrayFields.has(field)) return raw.startsWith('[') ? JSON.parse(raw) : raw.split(',').map(value => value.trim());
   if (booleanFields.has(field)) {
     if (!/^(true|false)$/i.test(raw)) throw new Error('Expected true or false');

@@ -290,6 +290,7 @@ export async function investigationRuntime(
     sentryRemediation?: 'report-only' | 'direct';
     reconciliation?: boolean;
     alternateRoute?: boolean;
+    beforeRepositoryAccess?: () => Promise<void>;
     transition?: (
       request: FactoryTransitionRequest,
       native: () => Promise<FactoryTransitionResult>,
@@ -335,10 +336,13 @@ async function startInvestigationRuntime(
       initialize() {},
       // The external installation issuer is the only substituted capability. Native
       // project/installation/repository/session storage and tools remain real.
-      getRepositoryAccess: async () => ({
-        cloneUrl: 'https://github.com/example/checkout.git',
-        authorization: { scheme: 'bearer', token: 'fixture-installation-token' },
-      }),
+      getRepositoryAccess: async () => {
+        await options.beforeRepositoryAccess?.();
+        return {
+          cloneUrl: 'https://github.com/example/checkout.git',
+          authorization: { scheme: 'bearer', token: 'fixture-installation-token' },
+        };
+      },
       getRepositoryTarget: async () => ({
         connection: { type: 'app-installation', installationId: 1 },
         sourceId: 'checkout',

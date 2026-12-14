@@ -375,27 +375,34 @@ async function startRuntime(
   let output = '';
   function processRuntime(listenPort: number) {
     const base = `http://127.0.0.1:${listenPort}`;
-    let child: ReturnType<typeof spawn> | undefined;
-    let closed: Promise<unknown> | undefined;
+    let active: { child: ReturnType<typeof spawn>; closed: Promise<void> } | undefined;
     async function stop(signal: NodeJS.Signals = 'SIGTERM') {
-      if (!child || child.exitCode !== null || child.signalCode !== null) {
+      if (!active) return;
+      const { child, closed } = active;
+      if (child.exitCode !== null || child.signalCode !== null) {
         await closed;
         return;
       }
       child.kill(signal);
-      const timer = globalThis.setTimeout(() => child?.kill('SIGKILL'), 5000);
+      const timer = globalThis.setTimeout(() => child.kill('SIGKILL'), 5000);
       timer.unref();
       await closed;
       clearTimeout(timer);
     }
     async function start() {
-      child = spawn(process.execPath, [entry], {
+      if (active) throw new Error('Runtime already started');
+      const child = spawn(process.execPath, [entry], {
         cwd: root,
         env: { ...env, PORT: String(listenPort) },
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       });
-      const spawned = child;
-      closed = new Promise(resolve => spawned.once('close', resolve));
+      const closed = new Promise<void>(resolve =>
+        child.once('close', () => {
+          active = undefined;
+          resolve();
+        }),
+      );
+      active = { child, closed };
       let ready = false;
       let spawnError: Error | undefined;
       child.on('error', error => {

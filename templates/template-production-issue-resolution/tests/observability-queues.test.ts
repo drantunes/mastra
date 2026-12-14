@@ -338,3 +338,75 @@ for (const backend of ['libsql', 'postgres'] as const)
       assert.ok((await store.snapshot(connection.id)).tasks.length > 10000, 'Rollback retains authoritative JSON');
     },
   );
+
+for (const backend of ['libsql', 'postgres'] as const) {
+  test(
+    `${backend} snapshots count only events outside their inclusive interval across an upgrade`,
+    {
+      skip:
+        backend === 'postgres' && !postgres ? 'Set QUEUE_TEST_POSTGRES_URL to an isolated PostgreSQL database' : false,
+    },
+    async t => {
+      const root = await mkdtemp(join(tmpdir(), 'observability-overlap-'));
+      const factory = createFactoryStorage(
+        backend === 'libsql'
+          ? { provider: 'local', url: `file:${join(root, 'overlap.db')}` }
+          : { provider: 'postgres', connectionString: postgres! },
+      );
+      t.after(async () => {
+        try {
+          await factory.close();
+        } finally {
+          await rm(root, { recursive: true, force: true });
+        }
+      });
+      const connection = connectionSchema.parse({
+        id: `overlap-${randomUUID()}`,
+        orgId: 'local',
+        provider: 'generic',
+        projects: ['checkout'],
+        secretEnv: 'SIGNING',
+        installation: 'installation',
+        applications: [],
+      });
+      const store = new IntakeStorage(factory);
+      await store.init([connection]);
+      const from = '2026-12-14T10:00:00Z';
+      const through = '2026-12-14T12:00:00Z';
+      const receive = (occurrenceId: string, observedAt: string) =>
+        store.receive(connection, 'generic', occurrenceId, signal('snapshot-overlap', { occurrenceId, observedAt }));
+      const { incidentId } = await receive('before', '2026-12-14T09:59:59.999Z');
+      await receive('from', '2026-12-14T07:00:00-03:00');
+      await receive('through', '2026-12-14T12:00:00.000Z');
+      for (let i = 0; i < 103; i++) await receive(`after-${i}`, '2026-12-14T12:00:00.001Z');
+      await factory.ops.updateMany(
+        tables.occurrences,
+        { incident: incidentId, observedAtMs: Date.parse('2026-12-14T09:59:59.999Z') },
+        { mode: null, observedAtMs: null },
+      );
+      const snapshot = (count: number) =>
+        store.receive(
+          connection,
+          'generic',
+          `snapshot-${count}`,
+          signal('snapshot-overlap', {
+            occurrenceId: `snapshot-${count}`,
+            countMode: 'snapshot',
+            count,
+            firstSeen: from,
+            lastSeen: through,
+            observedAt: through,
+          }),
+        );
+      await snapshot(500);
+      assert.equal((await store.incident(incidentId))!.count, 604);
+      await store.init([connection]);
+      assert.equal(
+        (await factory.ops.findMany(tables.occurrences, { incident: incidentId, observedAtMs: null })).length,
+        0,
+      );
+      await snapshot(501);
+      assert.equal((await store.incident(incidentId))!.count, 605);
+    },
+  );
+}

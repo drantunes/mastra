@@ -145,6 +145,7 @@ export class ReconciliationWorker extends MastraWorker {
   private restartRequested = false;
   private timer?: ReturnType<typeof setTimeout>;
   private inFlight?: Promise<void>;
+  private schedulerAbort?: AbortController;
   readonly store: IntakeStorage;
   readonly config: ObservabilityConfiguration;
   readonly registry: Map<string, ProviderAdapter>;
@@ -176,15 +177,16 @@ export class ReconciliationWorker extends MastraWorker {
     }
     if (this.running) return;
     this.running = true;
-    this.schedule();
+    this.schedulerAbort = new AbortController();
+    this.schedule(this.schedulerAbort.signal);
   }
-  private schedule() {
+  private schedule(signal: AbortSignal) {
     this.timer = setTimeout(() => {
-      this.inFlight = this.tick()
+      this.inFlight = this.tick(signal)
         .catch(() => {})
         .finally(() => {
           this.inFlight = undefined;
-          if (this.running) this.schedule();
+          if (!signal.aborted) this.schedule(signal);
         });
     }, 1000);
     this.timer.unref();
@@ -201,12 +203,15 @@ export class ReconciliationWorker extends MastraWorker {
   private async stopCurrentRun() {
     this.running = false;
     clearTimeout(this.timer);
+    this.schedulerAbort?.abort();
     await this.inFlight;
   }
-  async tick() {
+  async tick(signal?: AbortSignal) {
     for (const connection of this.config.connections) {
+      if (signal?.aborted) return;
       if (!(await this.store.connectionActive(connection))) continue;
       for await (const row of this.dueActions(connection.id)) {
+        if (signal?.aborted) return;
         if (row.data.status !== 'pending' || Math.max(row.data.due, row.data.leaseUntil) > Date.now()) continue;
         const decision = await disposition(this.store, row.data.decisionId);
         if (!decision) continue;
@@ -221,6 +226,7 @@ export class ReconciliationWorker extends MastraWorker {
           // A failed lookup cannot authorize dispatch. Continue with unrelated ingresses.
           continue;
         }
+        if (signal?.aborted) return;
         if (!accepted) continue;
         if (
           accepted.status !== 'accepted' ||
@@ -242,7 +248,12 @@ export class ReconciliationWorker extends MastraWorker {
         const token = randomUUID();
         const claimed = await this.store.transaction(connection.id, async ops => {
           const current = (await ops.findOne<Row<IssueAction>>(tables.issueActions, { id: row.id }))?.data;
-          if (!current || current.status !== 'pending' || Math.max(current.due, current.leaseUntil) > Date.now())
+          if (
+            signal?.aborted ||
+            !current ||
+            current.status !== 'pending' ||
+            Math.max(current.due, current.leaseUntil) > Date.now()
+          )
             return false;
           await ops.updateMany(
             tables.issueActions,
@@ -416,11 +427,18 @@ export class ReconciliationWorker extends MastraWorker {
       const exactCount = exactIssueCount(action!, connection.provider);
       return observedOrder(state) > 0 || (exactCount !== undefined && state.count > exactCount);
     };
+    const stale = (state: IssueState) => {
+      const exactCount = exactIssueCount(action!, connection.provider);
+      return observedOrder(state) < 0 || (exactCount !== undefined && state.count < exactCount);
+    };
+    const retryAt = () => Date.now() + Math.min(300000, 1000 * 2 ** Math.min(action!.attempts, 8));
     let writing = false;
     const priorReservation = Boolean(action.writeStartedAt);
     let dispatchStarted = false;
     try {
       action.observed = await adapter.readIssue(request());
+      if (stale(action.observed))
+        return save('pending', 'Provider observation is behind the action baseline; retry read', retryAt());
       if (later(action.observed)) return save('retired', 'Provider has a later recurrence');
       if (matches(action.observed)) return save('confirmed', 'Requested provider state verified');
       if (action.writeStartedAt)
@@ -458,6 +476,8 @@ export class ReconciliationWorker extends MastraWorker {
       if (dispatched !== true && !dispatch)
         return save('pending', 'Provider dispatch deferred by connection or incident change', Date.now() + 1000, true);
       action.observed = await adapter.readIssue(request());
+      if (stale(action.observed))
+        return save('pending', 'Provider observation is behind the action baseline; retry read', retryAt());
       if (later(action.observed)) return save('retired', 'Provider has a later recurrence');
       if (matches(action.observed)) return save('confirmed', 'Provider write and readback confirmed');
       return save('blocked', 'Write did not confirm requested state or issue reopened; fresh decision required');
@@ -470,9 +490,7 @@ export class ReconciliationWorker extends MastraWorker {
         error instanceof ProviderReadError && error.status === 'throttled'
           ? 'Provider throttled'
           : 'Ambiguous provider response; read before retry',
-        error instanceof ProviderReadError && error.retryAt
-          ? error.retryAt
-          : Date.now() + Math.min(300000, 1000 * 2 ** Math.min(action.attempts, 8)),
+        error instanceof ProviderReadError && error.retryAt ? error.retryAt : retryAt(),
         (!priorReservation && !dispatchStarted) || throttledWrite,
       );
     }

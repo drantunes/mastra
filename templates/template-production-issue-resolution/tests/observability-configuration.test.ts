@@ -75,6 +75,7 @@ test('every operational default and editable application default accepts typed e
     'CONNECTION.ENABLED': 'false',
     'CONNECTION.MODE': 'both',
     'CONNECTION.SIGNALS': '["exception","performance"]',
+    'CONNECTION.SENTRY_PROJECT_SLUGS': JSON.stringify({ payments: essential.SENTRY_PROJECT_ID }),
     'POLICY.ENVIRONMENTS': 'staging,production',
     'POLICY.SERVICES': '[]',
     'POLICY.SEVERITIES': 'warning,error',
@@ -112,6 +113,10 @@ test('every operational default and editable application default accepts typed e
   assert.equal(connection.mode, 'both');
   assert.equal(connection.secretEnv, 'PAYMENTS_SIGNING_KEY');
   assert.deepEqual(connection.signals, ['exception', 'performance']);
+  assert.deepEqual(connection.sentryProjectSlugs, { payments: essential.SENTRY_PROJECT_ID });
+  for (const invalid of ['{', '[]', '{"unconfigured":"123"}', '{"payments":123}']) {
+    await assert.rejects(load({ ...env, 'CONNECTION.SENTRY_PROJECT_SLUGS': invalid }), /Invalid observability/);
+  }
   assert.deepEqual(connection.applications[0], {
     project: essential.SENTRY_PROJECT_ID,
     service: 'payments',

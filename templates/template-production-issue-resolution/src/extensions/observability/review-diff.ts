@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto';
 import { githubRepository, type Application } from '../../core/observability.ts';
-import { textPage } from './checkout-boundary.ts';
+import { patchContentId, textPage } from './checkout-boundary.ts';
 import { redactSensitiveText } from './contracts.ts';
 import { githubRequest, scopedRepositoryPath } from './repository.ts';
 
@@ -113,6 +114,7 @@ export async function publishedPatch(
   operation: 'changes' | 'diff',
   path: string,
   offset: number,
+  expectedContentId?: string,
 ) {
   const baseId = commitId(base);
   const headId = commitId(head);
@@ -146,6 +148,8 @@ export async function publishedPatch(
   const safe = redactSensitiveText(text, () => {
     incomplete = true;
   });
-  const { result, ...rest } = textPage(text, safe, offset);
+  const contentId = patchContentId(createHash, safe, incomplete);
+  if (offset > 0 && contentId !== expectedContentId) throw new Error('Scoped patch changed; restart at offset zero');
+  const { result, ...rest } = textPage(text, safe, offset, contentId);
   return { diff: result, ...rest, ...(incomplete ? { incomplete: true } : {}) };
 }

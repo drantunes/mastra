@@ -25,6 +25,7 @@ for (const backend of ['libsql', 'postgres'] as const)
       assert.equal(response.status, 202, await response.text());
     };
     await t.test('webhook_replay_and_stale_updates_preserve_incidents', async () => {
+      await assert.rejects(app.start(), /Runtime already started/);
       const observedAt = new Date(Date.now() - 10000).toISOString();
       const issue = {
         installation: { uuid: 'installation' },
@@ -109,6 +110,7 @@ for (const backend of ['libsql', 'postgres'] as const)
       );
     });
     await t.test('operator_summary_and_capture_use_bounded_collection_pages', async () => {
+      await send('generic', 'generic-second-page');
       const summary = await app.operator('/observability/connections/generic');
       assert.equal(summary.format, 'summary-v2');
       assert.equal(summary.incidents, undefined);
@@ -116,6 +118,17 @@ for (const backend of ['libsql', 'postgres'] as const)
       const page = await app.operator('/observability/connections/generic/collections/incidents?limit=1');
       assert.equal(page.rows.length, 1);
       assert.equal(page.rows[0].data.provider, 'generic');
+      assert.ok(page.nextCursor);
+      const next = await app.operator(
+        `/observability/connections/generic/collections/incidents?limit=1&cursor=${encodeURIComponent(page.nextCursor)}`,
+      );
+      assert.equal(next.rows.length, 1);
+      assert.notEqual(next.rows[0].id, page.rows[0].id);
+      assert.deepEqual([page.rows[0].data.signal.incidentId, next.rows[0].data.signal.incidentId].sort(), [
+        'generic-example',
+        'generic-second-page',
+      ]);
+      assert.equal(next.nextCursor, null);
       await assert.rejects(app.operator('/observability/connections/generic/collections/incidents?limit=101'), /400/);
       await assert.rejects(
         app.operator('/observability/connections/generic/collections/incidents?cursor=broken'),
@@ -132,7 +145,13 @@ for (const backend of ['libsql', 'postgres'] as const)
           timeout: 10000,
         },
       );
-      assert.equal(JSON.parse(capture.trim()).id, page.rows[0].id);
+      assert.deepEqual(
+        capture
+          .trim()
+          .split('\n')
+          .map(line => JSON.parse(line).id),
+        [page.rows[0].id, next.rows[0].id],
+      );
     });
     await t.test('invalid_deliveries_leave_no_state', async () => {
       for (const [body, headers, status] of [

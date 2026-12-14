@@ -96,7 +96,13 @@ export class PollingWorker extends MastraWorker {
         nextWake = Math.min(nextWake, due);
         continue;
       }
-      const claim = await this.store.claimPoll(connection, this.owner, pollQuotaIdentity(connection));
+      let claim: PollClaim | undefined;
+      try {
+        claim = await this.store.claimPoll(connection, this.owner, pollQuotaIdentity(connection));
+      } catch {
+        // The failed connection can retry in a later turn.
+        continue;
+      }
       if (!claim) continue;
       if (!this.running) {
         await this.store.releasePoll(claim);

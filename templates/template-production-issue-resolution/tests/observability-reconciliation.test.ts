@@ -39,12 +39,13 @@ test('Sentry commits environment-scoped pages when optional issue counts are thr
   const stats = runtime.integration.store;
   const production = issue('production-only', { environment: undefined });
   const staging = issue('staging-only', { environment: undefined });
-  const lists: string[] = [];
+  const lists: { environment: string; at: number }[] = [];
+  let retryDeadline = 0;
   wire.handle(request => {
     if (request.url.pathname.endsWith('/issues/')) {
       const [environment, ...extra] = request.url.searchParams.getAll('environment');
       assert.deepEqual(extra, []);
-      lists.push(environment);
+      lists.push({ environment, at: Date.now() });
       return json(
         request.response,
         environment === 'production'
@@ -52,35 +53,72 @@ test('Sentry commits environment-scoped pages when optional issue counts are thr
           : [staging],
       );
     }
-    if (request.url.pathname.endsWith('/production-only/'))
-      return json(request.response, {}, { 'Retry-After': '1' }, 429);
+    if (request.url.pathname.endsWith('/production-only/')) {
+      retryDeadline = Math.ceil(Date.now() / 1000) * 1000 + 2000;
+      return json(request.response, {}, { 'Retry-After': new Date(retryDeadline).toUTCString() }, 429);
+    }
     return json(request.response, staging);
   });
   const poll = runtime.polling();
   await poll.start();
   try {
     const deadline = Date.now() + 10000;
-    while ((await stats.pollSchedule(connection))?.pages !== 1) {
-      assert.ok(Date.now() < deadline, 'The throttled detail must not discard the production page');
+    const committed = async () =>
+      ((await stats.snapshot(connection.id)).incidents as { data: Incident }[])
+        .map(({ data }) => [data.signal.incidentId, data.signal.environment])
+        .sort();
+    let incidents = await committed();
+    while (incidents.length < 2) {
+      assert.ok(Date.now() < deadline, 'Both environment pages must commit despite the optional detail throttle');
       await setTimeout(25);
+      incidents = await committed();
     }
-    const first = await stats.pollSchedule(connection);
-    assert.ok(first?.quotaRetryAt && first.quotaRetryAt > Date.now());
-    assert.deepEqual(lists, ['production']);
-    while ((await stats.pollSchedule(connection))?.pages !== 2) {
-      assert.ok(Date.now() < deadline, 'The staging page must resume after the shared throttle');
-      await setTimeout(25);
-    }
-    const { incidents } = await stats.snapshot(connection.id);
+    assert.deepEqual(incidents, [
+      ['production-only', 'production'],
+      ['staging-only', 'staging'],
+    ]);
     assert.deepEqual(
-      (incidents as { data: Incident }[]).map(({ data }) => [data.signal.incidentId, data.signal.environment]).sort(),
-      [
-        ['production-only', 'production'],
-        ['staging-only', 'staging'],
-      ],
+      lists.slice(0, 2).map(request => request.environment),
+      ['production', 'staging'],
     );
+    assert.ok(retryDeadline > 0);
+    assert.ok(lists[1].at >= retryDeadline, 'The staging request must honor the shared quota deadline');
   } finally {
     await poll.stop();
+  }
+});
+
+test('polls a healthy connection when an earlier poll claim fails', { timeout: 10000 }, async t => {
+  const wire = await investigationWire();
+  t.after(() => wire.close());
+  const runtime = await investigationRuntime({ hybridSentry: true });
+  t.after(() => runtime.close());
+  const healthy = runtime.config.connections.find(connection => connection.provider === 'sentry')!;
+  const broken = { ...healthy, id: 'unavailable-poll-claim' };
+  const store = runtime.integration.store;
+  await store.init([broken]);
+  const row = (await store.storage.ops.findOne<{ data: Record<string, unknown> }>(tables.polls, { id: broken.id }))!;
+  // A persisted checkpoint can be read by the scheduler but rejects when the
+  // claim transaction tries to construct the polling window.
+  await store.storage.ops.updateMany(
+    tables.polls,
+    { id: broken.id },
+    { data: { ...row.data, catchUpThrough: 'invalid-date' } },
+  );
+  wire.handle(request => json(request.response, [issue('healthy-poll')]));
+  const worker = new PollingWorker(store, { ...runtime.config, connections: [broken, healthy] }, providerRegistry(), {
+    SENTRY_READ: 'fixture-scoped-token',
+  });
+  await worker.start();
+  try {
+    const deadline = Date.now() + 5000;
+    while (!(await store.snapshot(healthy.id)).incidents.length) {
+      assert.ok(Date.now() < deadline, 'The healthy connection must progress despite the earlier claim failure');
+      await setTimeout(25);
+    }
+    assert.equal((await store.snapshot(broken.id)).incidents.length, 0);
+  } finally {
+    await worker.stop();
   }
 });
 
@@ -344,10 +382,88 @@ test('resolve_linked_issue_or_group', { timeout: 120000 }, async t => {
       assert.equal(f.issues.get(second.id)!.status, 'resolved');
       assert.equal(f.issues.get('similar-control')!.status, 'unresolved');
       assert.deepEqual([...f.mutations].sort(), [first.id, second.id].sort());
-      assert.ok(
-        (await f.actions()).every(action => action.status === 'confirmed' && action.observed?.status === 'resolved'),
+      const actions = await f.actions();
+      assert.deepEqual(actions.map(action => action.issueId).sort(), [first.id, second.id].sort());
+      for (const action of actions) {
+        assert.equal(action.status, 'confirmed', action.issueId);
+        assert.equal(action.observed?.status, 'resolved', action.issueId);
+      }
+      assert.equal(
+        actions.find(action => action.issueId === 'similar-control'),
+        undefined,
       );
     });
+});
+
+test(
+  'stopping scheduled reconciliation settles the active action and leaves the remaining one unclaimed',
+  { timeout: 15000 },
+  async t => {
+    const f = await fixture('libsql', t);
+    const group = [await f.deliver('stop-one'), await f.deliver('stop-two')];
+    await f.resolve(group);
+    const worker = f.worker();
+    let hold!: (value: { request: WireRequest; id: string }) => void;
+    const reading = new Promise<{ request: WireRequest; id: string }>(resolve => {
+      hold = resolve;
+    });
+    let held = false;
+    f.fault((request, id) => {
+      if (held || request.method !== 'GET') return false;
+      held = true;
+      hold({ request, id });
+      return true;
+    });
+    await worker.start();
+    t.after(() => worker.stop());
+    const { request, id } = await Promise.race([
+      reading,
+      setTimeout(5000, undefined, { ref: false, signal: t.signal }).then(() =>
+        assert.fail('Expected a scheduled provider read'),
+      ),
+    ]);
+    const stopped = worker.stop();
+    json(request.response, f.issues.get(id));
+    await stopped;
+    assert.deepEqual(f.mutations, [id]);
+    const remaining = (await f.actions()).find(action => action.issueId !== id);
+    assert.ok(remaining);
+    assert.equal(remaining.status, 'pending');
+    assert.equal(remaining.attempts, 0);
+    await worker.tick();
+    assert.deepEqual(f.mutations, [id, remaining.issueId]);
+  },
+);
+
+test('provider reads behind the action baseline retry before confirming or writing', { timeout: 15000 }, async t => {
+  const f = await fixture('libsql', t);
+  const initial = await f.deliver('old-initial-read');
+  const readback = await f.deliver('old-readback');
+  await f.resolve([initial, readback]);
+  f.fault((request, id) => {
+    if (request.method !== 'GET') return false;
+    const current = f.issues.get(id)!;
+    if (id === initial.id) {
+      const lastSeen = new Date(Date.parse(current.lastSeen) - 1000).toISOString();
+      json(request.response, { ...current, lastSeen, status: 'resolved' });
+      return true;
+    }
+    if (!f.mutations.includes(id)) return false;
+    json(request.response, { ...current, count: String(Number(current.count) - 1) });
+    return true;
+  });
+  const worker = f.worker();
+  await worker.tick();
+  assert.deepEqual(f.mutations, [readback.id]);
+  const actions = await f.actions();
+  assert.equal(actions.length, 2);
+  assert.ok(actions.every(action => action.status === 'pending' && action.due > 0));
+  f.fault(() => false);
+  f.issues.get(initial.id)!.status = 'resolved';
+  await setTimeout(Math.max(...actions.map(action => action.due)) - Date.now() + 20);
+  await worker.tick();
+  assert.deepEqual(f.mutations, [readback.id], 'Neither retry should repeat or make a provider write');
+  assert.ok((await f.actions()).every(action => action.status === 'confirmed'));
 });
 
 test('event_only_reconciliation_preserves_real_recurrences', { timeout: 120000 }, async t => {

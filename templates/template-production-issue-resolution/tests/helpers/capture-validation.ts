@@ -8,6 +8,12 @@ const text = z.string().trim().min(1);
 const sha = z.string().regex(/^[a-f0-9]{40}$/);
 const sha256 = z.string().regex(/^[a-f0-9]{64}$/);
 const timestamp = z.iso.datetime({ offset: true });
+
+function normalizedInstant(value: string) {
+  // Date normalizes the offset but truncates fractions to milliseconds.
+  const fraction = /\.(\d+)/.exec(value)?.[1]?.replace(/0+$/, '') ?? '';
+  return [Date.parse(value.replace(/\.\d+/, '')), fraction];
+}
 const sourcePath = text.refine(
   value => !value.startsWith('/') && !value.includes('\\') && !value.split('/').includes('..'),
   'Source paths must be relative without traversal',
@@ -263,7 +269,11 @@ export function verifyReview(capture: Capture) {
   const observation = performance.measurement;
   const diagnosis = performance.investigation.repositoryDiagnosis;
   assert.ok(observation && diagnosis, 'Performance proof needs a cited observation and repository diagnosis');
-  assert.equal(observation.observedAt, performance.observedAt, 'Measurement must belong to the captured observation');
+  assert.deepEqual(
+    normalizedInstant(observation.observedAt),
+    normalizedInstant(performance.observedAt),
+    'Measurement must belong to the captured observation',
+  );
   assert.ok(
     performance.investigation.citations.includes(observation.citation),
     'Observed duration must be cited by the investigation',

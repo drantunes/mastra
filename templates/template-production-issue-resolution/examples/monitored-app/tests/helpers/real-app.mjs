@@ -52,13 +52,18 @@ function isolatedGitEnvironment(root) {
   return env;
 }
 
-export function git(root, ...args) {
+export function gitBytes(root, ...args) {
   return execFileSync('git', args, {
     cwd: root,
     env: isolatedGitEnvironment(root),
-    encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
-  }).trim();
+  });
+}
+
+export function git(root, ...args) {
+  return gitBytes(root, ...args)
+    .toString('utf8')
+    .trim();
 }
 
 export function initializeRepository(root) {
@@ -70,7 +75,7 @@ export function initializeRepository(root) {
   git(root, 'config', 'demo.monitoredApp', 'true');
   git(root, 'add', '.');
   git(root, 'commit', '-m', 'test: record demonstration baseline');
-  git(root, 'tag', 'demo-baseline');
+  git(root, 'tag', '--no-sign', 'demo-baseline');
   return git(root, 'rev-parse', 'HEAD');
 }
 
@@ -358,8 +363,10 @@ export async function scopedSignals(receiver, observation, { event = true } = {}
   assert.equal(data['demo.service'], scope.service);
   assert.equal(data['demo.scenario'], observation.scenario);
   assert.equal(data['demo.workload'], 6);
-  assert.ok(data['demo.duration_ms'] >= 0);
-  assert.ok(Math.abs(data['demo.duration_ms'] - observation.durationMs) < 1);
+  const duration = data['demo.duration_ms'];
+  assert.ok(Number.isFinite(duration), 'Sentry duration must be a finite number');
+  assert.ok(duration >= 0);
+  assert.ok(Math.abs(duration - observation.durationMs) < 1);
   if (event) {
     assert.ok(captured, `Missing exception/message envelope for ${observation.scenario}`);
     assert.equal(captured.event_id, observation.eventId);

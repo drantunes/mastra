@@ -1682,12 +1682,16 @@ export class ObservabilityGovernance {
       observability_checkout: createTool({
         id: 'observability_checkout',
         description:
-          'Read/write a scoped application file or commit named files. Use changes to list files, then diff for a patch. In Building range=committed compares the mapped base with HEAD; Review always compares the verified commit to its base. For read, diff and changes follow nextOffset until null. If incomplete is true, request separate file patches using path.',
+          'Read/write a scoped application file or commit named files. Use changes to list files, then diff for a patch. In Building range=committed compares the mapped base with HEAD; Review always compares the verified commit to its base. Follow nextOffset until null, passing the returned contentId on each diff or changes continuation. If incomplete is true, request separate file patches using path.',
         inputSchema: z
           .object({
             operation: z.enum(['read', 'write', 'diff', 'changes', 'commit']),
             range: z.enum(['working', 'committed']).optional(),
             offset: z.number().int().nonnegative().optional(),
+            contentId: z
+              .string()
+              .regex(/^[a-f0-9]{64}$/)
+              .optional(),
             path: z.string().max(500).default(''),
             content: z
               .string()
@@ -1741,11 +1745,22 @@ export class ObservabilityGovernance {
                 input.path,
                 String(input.offset ?? 0),
                 input.operation,
+                input.contentId ?? '',
               ]),
             );
             if (!patch.unavailable) return patch;
+            if (patch.unavailable === 'changed') throw new Error('Scoped patch changed; restart at offset zero');
             if (patch.unavailable === 'history')
-              return publishedPatch(app, base, head, access, input.operation, input.path, input.offset ?? 0);
+              return publishedPatch(
+                app,
+                base,
+                head,
+                access,
+                input.operation,
+                input.path,
+                input.offset ?? 0,
+                input.contentId,
+              );
             if (patch.unavailable === 'size') throw new Error('Scoped patch exceeds the size limit; select a file');
             throw new Error('Git could not read the scoped patch');
           }
@@ -1897,35 +1912,44 @@ export class ObservabilityGovernance {
       throw new Error('Current confirmed defect required');
     const token = await repositoryAccess(this.context, this.github, app);
     const marker = `<!-- observability-incident:${identity(app.orgId, app.factoryProjectId, bound.incident.id)} -->`;
-    const intent = await this.store.updateInvestigation(
-      bound.connection,
-      bound.incident.id,
-      bound.incident.version,
-      current => {
-        if (!current || current.version !== report.version) throw new Error('Investigation changed');
-        if (current.issue && current.issue.status !== 'rejected')
-          return { value: current, result: { create: false, issue: current.issue } };
-        const issue = { status: 'intent' as const, marker };
-        return { value: { ...current, issue }, result: { create: true, issue } };
-      },
-    );
+    const intent = await this.store.updateInvestigation<{
+      issue: NonNullable<Investigation['issue']>;
+      authorizedReport?: Investigation;
+    }>(bound.connection, bound.incident.id, bound.incident.version, current => {
+      if (
+        !current ||
+        current.version !== report.version ||
+        current.bindingId !== report.bindingId ||
+        current.workItemId !== report.workItemId ||
+        !actionable(current) ||
+        !current.findings
+      )
+        throw new Error('Investigation changed');
+      if (current.issue && current.issue.status !== 'rejected')
+        return { value: current, result: { issue: current.issue, authorizedReport: undefined } };
+      const issue = { status: 'intent' as const, marker };
+      return { value: { ...current, issue }, result: { issue, authorizedReport: current } };
+    });
     if (intent.issue.status === 'complete') return intent.issue;
-    if (!intent.create) {
+    const { authorizedReport } = intent;
+    if (!authorizedReport) {
       // A lost response or restart might have created the issue. Positive
       // reconciliation is safe; absence in this bounded listing cannot prove no write.
+      let match: { number: number; html_url: string } | undefined;
       for (let page = 1; page <= 5; page++) {
         const issues = await githubRequest(
           token,
           `/repos/${repository}/issues?state=all&sort=created&direction=desc&per_page=100&page=${page}`,
         );
         if (!Array.isArray(issues)) throw new Error('Issue reconciliation unavailable');
-        const matches = issues.filter(
-          issue => !issue.pull_request && typeof issue.body === 'string' && issue.body.includes(marker),
-        );
-        if (matches.length > 1) throw new Error('Ambiguous duplicate issue references need operator reconciliation');
-        if (matches.length === 1) return this.completeIssue(bound, matches[0]);
+        for (const issue of issues) {
+          if (issue.pull_request || typeof issue.body !== 'string' || !issue.body.includes(marker)) continue;
+          if (match) throw new Error('Ambiguous duplicate issue references need operator reconciliation');
+          match = issue;
+        }
         if (issues.length < 100) break;
       }
+      if (match) return this.completeIssue(bound, match);
       throw new Error(
         'Issue creation is ambiguous. Reconcile the stored marker with an operator; no new issue was sent.',
       );
@@ -1933,7 +1957,7 @@ export class ObservabilityGovernance {
     try {
       const issue = await githubRequest(token, `/repos/${repository}/issues`, 'POST', {
         title: redact(bound.incident.signal.summary).slice(0, 200),
-        body: `${marker}\n\n${redact(report.findings)}\n\nUncertainty: ${redact(report.uncertainty)}\n\nEvidence:\n${report.citations.map(citation => `- ${citation}`).join('\n')}`,
+        body: `${marker}\n\n${redact(authorizedReport.findings)}\n\nUncertainty: ${redact(authorizedReport.uncertainty)}\n\nEvidence:\n${authorizedReport.citations.map(citation => `- ${citation}`).join('\n')}`,
       });
       return await this.completeIssue(bound, issue);
     } catch (error) {

@@ -44,6 +44,17 @@ test('capture verifier calculates measured change and accepts complete linked un
   verifyReplay(capture);
 });
 
+test('performance evidence compares the full observation instant across timezone offsets', () => {
+  const input = unitCapture();
+  const performance = input.signals[1]!;
+  performance.observedAt = '2026-12-10T12:00:00.00001Z';
+  performance.measurement!.observedAt = '2026-12-10T09:00:00.000010-03:00';
+  verifyReview(captureSchema.parse(input));
+
+  performance.measurement!.observedAt = '2026-12-10T09:00:00.00002-03:00';
+  assert.throws(() => verifyReview(captureSchema.parse(input)), /Measurement must belong to the captured observation/);
+});
+
 test('capture reader fails closed for absent, malformed and repository-local records', async () => {
   await assert.rejects(loadCapture(''), /F6_EVIDENCE_PATH/);
   await assert.rejects(loadCapture('relative.json'), /absolute path/);

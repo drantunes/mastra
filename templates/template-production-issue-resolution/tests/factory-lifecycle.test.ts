@@ -63,7 +63,16 @@ async function stop(child?: ChildProcess): Promise<void> {
   clearTimeout(kill);
 }
 
-async function start(root: string, port: number, configured: NodeJS.ProcessEnv, args = [entry]) {
+async function start(
+  root: string,
+  port: number,
+  configured: NodeJS.ProcessEnv,
+  testSignal?: AbortSignal,
+  args = [entry],
+) {
+  const elapsed = AbortSignal.timeout(30000);
+  const startup = testSignal ? AbortSignal.any([testSignal, elapsed]) : elapsed;
+  startup.throwIfAborted();
   const child = spawn(executable, args, {
     cwd: root,
     env: environment(root, port, configured),
@@ -94,26 +103,33 @@ async function start(root: string, port: number, configured: NodeJS.ProcessEnv, 
     assert.ok(response.ok, `${method} ${path}: ${response.status} ${text}`);
     return text ? JSON.parse(text) : undefined;
   };
-  for (let attempt = 0; attempt < 300; attempt++) {
-    if (spawnError || child.exitCode !== null || child.signalCode !== null) {
-      await closed;
-      throw new Error(`Factory startup failed (code=${child.exitCode}, signal=${child.signalCode}): ${output}`, {
-        cause: spawnError,
-      });
+  try {
+    for (;;) {
+      startup.throwIfAborted();
+      if (spawnError || child.exitCode !== null || child.signalCode !== null)
+        throw new Error(`Factory startup failed (code=${child.exitCode}, signal=${child.signalCode}): ${output}`, {
+          cause: spawnError,
+        });
+      if (ready) {
+        let healthy = false;
+        try {
+          const health = await fetch(`${base}/health`, {
+            signal: AbortSignal.any([startup, AbortSignal.timeout(1000)]),
+          });
+          healthy = health.ok;
+          await health.body?.cancel();
+        } catch {}
+        startup.throwIfAborted();
+        if (healthy) return { child, request, output: () => output, base };
+      }
+      await setTimeout(100, undefined, { signal: startup });
     }
-    if (!ready) {
-      await setTimeout(100);
-      continue;
-    }
-    try {
-      const health = await fetch(`${base}/health`, { signal: AbortSignal.timeout(1000) });
-      if (health.ok) return { child, request, output: () => output, base };
-      await health.body?.cancel();
-    } catch {}
-    await setTimeout(100);
+  } catch (error) {
+    await stop(child);
+    if (testSignal?.aborted) testSignal.throwIfAborted();
+    if (elapsed.aborted) throw new Error(`Factory did not listen: ${output}`, { cause: error });
+    throw error;
   }
-  await stop(child);
-  throw new Error(`Factory did not listen: ${output}`);
 }
 
 async function restartJourney(t: TestContext, provider: string, configured: NodeJS.ProcessEnv) {
@@ -143,7 +159,7 @@ async function restartJourney(t: TestContext, provider: string, configured: Node
   });
   await writeFile(join(root, '.env'), `FACTORY_CREDENTIAL_ENCRYPTION_KEY=${testKey}\n`);
   port = await freePort();
-  server = await start(root, port, configured);
+  server = await start(root, port, configured, t.signal);
   const credential = 'sk-test-local-operator-only';
   if (provider === 'local') {
     const identity = await server.request('/auth/me');
@@ -210,7 +226,12 @@ async function restartJourney(t: TestContext, provider: string, configured: Node
   const originalBoards = await server.request(`/web/factory/projects/${other.id}/boards`);
   await stop(server.child);
 
-  server = await start(root, port, { ...configured, FACTORY_ORG_ID: project.orgId, FACTORY_PROJECT_ID: project.id });
+  server = await start(
+    root,
+    port,
+    { ...configured, FACTORY_ORG_ID: project.orgId, FACTORY_PROJECT_ID: project.id },
+    t.signal,
+  );
   if (provider === 'local') {
     const openai = (await server.request('/web/config/providers')).providers.find(
       (item: { provider: string }) => item.provider === 'openai',
@@ -233,7 +254,12 @@ async function restartJourney(t: TestContext, provider: string, configured: Node
   );
   // A second restart checks stable registration and the same persisted project identity.
   await stop(server.child);
-  server = await start(root, port, { ...configured, FACTORY_ORG_ID: project.orgId, FACTORY_PROJECT_ID: project.id });
+  server = await start(
+    root,
+    port,
+    { ...configured, FACTORY_ORG_ID: project.orgId, FACTORY_PROJECT_ID: project.id },
+    t.signal,
+  );
   assert.equal((await server.request(`/web/factory/projects/${project.id}`)).project.id, project.id);
   assert.deepEqual(await server.request(`/web/factory/projects/${project.id}/boards/observability`), board);
   await server.request(`/web/factory/projects/${other.id}`, 'DELETE');
@@ -252,6 +278,33 @@ async function restartJourney(t: TestContext, provider: string, configured: Node
     }
   }
 }
+
+test('canceling startup stops the child and waits for shutdown', { timeout: 10000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'factory-startup-cancel-'));
+  const control = new AbortController();
+  const marker = join(root, 'child-state');
+  const canceled = new Error('Startup canceled by test');
+  const startup = start(root, await freePort(), {}, AbortSignal.any([control.signal, t.signal]), [
+    '-e',
+    `const fs = require('node:fs');
+     const marker = process.argv[1];
+     process.on('SIGTERM', () => { fs.writeFileSync(marker, 'closed'); process.exit(0); });
+     fs.writeFileSync(marker, 'started');
+     setInterval(() => {}, 1000);`,
+    marker,
+  ]);
+  const rejected = assert.rejects(startup, error => error === canceled);
+  try {
+    while (!(await readdir(root)).includes('child-state')) await setTimeout(20, undefined, { signal: t.signal });
+    control.abort(canceled);
+    await rejected;
+    assert.equal(await readFile(marker, 'utf8'), 'closed');
+  } finally {
+    control.abort(canceled);
+    await startup.catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test('local_factory_project_survives_restart', { timeout: 120_000 }, async t => {
   await restartJourney(t, 'local', {});
@@ -410,7 +463,7 @@ async function githubLifecycle(t: TestContext) {
   };
   const transport = fileURLToPath(new URL('./fixtures/github-oauth-transport.mjs', import.meta.url));
   const boot = async (configured: NodeJS.ProcessEnv, startupEntry = entry) => {
-    const server = await start(root, await freePort(), { ...configured, OAUTH_TEST_EDGE: edgeUrl }, [
+    const server = await start(root, await freePort(), { ...configured, OAUTH_TEST_EDGE: edgeUrl }, t.signal, [
       '--import',
       transport,
       startupEntry,

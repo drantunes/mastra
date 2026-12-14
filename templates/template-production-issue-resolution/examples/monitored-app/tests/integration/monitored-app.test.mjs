@@ -6,6 +6,7 @@ import {
   isolatedApp,
   initializeRepository,
   git,
+  gitBytes,
   replaceFault,
   restore,
   sentryReceiver,
@@ -242,7 +243,8 @@ test('restored_demo_scenario_reproduces_fault_after_fix', { timeout: 600000 }, a
     const beforeSignals = await scopedSignals(receiver, before);
     const beforeRuns = await matchedLatencyRuns(app, receiver, before);
     await app.stop();
-    const scenarioFile = join(root, `src/scenarios/${scenario}.mjs`);
+    const scenarioPath = `src/scenarios/${scenario}.mjs`;
+    const scenarioFile = join(root, scenarioPath);
     await replaceFault(root, scenario, repairs[scenario]);
     await writeFile(scenarioFile, `${await readFile(scenarioFile, 'utf8')}\n// Committed unrelated operator note.\n`);
     git(root, 'add', `src/scenarios/${scenario}.mjs`);
@@ -266,7 +268,8 @@ test('restored_demo_scenario_reproduces_fault_after_fix', { timeout: 600000 }, a
     const fixedSource = await readFile(scenarioFile, 'utf8');
     await writeFile(scenarioFile, `${fixedSource}\n// Staged unrelated operator note.\n`);
     git(root, 'add', `src/scenarios/${scenario}.mjs`);
-    const indexBefore = git(root, 'show', `:src/scenarios/${scenario}.mjs`);
+    const stagedBlob = () => gitBytes(root, 'rev-parse', '--verify', `:${scenarioPath}`);
+    const indexBefore = stagedBlob();
     await writeFile(scenarioFile, `${await readFile(scenarioFile, 'utf8')}\n// Dirty unrelated operator note.\n`);
     const unrelated = join(root, 'operator-note.txt');
     await writeFile(unrelated, `Keep unrelated data for ${scenario}.\n`);
@@ -275,11 +278,7 @@ test('restored_demo_scenario_reproduces_fault_after_fix', { timeout: 600000 }, a
     assert.equal(result.baselineRevision, baseline);
     assert.equal(result.fixedRevision, fixedRevision);
     assert.equal(git(root, 'rev-parse', result.fixedRef), fixedRevision);
-    assert.equal(
-      git(root, 'show', `:src/scenarios/${scenario}.mjs`),
-      indexBefore,
-      'Replay must preserve the staged file',
-    );
+    assert.deepEqual(stagedBlob(), indexBefore, 'Replay must preserve the staged file');
     const restoredSource = await readFile(scenarioFile, 'utf8');
     for (const note of ['Committed', 'Staged', 'Dirty'])
       assert.ok(restoredSource.includes(`// ${note} unrelated operator note.`));
@@ -287,7 +286,11 @@ test('restored_demo_scenario_reproduces_fault_after_fix', { timeout: 600000 }, a
     assert.equal(await readFile(history, 'utf8'), historyBytes);
     assert.equal(restore(root, scenario).changed, false);
     assert.equal(await readFile(scenarioFile, 'utf8'), restoredSource, 'Second restore must be byte-for-byte no-op');
-    assert.equal(git(root, 'show', `${result.fixedRef}:src/scenarios/${scenario}.mjs`), fixedSource.trimEnd());
+    assert.deepEqual(stagedBlob(), indexBefore, 'Second restore must preserve the staged file');
+    assert.deepEqual(
+      gitBytes(root, 'rev-parse', '--verify', `${result.fixedRef}:${scenarioPath}`),
+      gitBytes(root, 'rev-parse', '--verify', `${fixedRevision}:${scenarioPath}`),
+    );
     app = await startApp(t, root, { SENTRY_DSN: receiver.dsn });
     const replay = await observe(app, scenario);
     const replaySignals = await scopedSignals(receiver, replay);

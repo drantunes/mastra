@@ -6,7 +6,10 @@ globalThis.fetch = (input, init) => {
   const request = new Request(input, init);
   const url = new URL(request.url);
   if (url.origin === 'https://github.com' || url.origin === 'https://api.github.com') {
-    return fetchAtEdge(new Request(new URL(`${url.pathname}${url.search}`, edge), request), { redirect: 'error' });
+    const target = new URL(edge);
+    target.pathname = url.pathname;
+    target.search = url.search;
+    return fetchAtEdge(new Request(target, request), { redirect: 'error' });
   }
   if (url.origin === edge.origin) return fetchAtEdge(request, { redirect: 'error' });
   throw new Error(`Unexpected outbound test request to ${url.origin}`);

@@ -108,6 +108,12 @@ test('replay refuses ambiguous or uncommitted fault regions without mutating sou
   git(root, 'config', 'demo.monitoredApp', 'false');
   await assertRefused();
   git(root, 'config', 'demo.monitoredApp', 'true');
+  const outside = '// operator note with unchanged line ending\n';
+  const working = outside + fixed.replaceAll('\n', '\r\n');
+  await writeFile(file, working);
+  assert.equal(restore(root, 'error').changed, true);
+  assert.equal(await readFile(file, 'utf8'), outside + baseline.replaceAll('\n', '\r\n'));
+  assert.equal(restore(root, 'error').changed, false);
   const target = join(root, 'operator-copy.mjs');
   await writeFile(target, baseline);
   await unlink(file);

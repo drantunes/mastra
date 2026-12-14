@@ -44,12 +44,20 @@ export function restoreScenario({ scenario, baseline, cwd = ownRoot }) {
   const region = source => {
     const startMarker = `  // demo-fault:${scenario}:start`;
     const endMarker = `  // demo-fault:${scenario}:end`;
-    const lines = source.split('\n');
-    const starts = lines.flatMap((line, index) => (line === startMarker ? [index] : []));
-    const ends = lines.flatMap((line, index) => (line === endMarker ? [index] : []));
+    const lines = [...source.matchAll(/([^\r\n]*)(\r?\n|$)/g)];
+    const starts = lines.flatMap((line, index) => (line[1] === startMarker ? [index] : []));
+    const ends = lines.flatMap((line, index) => (line[1] === endMarker ? [index] : []));
     if (starts.length !== 1 || ends.length !== 1 || starts[0] >= ends[0])
       throw new Error('Fault region markers are missing or ambiguous.');
-    return { start: starts[0], end: ends[0], lines, text: lines.slice(starts[0], ends[0] + 1).join('\n') };
+    return {
+      start: lines[starts[0]].index,
+      end: lines[ends[0]].index + endMarker.length,
+      eol: lines[starts[0]][2],
+      text: lines
+        .slice(starts[0], ends[0] + 1)
+        .map(line => line[1])
+        .join('\n'),
+    };
   };
   const baselineRegion = region(baselineSource.toString('utf8'));
   if (
@@ -59,7 +67,9 @@ export function restoreScenario({ scenario, baseline, cwd = ownRoot }) {
   ) {
     throw new Error('Baseline does not contain the annotated scenario contract.');
   }
-  const currentRegion = region(readFileSync(entry, 'utf8'));
+  const currentSource = readFileSync(entry);
+  const currentText = currentSource.toString('utf8');
+  const currentRegion = region(currentText);
   const headRegion = region(execFileSync('git', ['show', `${head}:${relative}`], { cwd: root, encoding: 'utf8' }));
   const stagedRegion = region(execFileSync('git', ['show', `:${relative}`], { cwd: root, encoding: 'utf8' }));
   if (stagedRegion.text !== headRegion.text)
@@ -68,11 +78,11 @@ export function restoreScenario({ scenario, baseline, cwd = ownRoot }) {
     return { changed: false, scenario, fixedRevision: head, baselineRevision, file: relative };
   if (currentRegion.text !== headRegion.text)
     throw new Error('Commit the selected scenario repair first; its fault region has uncommitted changes.');
-  const restoredSource = [
-    ...currentRegion.lines.slice(0, currentRegion.start),
-    baselineRegion.text,
-    ...currentRegion.lines.slice(currentRegion.end + 1),
-  ].join('\n');
+  if (!currentSource.equals(Buffer.from(currentText))) throw new Error('Scenario source must be valid UTF-8.');
+  const restoredSource =
+    currentText.slice(0, currentRegion.start) +
+    baselineRegion.text.replaceAll('\n', currentRegion.eol) +
+    currentText.slice(currentRegion.end);
   const fixedRef = `refs/demo/fixes/${head}`;
   git('update-ref', fixedRef, head);
   const temporary = `${entry}.restore-${process.pid}`;

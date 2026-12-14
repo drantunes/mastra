@@ -5,14 +5,33 @@ import { test, type TestContext } from 'node:test';
 import { createPretriageAgent, PretriageWorker } from '../../src/extensions/observability/pretriage.ts';
 import { ReconciliationWorker, type IssueAction } from '../../src/extensions/observability/reconciliation.ts';
 import { providerRegistry } from '../../src/extensions/observability/providers/index.ts';
-import { investigationRuntime, investigationWire, type WireRequest } from './investigation-runtime.ts';
+import {
+  investigationRuntime,
+  investigationWire,
+  repositoryResponse,
+  type WireRequest,
+} from './investigation-runtime.ts';
 import { fixtureModel, until } from './intake-runtime.ts';
 import { issue, json } from './sentry-server.ts';
 
 export function terminalRecurrence(overlap: boolean, backend: 'libsql' | 'postgres' = 'libsql') {
   return async (t: TestContext) => {
+    const cleanup: (() => Promise<unknown>)[] = [];
+    t.after(async () => {
+      const failures: unknown[] = [];
+      for (const close of cleanup.reverse()) {
+        try {
+          await close();
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+      if (failures.length) throw new AggregateError(failures, 'Terminal recurrence fixtures failed to close');
+    });
     const model = await fixtureModel();
+    cleanup.push(() => model.close());
     const wire = await investigationWire({ pretriageEndpoint: model.endpoint });
+    cleanup.push(() => wire.close());
     const runtime = await investigationRuntime({
       backend,
       hybridSentry: true,
@@ -21,13 +40,11 @@ export function terminalRecurrence(overlap: boolean, backend: 'libsql' | 'postgr
     });
     let poll = runtime.polling();
     let triage: PretriageWorker | undefined;
-    t.after(async () => {
-      await triage?.stop();
-      await poll.stop();
-      await runtime.close();
-      await wire.close();
-      await model.close();
-    });
+    cleanup.push(
+      () => runtime.close(),
+      () => poll.stop(),
+      async () => triage?.stop(),
+    );
     let receiver = await runtime.sentryReceiver();
     const { connection } = receiver;
     const store = () => runtime.integration.store;
@@ -46,14 +63,7 @@ export function terminalRecurrence(overlap: boolean, backend: 'libsql' | 'postgr
         providerWrites.push(request.url.searchParams.get('id')!);
         return json(request.response, []);
       }
-      if (request.url.hostname === 'api.github.com')
-        return json(request.response, {
-          type: 'file',
-          encoding: 'base64',
-          size: 20,
-          sha: 'head',
-          content: Buffer.from('module.exports = 0;').toString('base64'),
-        });
+      if (request.url.hostname === 'api.github.com') return repositoryResponse(request);
       if (request.url.pathname === '/api/0/organizations/checkout/issues/') {
         assert.equal(request.authorization, 'Bearer fixture-scoped-token');
         assert.deepEqual(request.url.searchParams.getAll('environment'), ['production']);

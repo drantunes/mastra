@@ -5,7 +5,12 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
-import { investigationRuntime, investigationWire, type WireRequest } from './helpers/investigation-runtime.ts';
+import {
+  investigationRuntime,
+  investigationWire,
+  repositoryResponse,
+  type WireRequest,
+} from './helpers/investigation-runtime.ts';
 import { issue, json } from './helpers/sentry-server.ts';
 import { terminalRecurrence } from './helpers/terminal-recurrence.ts';
 import { ReconciliationWorker, type IssueAction } from '../src/extensions/observability/reconciliation.ts';
@@ -30,16 +35,7 @@ async function fixture(backend: 'libsql' | 'postgres', t: any, hybridSentry = fa
   const mutations: string[] = [];
   let fault = (_request: WireRequest, _id: string): boolean => false;
   wire.handle(request => {
-    if (request.url.hostname === 'api.github.com') {
-      json(request.response, {
-        type: 'file',
-        encoding: 'base64',
-        size: 32,
-        sha: 'head',
-        content: Buffer.from('module.exports = count => count > 1;').toString('base64'),
-      });
-      return;
-    }
+    if (request.url.hostname === 'api.github.com') return repositoryResponse(request);
     if (
       request.authorization === 'Bearer fixture-scoped-token' &&
       request.url.pathname === '/api/0/organizations/checkout/issues/'
@@ -223,23 +219,26 @@ test('resolve_linked_issue_or_group', { timeout: 120000 }, async t => {
         return false;
       });
       const running = f.worker().tick();
-      await reading;
-      await f.worker().tick();
-      const start = performance.now();
-      const control = f.issues.get('similar-control')!;
-      assert.equal(
-        (
-          await f.receiver.send(
-            { installation: { uuid: 'installation' }, action: 'updated', data: { issue: control } },
-            randomUUID(),
-          )
-        ).status,
-        202,
-      );
-      assert.ok(performance.now() - start < 1000, 'A slow provider read must not hold the webhook receipt lock');
-      json(held!.response, f.issues.get(first.id));
-      await running;
-      f.fault(() => false);
+      try {
+        await Promise.race([reading, running.then(() => assert.fail('Worker finished before querying the issue'))]);
+        await f.worker().tick();
+        const start = performance.now();
+        const control = f.issues.get('similar-control')!;
+        assert.equal(
+          (
+            await f.receiver.send(
+              { installation: { uuid: 'installation' }, action: 'updated', data: { issue: control } },
+              randomUUID(),
+            )
+          ).status,
+          202,
+        );
+        assert.ok(performance.now() - start < 1000, 'A slow provider read must not hold the webhook receipt lock');
+      } finally {
+        if (held) json(held.response, f.issues.get(first.id));
+        await running;
+        f.fault(() => false);
+      }
       assert.equal(f.issues.get(first.id)!.status, 'resolved');
       assert.equal(f.issues.get(second.id)!.status, 'resolved');
       assert.equal(f.issues.get('similar-control')!.status, 'unresolved');
@@ -438,7 +437,10 @@ test('issue_action_reads_are_bounded_by_incident', { timeout: 120000 }, async t 
       const actionReads = () =>
         reads
           .splice(0)
-          .filter(read => read.table === tables.issueActions)
+          .filter(
+            read =>
+              read.table === tables.issueActions && (read.where as { connection?: string }).connection === connection,
+          )
           .map(({ where, returned }) => ({ where, returned }));
       const scopedRead = (incident: string, returned: number) => ({ where: { connection, incident }, returned });
       watch(store.storage);
@@ -471,8 +473,8 @@ test('issue_action_reads_are_bounded_by_incident', { timeout: 120000 }, async t 
         ),
         'Previously indexed task readers stay on the runnable index during migration',
       );
-      const oldId = '0';
-      const mixedId = 'maintained-during-backfill';
+      const oldId = '0-' + connection;
+      const mixedId = 'maintained-during-backfill-' + connection;
       await store.storage.ops.insertOne(tables.issueActions, { id: oldId, connection, data: historical(oldId) });
       await store.transaction(connection, ops =>
         ops.insertOne(tables.issueActions, { id: mixedId, connection, data: historical(mixedId) }),
@@ -531,7 +533,18 @@ test('issue_action_reads_are_bounded_by_incident', { timeout: 120000 }, async t 
       assert.equal(list.length, 1);
       assert.equal(list[0]!.url.searchParams.get('limit'), String(settings.polling!.pageSize));
       await f.worker().tick();
-      assert.deepEqual(actionReads(), [scopedRead(tracked.incidentId, 1), scopedRead(tracked.incidentId, 1)]);
+      assert.ok(
+        reads.some(
+          read =>
+            read.table === tables.issueActions && (read.where as { runnable?: boolean }).runnable && read.limit === 32,
+        ),
+        'Only a bounded page of pending actions should reach the worker',
+      );
+      assert.deepEqual(actionReads(), [
+        { where: { connection, runnable: true }, returned: 1 },
+        scopedRead(tracked.incidentId, 1),
+        scopedRead(tracked.incidentId, 1),
+      ]);
       assert.deepEqual(f.mutations, ['tracked']);
       assert.equal((await stored(action.id))!.data.status, 'confirmed');
       assert.deepEqual((await stored(oldId))!.data, historical(oldId));
@@ -569,7 +582,7 @@ test('issue_action_reads_are_bounded_by_incident', { timeout: 120000 }, async t 
 
       await store.queueMigration(connection, 'rollback');
       await assert.rejects(store.queueMigration(connection, 'activate'), /reconciliation/);
-      const rollbackId = 'old-writer-after-rollback';
+      const rollbackId = 'old-writer-after-rollback-' + connection;
       await store.storage.ops.insertOne(tables.issueActions, {
         id: rollbackId,
         connection,

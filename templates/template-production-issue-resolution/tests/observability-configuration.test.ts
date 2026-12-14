@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { observabilityConfiguration } from '../src/configs/observability.ts';
 import { loadObservabilityConfiguration, type ObservabilityConfigurationInput } from '../src/core/observability.ts';
@@ -312,9 +312,9 @@ test('malformed legacy nested values cannot be coerced into empty configuration 
 
 test('native loadEnvFile supports dotted keys, injected precedence and fresh blank setup through the real configuration entry', async () => {
   const root = await mkdtemp(join(tmpdir(), 'monitoring-env-'));
-  const environment = fileURLToPath(new URL('../src/core/environment.ts', import.meta.url));
-  const editable = fileURLToPath(new URL('../src/configs/observability.ts', import.meta.url));
-  const core = fileURLToPath(new URL('../src/core/observability.ts', import.meta.url));
+  const environment = new URL('../src/core/environment.ts', import.meta.url).href;
+  const editable = new URL('../src/configs/observability.ts', import.meta.url).href;
+  const core = new URL('../src/core/observability.ts', import.meta.url).href;
   const imports = `import assert from 'node:assert/strict'; import { loadProjectEnvironment } from ${JSON.stringify(environment)}; import { observabilityConfiguration } from ${JSON.stringify(editable)}; import { loadObservabilityConfiguration } from ${JSON.stringify(core)}; loadProjectEnvironment(); const config = await loadObservabilityConfiguration(process.env, observabilityConfiguration(process.env));`;
   await writeFile(join(root, '.env'), await readFile(new URL('../.env.example', import.meta.url), 'utf8'));
   await execute(

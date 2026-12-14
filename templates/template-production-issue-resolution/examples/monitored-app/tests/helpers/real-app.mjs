@@ -37,8 +37,28 @@ export async function isolatedApp(t) {
   return root;
 }
 
+function isolatedGitEnvironment(root) {
+  const env = { ...process.env };
+  const local = execFileSync('git', ['rev-parse', '--local-env-vars'], {
+    cwd: root,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+    .trim()
+    .split(/\s+/);
+  for (const name of local) delete env[name];
+  delete env.GIT_CONFIG_PARAMETERS;
+  delete env.GIT_CONFIG_COUNT;
+  return env;
+}
+
 export function git(root, ...args) {
-  return execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  return execFileSync('git', args, {
+    cwd: root,
+    env: isolatedGitEnvironment(root),
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
 }
 
 export function initializeRepository(root) {
@@ -67,6 +87,7 @@ export function restore(root, scenario, baseline = 'demo-baseline') {
   return JSON.parse(
     execFileSync(process.execPath, ['scripts/restore-scenario.mjs', scenario, '--baseline', baseline], {
       cwd: root,
+      env: isolatedGitEnvironment(root),
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
     }),
@@ -155,7 +176,7 @@ export async function supplierReceiver(t) {
   };
 }
 
-export async function startApp(t, root, options = {}) {
+export async function startApp(t, root, options = {}, retries = 2) {
   const reservation = createServer();
   const port = await listen(reservation);
   await new Promise(resolve => reservation.close(resolve));
@@ -191,6 +212,11 @@ export async function startApp(t, root, options = {}) {
     { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] },
   );
   let output = '';
+  let startupError;
+  child.on('error', error => {
+    startupError = error;
+  });
+  const closed = new Promise(resolve => child.once('close', resolve));
   child.stdout.on('data', data => {
     output = (output + data).slice(-16000);
   });
@@ -201,12 +227,11 @@ export async function startApp(t, root, options = {}) {
   const stop = async () => {
     if (stopped) return;
     stopped = true;
-    if (child.exitCode !== null) return;
-    const exited = once(child, 'exit');
+    if (child.exitCode !== null || child.signalCode !== null || startupError) return;
     child.kill('SIGTERM');
     const timer = setTimeout(() => child.kill('SIGKILL'), 5000);
     try {
-      await exited;
+      await closed;
     } finally {
       clearTimeout(timer);
     }
@@ -215,7 +240,17 @@ export async function startApp(t, root, options = {}) {
   cleanups.get(root).push(stop);
   const deadline = Date.now() + 60000;
   while (Date.now() < deadline) {
-    if (child.exitCode !== null) throw new Error(`Next exited ${child.exitCode}: ${output}`);
+    if (startupError) throw startupError;
+    if (child.exitCode !== null || child.signalCode !== null) {
+      await closed;
+      if (retries > 0 && output.includes('EADDRINUSE')) return startApp(t, root, options, retries - 1);
+      throw new Error(`Next exited ${child.exitCode ?? child.signalCode}: ${output}`);
+    }
+    // The child reports Ready only after its own listener has bound.
+    if (!/Ready in/.test(output)) {
+      await delay(100);
+      continue;
+    }
     try {
       const response = await fetch(`${base}/api/items`, { signal: AbortSignal.timeout(1500) });
       if (response.ok) {

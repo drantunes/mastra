@@ -2,6 +2,7 @@ import type { FactoryIntegration, IntegrationContext } from '@mastra/factory';
 import { githubRepository } from '../../core/observability.ts';
 import type { Application } from '../../core/observability.ts';
 import { redact } from './contracts.ts';
+import { z } from 'zod';
 
 /** Resolves only a repository linked to this Factory project through its configured integration. */
 export async function repositoryAccess(
@@ -84,7 +85,7 @@ export function scopedRepositoryPath(app: Application, path: string) {
     throw new Error('Repository path denied');
   const root = app.path === '.' ? '' : app.path.replace(/^\.\//, '').replace(/\/$/, '');
   if (root.split('/').includes('..') || root.startsWith('/')) throw new Error('Configured repository root invalid');
-  return [root, path].filter(Boolean).join('/');
+  return [root, path.split('/').filter(Boolean).join('/')].filter(Boolean).join('/');
 }
 export async function repositoryEvidence(
   ctx: IntegrationContext,
@@ -95,20 +96,70 @@ export async function repositoryEvidence(
   const repository = githubRepository(app.repository);
   const scoped = scopedRepositoryPath(app, path);
   const token = await repositoryAccess(ctx, provider, app);
-  const result = await githubRequest(
+  const api = `/repos/${repository}`;
+  const ref = await githubRequest(
     token,
-    `/repos/${repository}/contents/${scoped.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(app.branch)}`,
+    api + '/git/ref/heads/' + app.branch.split('/').map(encodeURIComponent).join('/'),
   );
-  if (Array.isArray(result))
+  const sha = /^[a-f0-9]{40}$/i;
+  const commitId = ref?.object?.sha;
+  if (ref?.ref !== 'refs/heads/' + app.branch || ref.object.type !== 'commit' || !sha.test(commitId))
+    throw new Error('Mapped repository branch unavailable');
+  const commit = await githubRequest(token, api + '/git/commits/' + commitId);
+  if (commit?.sha !== commitId || !sha.test(commit.tree?.sha)) throw new Error('Mapped repository commit unavailable');
+  const treeEntry = z.object({ path: z.string(), mode: z.string(), type: z.string(), sha: z.string().regex(sha) });
+  type Entry = z.infer<typeof treeEntry>;
+  const file = (entry: Entry) => entry.type === 'blob' && ['100644', '100755'].includes(entry.mode);
+  const directory = (entry: Entry) => entry.type === 'tree' && entry.mode === '040000';
+  const entries = async (tree: string) => {
+    const data = z
+      .object({ sha: z.literal(tree), truncated: z.literal(false), tree: z.array(treeEntry) })
+      .parse(await githubRequest(token, api + '/git/trees/' + tree));
+    return data.tree;
+  };
+  const components = scoped.split('/').filter(Boolean);
+  let tree = commit.tree.sha as string;
+  let blob: string | undefined;
+  for (const [index, component] of components.entries()) {
+    const entry = (await entries(tree)).find(entry => entry.path === component);
+    if (!entry) throw new Error('Repository path unavailable');
+    if (directory(entry)) tree = entry.sha;
+    else if (index === components.length - 1 && file(entry)) blob = entry.sha;
+    else throw new Error('Repository path is not a regular file or directory');
+  }
+  if (!blob) {
+    const parent = path.split('/').filter(Boolean).join('/');
+    const listing = (await entries(tree)).filter(entry => {
+      if (entry.path.includes('/') || !(file(entry) || directory(entry))) return false;
+      try {
+        return (
+          scopedRepositoryPath(app, [parent, entry.path].filter(Boolean).join('/')) ===
+          [scoped, entry.path].filter(Boolean).join('/')
+        );
+      } catch {
+        return false;
+      }
+    });
     return {
-      citation: `repository:${repository}:${app.branch}:${scoped}`,
-      entries: result
-        .slice(0, 100)
-        .map(entry => ({ path: redact(String(entry.path)), type: entry.type, sha: entry.sha })),
+      citation: `repository:${repository}:${tree}:${scoped}`,
+      entries: listing.slice(0, 100).map(entry => ({
+        path: redact([scoped, entry.path].filter(Boolean).join('/')),
+        type: directory(entry) ? 'dir' : 'file',
+        sha: entry.sha,
+      })),
     };
-  if (result.type !== 'file' || result.encoding !== 'base64' || result.size > 64000)
-    throw new Error('Repository evidence unavailable or too large');
-  const content = Buffer.from(result.content, 'base64').toString('utf8');
+  }
+  const result = z
+    .object({
+      sha: z.literal(blob),
+      size: z.number().int().nonnegative().max(64000),
+      encoding: z.literal('base64'),
+      content: z.string(),
+    })
+    .parse(await githubRequest(token, api + '/git/blobs/' + blob));
+  const bytes = Buffer.from(result.content, 'base64');
+  if (bytes.length !== result.size) throw new Error('Repository evidence size mismatch');
+  const content = bytes.toString('utf8');
   if (content.includes('\0')) throw new Error('Binary repository evidence unavailable');
   return {
     citation: `repository:${repository}:${result.sha}:${scoped}`,

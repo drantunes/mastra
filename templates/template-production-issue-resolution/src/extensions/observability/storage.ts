@@ -50,7 +50,7 @@ const schemas: CollectionSchema[] = [...Object.values(tables), pollProgressTable
     ...([tables.occurrences, tables.tasks, tables.issueActions].includes(name)
       ? { incident: { type: 'text' as const, nullable: true } }
       : {}),
-    ...(queueTables.includes(name)
+    ...(queueTables.includes(name) || name === tables.issueActions
       ? {
           runnable: { type: 'boolean' as const, default: false },
           readyAt: { type: 'bigint' as const, default: 0 },
@@ -73,7 +73,7 @@ const schemas: CollectionSchema[] = [...Object.values(tables), pollProgressTable
   indexes: [
     { name: `${name}_connection`, columns: ['connection'] },
     { name: `${name}_connection_page`, columns: ['connection', 'id'] },
-    ...(queueTables.includes(name)
+    ...(queueTables.includes(name) || name === tables.issueActions
       ? [{ name: `${name}_ready`, columns: ['connection', 'runnable', 'readyAt', 'id'] }]
       : []),
     ...(name === bindingTable ? [{ name: `${name}_card`, columns: ['cardId', 'id'] }] : []),
@@ -460,6 +460,8 @@ function scopedIncidentId(connection: Connection, provider: string, signal: Sign
   );
 }
 
+export class QueueMigrationConflict extends Error {}
+
 export class IntakeStorage {
   readonly workerHealth = new WorkerHealth();
   readonly storage: FactoryStorage;
@@ -764,7 +766,7 @@ export class IntakeStorage {
       provider,
       signal,
       statusOnly,
-      newEvent,
+      !existingOccurrence,
     );
     const stale = previous && Date.parse(signal.observedAt) < Date.parse(previous.signal.observedAt);
     const fingerprint = facts(signal);
@@ -924,7 +926,8 @@ export class IntakeStorage {
             ...pendingHandoff.data,
             count: incident.count,
             references: incident.signal.references,
-            ...(pendingHandoff.data.count !== incident.count
+            ...(pendingHandoff.data.count !== incident.count ||
+            JSON.stringify(pendingHandoff.data.references) !== JSON.stringify(incident.signal.references)
               ? { status: guard.paused ? 'pause_held' : 'pending' }
               : {}),
           },
@@ -1130,6 +1133,17 @@ export class IntakeStorage {
         }
         await ops.updateMany(tables.tasks, { id: row.id }, { data: task });
       }
+    });
+  }
+  async releaseTask(connection: Connection, task: Task): Promise<void> {
+    await this.transaction(connection.id, async ops => {
+      const current = (await ops.findOne<Row<Task>>(tables.tasks, { id: task.id }))?.data;
+      if (!current || current.token !== task.token || current.status !== 'running') return;
+      current.status = 'pending';
+      current.token = undefined;
+      current.leaseUntil = 0;
+      current.attempts--;
+      await ops.updateMany(tables.tasks, { id: task.id }, { data: current });
     });
   }
   async finish(connection: Connection, task: Task, brief?: Decision, retryMs = 5000, maxAttempts = 3): Promise<void> {
@@ -1481,7 +1495,8 @@ export class IntakeStorage {
       }
       cursor = states.length === 100 ? states.at(-1)!.id : undefined;
     } while (cursor);
-    return false;
+    // An activation may have backfilled the binding after the initial lookup.
+    return Boolean(await this.storage.ops.findOne(tables.bindings, { cardId }));
   }
   async bindCard(connection: Connection, incidentId: string, cardId: string, application: Application): Promise<void> {
     await this.transaction(connection.id, async (ops, guard) => {
@@ -1588,7 +1603,10 @@ export class IntakeStorage {
       )
         return;
       const data = row.data;
-      data.status = result && data.count === claim.count ? 'complete' : 'pending';
+      data.status =
+        result && data.count === claim.count && JSON.stringify(data.references) === JSON.stringify(claim.references)
+          ? 'complete'
+          : 'pending';
       data.reason = result
         ? undefined
         : 'Native handoff unavailable; check the configured project, compatible board, repository and runtime. Retry is automatic.';
@@ -1676,7 +1694,7 @@ export class IntakeStorage {
       const state = (await ops.findOne<Row<QueueIndex>>(tables.queueIndex, { id: connection }))!.data;
       if (action === 'status') return state;
       if (action === 'reconcile' && !writersMaintained)
-        throw new Error('Confirm all active writers maintain the index');
+        throw new QueueMigrationConflict('Confirm all active writers maintain the index');
       if (action === 'rollback' || action === 'reconcile') {
         Object.assign(state, {
           mode: action === 'rollback' ? 'compatibility' : 'reconciling',
@@ -1690,7 +1708,9 @@ export class IntakeStorage {
         });
       } else if (action === 'activate') {
         if (!issueActionCheckpointComplete(state) || state.mode === 'compatibility')
-          throw new Error('Final reconciliation required');
+          throw new QueueMigrationConflict(
+            'Final reconciliation required after retiring old writers before activation',
+          );
         if (state.mode === 'indexed') return state;
         state.mode = 'indexed';
         delete state.legacyReadersIndexed;
@@ -1701,7 +1721,10 @@ export class IntakeStorage {
           state.legacyReadersIndexed = queueReadersIndexed(state);
           state.mode = 'compatibility';
           state.version = issueActionIndexVersion;
-          if (state.complete) state.table = legacyIndexTableCount;
+          if (state.table >= legacyIndexTableCount) {
+            state.table = legacyIndexTableCount;
+            state.cursor = undefined;
+          }
           state.complete = false;
         }
         if (state.complete || state.mode === 'indexed') return state;

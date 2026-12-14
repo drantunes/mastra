@@ -112,7 +112,7 @@ Example request body for a connection that maps the `checkout` service:
 - **Counts.** For a cumulative total, send `countMode: "snapshot"`, `count` and the covered interval. The end defaults to `observedAt` if you omit `lastSeen`. Without `firstSeen`, the total covers all earlier events. A total of seven through 10:00 plus a new 10:01 event gives eight. A delayed 09:59 event leaves it at eight.
 - **Signal types.** Use `exception`, `runtime_error`, `performance`, `metric`, `availability` or `quality`. Status defaults to `open` and also accepts `resolved` or `ignored`.
 - **Metrics.** Include a measure and a time window with `windowStart < windowEnd`. Supply the unit, current value, baseline, threshold or sample count when known.
-- **Privacy.** Send a short symptom and provider IDs. Keep stacks, logs and personal details at the provider. The receiver redacts recognized credentials in summaries and hashes unsafe reference IDs. Use compact project, service and environment identifiers. [Field definitions](../src/extensions/observability/contracts.ts)
+- **Privacy.** Send a short symptom and provider IDs. Keep stacks, logs and personal details at the provider. The receiver redacts recognized credentials in summaries and hashes unsafe reference IDs. Use compact project, service and environment identifiers. Generic senders must supply original IDs and reserve `opaque:` followed by 64 lowercase hexadecimal digits for receiver-generated IDs. [Field definitions](../src/extensions/observability/contracts.ts)
 
 ## Responses
 

@@ -19,7 +19,11 @@ test('poll_and_webhook_reuse_one_terminal_recurrence', { timeout: 40000 }, async
   // The native Factory fixture imports TypeScript parameter properties. Keep
   // transformation local to that fixture under the polling gate's strip-only Node.
   const fixture = fileURLToPath(new URL('./helpers/terminal-recurrence.ts', import.meta.url));
-  await promisify(execFile)(process.execPath, ['--experimental-transform-types', fixture], { timeout: 35000 });
+  // Run the subprocess with a readable reporter instead of inheriting the
+  // parent test runner's binary child protocol.
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  await promisify(execFile)(process.execPath, ['--experimental-transform-types', fixture], { timeout: 35000, env });
 });
 
 for (const backend of ['libsql', 'postgres'] as const) {
@@ -90,6 +94,7 @@ for (const backend of ['libsql', 'postgres'] as const) {
     const firstWindow = complete.polls[0].data.watermark!;
     const beforeRestart = complete.polls[0].data.nextDue;
     await app.stop();
+    const priorRequests = provider.requests.length;
     await app.start();
     assert.equal(
       (await app.snapshot('sentry')).polls[0].data.nextDue,
@@ -98,12 +103,13 @@ for (const backend of ['libsql', 'postgres'] as const) {
     );
     await until(
       () => app.snapshot('sentry'),
-      state => state.polls[0].data.watermark !== firstWindow,
+      state => Date.parse(state.polls[0].data.watermark ?? '') > Date.parse(firstWindow),
       'Only the short schedule must become due again',
       40000,
     );
     assert.equal(provider.requests.filter(request => request.url.pathname.includes('/sentry-slow/')).length, 1);
     const laterWindow = provider.requests
+      .slice(priorRequests)
       .filter(
         request =>
           request.url.pathname.includes('/sentry/') &&
@@ -212,11 +218,12 @@ for (const backend of ['libsql', 'postgres'] as const) {
     assert.equal(stopped.cursor, 'resume', 'Aborted page cannot advance progress');
     held = undefined;
     await app.start();
-    await until(
+    const successor = await until(
       async () => held,
       value => Boolean(value),
       'Released ownership must be immediately recoverable',
     );
+    assert.ok(successor);
     // Kill the owner while its HTTPS page is in flight. The successor must take
     // over after expiry; the old transport must never admit its late page.
     await app.crash();
@@ -230,7 +237,7 @@ for (const backend of ['libsql', 'postgres'] as const) {
         state.incidents[0]?.data.count === 5,
       'Expired cursor must restart the fixed window and deduplicate committed pages',
     );
-    json(held!.response, [issue('late-owner-must-not-enter')]);
+    json(successor.response, [issue('late-owner-must-not-enter')]);
     await setTimeout(150);
     const final = await app.snapshot('sentry');
     assert.equal(final.incidents.length, 1);

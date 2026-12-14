@@ -31,14 +31,23 @@ export async function until<T>(
   message: string,
   timeout = 20000,
 ): Promise<T> {
-  const end = Date.now() + timeout;
-  let value: T;
-  do {
-    value = await read();
-    if (check(value)) return value;
-    await setTimeout(50);
-  } while (Date.now() < end);
-  throw new Error(`${message}: ${JSON.stringify(value!)}`);
+  const deadline = AbortSignal.timeout(timeout);
+  let value: T | undefined;
+  let rejectElapsed!: (error: Error) => void;
+  const elapsed = new Promise<never>((_, reject) => {
+    rejectElapsed = reject;
+  });
+  const abort = () => rejectElapsed(new Error(`${message}: ${JSON.stringify(value)}`));
+  deadline.addEventListener('abort', abort, { once: true });
+  try {
+    while (true) {
+      value = await Promise.race([elapsed, read()]);
+      if (check(value)) return value;
+      await setTimeout(50);
+    }
+  } finally {
+    deadline.removeEventListener('abort', abort);
+  }
 }
 async function port() {
   const server = createServer();
@@ -51,7 +60,7 @@ async function port() {
 }
 export async function fixtureModel() {
   const requests: Record<string, any>[] = [];
-  const held: { body: Record<string, any>; response: ServerResponse }[] = [];
+  const held: { body: Record<string, any>; response: ServerResponse; label: string }[] = [];
   const counts = new Map<string, number>();
   let hold = false;
   let invalid = false;
@@ -127,7 +136,7 @@ export async function fixtureModel() {
         : 'forward';
     counts.set(label, (counts.get(label) || 0) + 1);
     if (hold || timeout) {
-      held.push({ body, response });
+      held.push({ body, response, label });
       return;
     }
     respond(response, body, label);
@@ -160,7 +169,7 @@ export async function fixtureModel() {
       return held.filter(item => !item.response.destroyed && !item.response.writableEnded).length;
     },
     release() {
-      for (const item of held.splice(0)) if (!item.response.destroyed) respond(item.response, item.body);
+      for (const item of held.splice(0)) if (!item.response.destroyed) respond(item.response, item.body, item.label);
     },
     async close() {
       server.closeAllConnections();
@@ -343,17 +352,32 @@ export async function runtime(
       clearTimeout(timer);
     }
     async function start() {
-      child = spawn(process.execPath, [entry], { cwd: root, env: { ...env, PORT: String(listenPort) }, stdio: 'pipe' });
+      child = spawn(process.execPath, [entry], {
+        cwd: root,
+        env: { ...env, PORT: String(listenPort) },
+        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      });
+      let ready = false;
+      let spawnError: Error | undefined;
+      child.on('error', error => {
+        spawnError = error;
+      });
+      child.on('message', (message: { type?: string; port?: number }) => {
+        if (message.type === 'server-ready' && message.port === listenPort) ready = true;
+      });
       child.stdout!.on('data', chunk => (output += chunk));
       child.stderr!.on('data', chunk => (output += chunk));
       for (let attempt = 0; attempt < 300; attempt++) {
+        if (spawnError) throw spawnError;
         if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Runtime failed: ${output}`);
-        try {
-          await fetch(`${base}/api/health`, { signal: AbortSignal.timeout(500) });
-          return;
-        } catch {
-          await setTimeout(100);
+        if (ready) {
+          try {
+            const health = await fetch(`${base}/health`, { signal: AbortSignal.timeout(500) });
+            await health.body?.cancel();
+            if (health.ok) return;
+          } catch {}
         }
+        await setTimeout(100);
       }
       await stop();
       throw new Error(`Runtime did not listen: ${output}`);
@@ -418,11 +442,14 @@ export async function runtime(
     } else {
       const { Pool } = require('pg');
       const pool = new Pool({ connectionString: configured.DATABASE_URL });
-      await pool.query('ALTER TABLE observability_receipts RENAME TO observability_receipts_outage');
       try {
-        await operation();
+        await pool.query('ALTER TABLE observability_receipts RENAME TO observability_receipts_outage');
+        try {
+          await operation();
+        } finally {
+          await pool.query('ALTER TABLE observability_receipts_outage RENAME TO observability_receipts');
+        }
       } finally {
-        await pool.query('ALTER TABLE observability_receipts_outage RENAME TO observability_receipts');
         await pool.end();
       }
     }
@@ -486,7 +513,7 @@ export async function runtime(
         let cursor: string | null = null;
         do {
           const page = (await operator(
-            `/observability/connections/${id}/collections/${collection}?limit=100${cursor ? `&cursor=${cursor}` : ''}`,
+            `/observability/connections/${id}/collections/${collection}?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`,
           )) as { rows: unknown[]; nextCursor: string | null };
           result[collection].push(...page.rows);
           cursor = page.nextCursor;

@@ -69,7 +69,12 @@ export class HandoffWorker extends MastraWorker {
   async tick() {
     if (!this.runtime || !this.engine()) return;
     for (const connection of this.config.connections) {
-      await this.recoverSupersededApprovals(connection);
+      await this.store.workerHealth.process(
+        'approval-recovery',
+        connection.id,
+        async () => true,
+        () => this.recoverSupersededApprovals(connection),
+      );
       await this.store.workerHealth.process(
         'handoff',
         connection.id,
@@ -338,7 +343,8 @@ export class HandoffWorker extends MastraWorker {
       board.phases.investigating.runner.context !== 'triage' ||
       !board.phases.closed ||
       (app.remediation === 'direct' &&
-        (board.phases.building?.kind !== 'working' ||
+        (board.phases['awaiting-approval']?.kind !== 'resting' ||
+          board.phases.building?.kind !== 'working' ||
           board.phases.review?.kind !== 'working' ||
           board.phases.review.runner.context !== 'review' ||
           !board.phases['human-review']))
@@ -369,9 +375,16 @@ export class HandoffWorker extends MastraWorker {
       },
     });
     const nonce = await this.store.cardIntent(connection, claim.incidentId, app);
+    const referenceVersion = identity(JSON.stringify(claim.references));
     const metadata = {
       repository,
-      observability: { incidentId: claim.incidentId, version: claim.version, count: claim.count, nonce },
+      observability: {
+        incidentId: claim.incidentId,
+        version: claim.version,
+        count: claim.count,
+        nonce,
+        referenceVersion,
+      },
     };
     // Preserve on reuse, then use revision compare-and-set. A late lease holder
     // can never overwrite facts from a newer version (or a higher same-version count).
@@ -398,18 +411,23 @@ export class HandoffWorker extends MastraWorker {
     for (let attempt = 0; attempt < 8; attempt++) {
       if (!(await this.store.currentHandoff(connection, claim))) return;
       const existing = item.metadata?.observability as
-        | { version?: number; count?: number; incidentId?: string; nonce?: string }
+        | { version?: number; count?: number; incidentId?: string; nonce?: string; referenceVersion?: string }
         | undefined;
       if (existing?.incidentId !== claim.incidentId || existing.nonce !== nonce)
         throw new Error('Native card identity mismatch');
       if (
         (existing.version || 0) > claim.version ||
         (existing.version === claim.version &&
-          (existing.count || 0) >= claim.count &&
-          item.metadata?.repository === repository)
+          ((existing.count || 0) > claim.count ||
+            (existing.count === claim.count &&
+              existing.referenceVersion === referenceVersion &&
+              item.metadata?.repository === repository)))
       )
         break;
-      const currentFacts = existing.version === claim.version && (existing.count || 0) >= claim.count;
+      const currentFacts =
+        existing.version === claim.version &&
+        existing.count === claim.count &&
+        existing.referenceVersion === referenceVersion;
       try {
         const updated = await runtime.workItems.update({
           orgId: app.orgId,

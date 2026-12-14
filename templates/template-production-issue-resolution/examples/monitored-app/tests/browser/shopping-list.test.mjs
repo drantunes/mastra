@@ -26,11 +26,14 @@ test('refresh after a confirmed save retries only the list read', { timeout: 120
   await refresh.waitFor();
   assert.equal(await name.inputValue(), '');
   assert.equal(await page.getByText('Tea', { exact: true }).count(), 1);
+  const second = await request(app, '/api/items', { method: 'POST', body: { name: 'Milk', quantity: 1 } });
+  assert.equal(second.status, 201);
   rejectRead = false;
   await refresh.click();
   await refresh.waitFor({ state: 'hidden' });
+  await page.getByText('Milk', { exact: true }).waitFor();
   assert.deepEqual(calls, ['POST', 'GET', 'GET']);
-  assert.equal((await request(app, '/api/items')).body.items.length, 1);
+  assert.equal((await request(app, '/api/items')).body.items.length, 2);
   rejectPost = true;
   await name.fill('Coffee');
   await page.getByRole('button', { name: 'Add', exact: true }).click();

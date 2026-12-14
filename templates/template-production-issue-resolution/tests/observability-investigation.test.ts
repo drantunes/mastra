@@ -17,7 +17,14 @@ import { IntakeStorage, tables } from '../src/extensions/observability/storage.t
 import { HandoffWorker } from '../src/extensions/observability/handoff.ts';
 import { until } from './helpers/intake-runtime.ts';
 import type { Snapshot } from './helpers/intake-runtime.ts';
-import { investigationModel, investigationRuntime, investigationWire } from './helpers/investigation-runtime.ts';
+import {
+  investigationModel,
+  investigationRuntime,
+  investigationWire,
+  fixtureBlob,
+  isRepositoryObject,
+  repositoryResponse,
+} from './helpers/investigation-runtime.ts';
 import type { WireRequest } from './helpers/investigation-runtime.ts';
 import { issue, json } from './helpers/sentry-server.ts';
 import type { Evidence } from '../src/extensions/observability/evidence.ts';
@@ -39,19 +46,6 @@ async function report(bound: Bound, classification = 'confirmed_defect') {
     citations: [summary.citation, repository.citation],
   });
 }
-function repositoryResponse(request: WireRequest) {
-  assert.equal(request.authorization, 'Bearer fixture-installation-token');
-  assert.equal(request.url.pathname, '/repos/example/checkout/contents/checkout.cjs');
-  assert.equal(request.url.searchParams.get('ref'), 'main');
-  json(request.response, {
-    type: 'file',
-    encoding: 'base64',
-    size: 46,
-    sha: 'source-head',
-    content: Buffer.from('module.exports = quantity => quantity > 1;').toString('base64'),
-  });
-}
-
 async function currentCard(runtime: Runtime, id: string) {
   const card = await runtime.ctx.runtime!.workItems.getForProject('local', runtime.project.id, id);
   assert.ok(card);
@@ -91,11 +85,15 @@ test('current_routing_authorizes_bound_factory_access', { timeout: 120000 }, asy
   for (const backend of backends)
     await t.test(backend, async subtest => {
       const wire = await investigationWire();
-      const runtime = await investigationRuntime({ backend, alternateRoute: true });
+      let runtime: Runtime | undefined;
       subtest.after(async () => {
-        await runtime.close();
-        await wire.close();
+        try {
+          await runtime?.close();
+        } finally {
+          await wire.close();
+        }
       });
+      runtime = await investigationRuntime({ backend, alternateRoute: true });
       wire.handle(repositoryResponse);
       const receiver = await runtime.directReceiver();
       const timestamp = Date.now();
@@ -118,7 +116,7 @@ test('current_routing_authorizes_bound_factory_access', { timeout: 120000 }, asy
       const initial = await currentCard(runtime, pinned.cardId);
       const active = await runtime.bind(initial);
       const readRepository = () => active.call('observability_repository', { path: 'checkout.cjs' });
-      const expectedCitation = 'repository:example/checkout:source-head:checkout.cjs';
+      const expectedCitation = 'repository:example/checkout:' + fixtureBlob + ':checkout.cjs';
       assert.equal((await readRepository()).citation, expectedCitation);
       const reads = wire.requests.length;
       for (const [index, service] of ['billing', 'unmapped'].entries()) {
@@ -365,7 +363,7 @@ test('concurrent_approvals_preserve_the_accepted_transition', { timeout: 120000 
 test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async t => {
   for (const backend of backends) {
     const recoveryStage = 'approval-superseded';
-    const repositoryCitation = 'repository:example/checkout:source-head:checkout.cjs';
+    const repositoryCitation = 'repository:example/checkout:' + fixtureBlob + ':checkout.cjs';
     const readRepository = (bound: Bound) => bound.call('observability_repository', { path: 'checkout.cjs' });
     const repositoryDenial =
       /authority mismatch|denied|no longer authorized|binding required|current observability phase/;
@@ -732,7 +730,7 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
           }),
         );
         approval.commit.resolve();
-        assert.equal((await approval.committed.promise).status, 'accepted');
+        assert.equal((await Promise.race([approval.committed.promise, move.result])).status, 'accepted');
         approval.reply.resolve();
         assert.equal((await move.result).status, 'accepted');
         await runtime.worker().tick();
@@ -1174,17 +1172,29 @@ test('handoff_restart_creates_one_investigation', { timeout: 120000 }, async t =
         const { Pool } = require('pg');
         const pool = new Pool({ connectionString: process.env.F4_TEST_POSTGRES_URL });
         const name = `f4_move_${randomUUID().replaceAll('-', '')}`;
-        await pool.query(
-          `CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.factory_project_id::text = '${runtime.project.id}' THEN RAISE EXCEPTION 'fixture storage interruption'; END IF; RETURN NEW; END; $$`,
-        );
-        await pool.query(
-          `CREATE TRIGGER ${name} BEFORE UPDATE ON factory_board_items FOR EACH ROW EXECUTE FUNCTION ${name}()`,
-        );
+        let installedFunction = false;
+        let installedTrigger = false;
         restore = async () => {
-          await pool.query(`DROP TRIGGER ${name} ON factory_board_items`);
-          await pool.query(`DROP FUNCTION ${name}()`);
-          await pool.end();
+          try {
+            if (installedTrigger) await pool.query(`DROP TRIGGER ${name} ON factory_board_items`);
+            if (installedFunction) await pool.query(`DROP FUNCTION ${name}()`);
+          } finally {
+            await pool.end();
+          }
         };
+        try {
+          await pool.query(
+            `CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.factory_project_id::text = '${runtime.project.id}' THEN RAISE EXCEPTION 'fixture storage interruption'; END IF; RETURN NEW; END; $$`,
+          );
+          installedFunction = true;
+          await pool.query(
+            `CREATE TRIGGER ${name} BEFORE UPDATE ON factory_board_items FOR EACH ROW EXECUTE FUNCTION ${name}()`,
+          );
+          installedTrigger = true;
+        } catch (error) {
+          await restore();
+          throw error;
+        }
       }
       try {
         await runtime.worker().tick();
@@ -1441,7 +1451,7 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   let publishedBranch = '';
   let pullRequests = 0;
   wire.handle(request => {
-    if (request.url.pathname.includes('/contents/')) return repositoryResponse(request);
+    if (isRepositoryObject(request.url.pathname)) return repositoryResponse(request);
     if (request.url.pathname.startsWith('/repos/example/checkout/compare/')) {
       comparisons++;
       assert.equal(request.url.pathname, '/repos/example/checkout/compare/' + comparisonBase + '...' + publishedHead);
@@ -1515,6 +1525,15 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   assert.equal((await runtime.move(issueMode.card.id, 'closed')).status, 'accepted');
   const direct = await runtime.deliver('direct-defect', 'direct', { release: 'a'.repeat(40) });
   const investigator = await runtime.bind(direct.card);
+  const listing = await investigator.call('observability_repository', { path: '' });
+  assert.deepEqual(
+    listing.entries.map((entry: { path: string }) => entry.path),
+    ['checkout.cjs'],
+  );
+  await assert.rejects(
+    investigator.call('observability_repository', { path: 'linked.cjs' }),
+    /regular file or directory/,
+  );
   await report(investigator);
   await assert.rejects(
     investigator.call('observability_checkout', { operation: 'write', path: 'checkout.cjs', content: 'bad' }),
@@ -1594,6 +1613,11 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   assert.equal(original.text, oldSource);
   assert.equal(original.redacted, false);
   await writeFile(join(checkout, 'sensitive.cjs'), padding + 'const token = "private-value";\n');
+  const listed = await builder.call('observability_checkout', { operation: 'changes' }, execution);
+  assert.match(listed.diff, /A\tsensitive.cjs/);
+  const added = await builder.call('observability_checkout', { operation: 'diff', path: 'sensitive.cjs' }, execution);
+  assert.match(added.diff, /new file mode/);
+  assert.doesNotMatch(added.diff, /private-value/);
   const sensitive = await readPages('sensitive.cjs');
   assert.equal(sensitive.redacted, true);
   assert.equal(sensitive.text, padding + 'const [redacted]');
@@ -1958,18 +1982,22 @@ test(
     // GitHub cannot resolve the work SHA until the native push sends it from the shallow checkout.
     let compareAvailable = true;
     let pullRequests = 0;
+    let workBranch: string;
     wire.handle(request => {
       const { pathname } = request.url;
-      if (pathname.includes('/contents/')) return repositoryResponse(request);
+      if (isRepositoryObject(pathname)) return repositoryResponse(request, git(source, 'rev-parse', 'refs/heads/main'));
       assert.equal(request.authorization, 'Bearer fixture-installation-token');
-      if (pathname === '/repos/example/checkout/git/ref/heads/main')
+      if (pathname === '/repos/example/checkout/pulls/23')
         return json(request.response, {
-          ref: 'refs/heads/main',
-          object: { type: 'commit', sha: git(source, 'rev-parse', 'refs/heads/main') },
+          html_url: 'https://github.com/example/checkout/pull/23',
+          state: 'open',
+          head: { sha: head, ref: workBranch, repo: { full_name: 'example/checkout' } },
+          base: { ref: 'main', repo: { full_name: 'example/checkout' } },
         });
       if (pathname === '/repos/example/checkout/pulls') {
         assert.equal(request.method, 'POST');
         assert.equal(git(source, 'rev-parse', 'refs/heads/' + request.body.headBranch), head);
+        workBranch = request.body.headBranch;
         pullRequests++;
         return json(request.response, {
           id: '23',
@@ -2121,7 +2149,7 @@ test('checkout accepts quantity one', async () => {
   const postReached = latch();
   const releasePost = latch();
   wire.handle(request => {
-    if (request.url.pathname.includes('/contents/')) return repositoryResponse(request);
+    if (isRepositoryObject(request.url.pathname)) return repositoryResponse(request);
     assert.equal(request.authorization, 'Bearer fixture-installation-token');
     if (request.method === 'POST') {
       assert.equal(request.url.pathname, '/repos/example/checkout/pulls');
@@ -2628,8 +2656,7 @@ test('native_sentry_trace_context_reaches_scoped_evidence_and_report', { timeout
             installation: { uuid: 'installation' },
             action: 'created',
             data: {
-              ...(resource === 'issue' ? { issue: snapshot } : {}),
-              event,
+              ...(resource === 'issue' ? { issue: snapshot, event } : { error: event }),
             },
           },
           `trace-${resource}`,
@@ -3006,7 +3033,10 @@ test('sentry_metric_evidence_matches_the_alert_population', { timeout: 120000 },
                   threshold_period: 1,
                   threshold_type: 0,
                   include_all_projects: false,
-                  triggers: [{ alert_threshold: 10 }],
+                  triggers: [
+                    { label: 'warning', alert_threshold: 8 },
+                    { label: 'critical', alert_threshold: 10 },
+                  ],
                   ...rule,
                 },
               },

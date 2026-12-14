@@ -58,7 +58,13 @@ const reportSchema = z
     uncertainty: z.string().min(1).max(2000),
     citations: z.array(z.string().min(1).max(500)).min(1).max(30),
   })
-  .strict();
+  .strict()
+  .refine(
+    input =>
+      !['confirmed_defect', 'performance_regression'].includes(input.classification) ||
+      input.citations.some(citation => citation.startsWith('repository:')),
+    { path: ['citations'], message: 'A confirmed defect requires repository evidence' },
+  );
 const empty = z.object({}).strict();
 const pullRequestRef = z.object({ ref: z.string(), repo: z.object({ full_name: z.string() }).nullable() });
 const pullRequestRecord = z.object({
@@ -143,14 +149,16 @@ function changeScope(bound: Bound, commit: string): ChangeScope {
   return { repository: githubRepository(app.repository), branch, base: app.branch, commit };
 }
 
-function matchesChangeScope(pr: z.infer<typeof pullRequestRecord>, scope: ChangeScope) {
+function matchesChangeBranch(pr: z.infer<typeof pullRequestRecord>, scope: ChangeScope) {
   return (
-    pr.head.sha === scope.commit &&
     pr.head.repo?.full_name === scope.repository &&
     pr.head.ref === scope.branch &&
     pr.base.repo?.full_name === scope.repository &&
     pr.base.ref === scope.base
   );
+}
+function matchesChangeScope(pr: z.infer<typeof pullRequestRecord>, scope: ChangeScope) {
+  return pr.head.sha === scope.commit && matchesChangeBranch(pr, scope);
 }
 
 export class ObservabilityGovernance {
@@ -226,46 +234,55 @@ export class ObservabilityGovernance {
       throw new Error('Review binding or incident version changed');
     return current;
   }
-  private async evidence(bound: Bound, citation: string, status: string) {
-    await this.store.updateInvestigation(bound.connection, bound.incident.id, bound.incident.version, current => ({
-      value: {
-        incidentId: bound.incident.id,
-        workItemId: bound.card.id,
-        version: bound.incident.version,
-        bindingId: bound.binding.id,
-        classification: 'insufficient_evidence',
-        findings: '',
-        uncertainty: 'Investigation pending',
-        citations: [],
-        recordedAt: new Date().toISOString(),
-        ...(current?.version === bound.incident.version ? current : {}),
-        ...(current?.issue ? { issue: current.issue } : {}),
-        capabilityStatuses: {
-          ...(current?.version === bound.incident.version ? current.capabilityStatuses : {}),
-          [citation]: status,
-        },
-        evidence: {
+  private async evidence(bound: Bound, citation: string, status: string, requestContext?: RequestContext) {
+    await this.store.updateInvestigation(bound.connection, bound.incident.id, bound.incident.version, async current => {
+      // Recheck under the same connection guard used for the evidence write.
+      // Calling bound() here would also read the guarded connection.
+      const runtime = this.context?.runtime;
+      const active = runtime && (await findSessionRunBinding(requestContext, runtime.workItems));
+      if (active?.id !== bound.binding.id) throw new Error('Evidence session binding changed');
+      return {
+        value: {
+          incidentId: bound.incident.id,
+          workItemId: bound.card.id,
+          version: bound.incident.version,
           bindingId: bound.binding.id,
-          citations: [
-            ...new Set([
-              ...(current?.version === bound.incident.version && current?.evidence?.bindingId === bound.binding.id
-                ? current.evidence.citations
-                : []),
-              citation,
-            ]),
-          ].slice(-40),
-          statuses: [
-            ...new Set([
-              ...(current?.version === bound.incident.version && current?.evidence?.bindingId === bound.binding.id
-                ? current.evidence.statuses
-                : []),
-              `${citation}:${status}`,
-            ]),
-          ].slice(-40),
+          classification: 'insufficient_evidence',
+          findings: '',
+          uncertainty: 'Investigation pending',
+          citations: [],
+          recordedAt: new Date().toISOString(),
+          ...(current?.version === bound.incident.version ? current : {}),
+          ...(current?.issue ? { issue: current.issue } : {}),
+          capabilityStatuses: {
+            ...(current?.version === bound.incident.version && current.evidence?.bindingId === bound.binding.id
+              ? current.capabilityStatuses
+              : {}),
+            [citation]: status,
+          },
+          evidence: {
+            bindingId: bound.binding.id,
+            citations: [
+              ...new Set([
+                ...(current?.version === bound.incident.version && current?.evidence?.bindingId === bound.binding.id
+                  ? current.evidence.citations
+                  : []),
+                citation,
+              ]),
+            ].slice(-40),
+            statuses: [
+              ...new Set([
+                ...(current?.version === bound.incident.version && current?.evidence?.bindingId === bound.binding.id
+                  ? current.evidence.statuses
+                  : []),
+                `${citation}:${status}`,
+              ]),
+            ].slice(-40),
+          },
         },
-      },
-      result: undefined,
-    }));
+        result: undefined,
+      };
+    });
   }
   private async toolAllowed(bound: Bound, name: string): Promise<boolean> {
     const stage = bound.card.stages.length === 1 ? bound.card.stages[0] : '';
@@ -1089,7 +1106,7 @@ export class ObservabilityGovernance {
           ['-e', checkoutBoundaryScript, root, bound.incident.application!.path, JSON.stringify(files)],
           root,
         ),
-      ) as { root: string; application: string; files: string[] };
+      ) as { root: string; application: string };
     const run = async (
       command: string,
       args: string[],
@@ -1297,20 +1314,17 @@ export class ObservabilityGovernance {
     let uncertain = false;
     try {
       const active = await this.recheckReviewBinding(reviewer, execution.requestContext);
-      const known = existing && (await this.readPublishedChange(active, scope, existing.url));
-      const closed = known && !known.open;
+      const known = existing && (await this.readPublishedChange(active, scope, existing.url, existing.commit !== head));
       if (!known) {
         await this.changeReviewLease(active, 'reviewPublication', token, Date.now() + reviewLeaseMs);
         // A takeover can reconcile the same approved SHA if the caller loses the response.
         uncertain = true;
       }
       const published = known ? { url: known.url, headSha: head, existing: true } : await create();
-      const url = published?.url;
-      if (
-        typeof url !== 'string' ||
-        !url.startsWith(`https://github.com/${githubRepository(active.incident.application!.repository)}/pull/`)
-      )
-        throw new Error('Change request scope mismatch');
+      if (typeof published?.url !== 'string') throw new Error('Change request scope mismatch');
+      const confirmed = known ?? (await this.readPublishedChange(active, scope, published.url));
+      const { url } = confirmed;
+      const closed = !confirmed.open;
       const latestHead = await this.verifyHead(active, execution);
       const latest = await this.recheckReviewBinding(reviewer, execution.requestContext);
       await this.store.updateInvestigation(latest.connection, latest.incident.id, latest.incident.version, report => {
@@ -1358,9 +1372,10 @@ export class ObservabilityGovernance {
       scope.base !== pending.base
     )
       throw new Error(publicationPending);
-    const confirmed = report.changeRequest
-      ? await this.readPublishedChange(bound, scope, report.changeRequest.url)
-      : await this.findPublishedChange(bound, scope);
+    const existing = report.changeRequest;
+    const confirmed =
+      (existing && (await this.readPublishedChange(bound, scope, existing.url, existing.commit !== scope.commit))) ||
+      (await this.findPublishedChange(bound, scope));
     const reviewer = await this.recheckReviewBinding(bound, requestContext);
     await this.store.updateInvestigation(
       reviewer.connection,
@@ -1415,7 +1430,18 @@ export class ObservabilityGovernance {
     }
     throw new Error('Change request history exceeds the recovery limit');
   }
-  private async readPublishedChange(bound: Bound, scope: ChangeScope, url: string) {
+  private async readPublishedChange(
+    bound: Bound,
+    scope: ChangeScope,
+    url: string,
+  ): Promise<{ url: string; open: boolean }>;
+  private async readPublishedChange(
+    bound: Bound,
+    scope: ChangeScope,
+    url: string,
+    stale: boolean,
+  ): Promise<{ url: string; open: boolean } | undefined>;
+  private async readPublishedChange(bound: Bound, scope: ChangeScope, url: string, stale = false) {
     const app = bound.incident.application!;
     const prefix = 'https://github.com/' + scope.repository + '/pull/';
     const number = url.startsWith(prefix) ? url.slice(prefix.length) : '';
@@ -1423,9 +1449,17 @@ export class ObservabilityGovernance {
     const token = await repositoryAccess(this.context!, this.github, app);
     const response = await githubRequest(token, '/repos/' + scope.repository + '/pulls/' + number);
     const pr = pullRequestRecord.safeParse(response);
-    if (!pr.success || pr.data.html_url !== url || !matchesChangeScope(pr.data, scope))
+    if (!pr.success || pr.data.html_url !== url)
       throw new Error('The change request must match the verified branch, base and commit');
-    return { url, open: pr.data.state === 'open' && !pr.data.merged };
+    const open = pr.data.state === 'open' && !pr.data.merged;
+    if (!matchesChangeScope(pr.data, scope)) {
+      // GitHub reuses the open PR on this branch and base. Wait for the
+      // verified push to appear there. An unrelated or closed older PR
+      // cannot prevent this revision from opening its own change request.
+      if (stale && (!open || !matchesChangeBranch(pr.data, scope))) return;
+      throw new Error('The change request must match the verified branch, base and commit');
+    }
+    return { url, open };
   }
   private async verifyHead(bound: Bound, execution: ToolExecutionContext, requireComparison = false) {
     if (!(await this.buildAuthorized(bound))) throw new Error('Human build authorization required');
@@ -1513,7 +1547,7 @@ export class ObservabilityGovernance {
             kind,
             this.env,
           );
-          await this.evidence(bound, evidence.citation, evidence.status);
+          await this.evidence(bound, evidence.citation, evidence.status, execution?.requestContext);
           const report = kind === 'summary' ? await this.store.investigation(bound.incident.id) : undefined;
           return {
             ...evidence,
@@ -1542,7 +1576,7 @@ export class ObservabilityGovernance {
           const bound = await resolve(execution, 'observability_repository');
           if (!this.context) throw new Error('Runtime unavailable');
           const evidence = await repositoryEvidence(this.context, this.github, bound.incident.application!, path);
-          await this.evidence(bound, evidence.citation, 'available');
+          await this.evidence(bound, evidence.citation, 'available', execution?.requestContext);
           return evidence;
         },
       }),
@@ -1561,11 +1595,6 @@ export class ObservabilityGovernance {
               input.citations.some(citation => !current.evidence!.citations.includes(citation))
             )
               throw new Error('Citations must come from evidence read by this bound session');
-            if (
-              ['confirmed_defect', 'performance_regression'].includes(input.classification) &&
-              !input.citations.some(citation => citation.startsWith('repository:'))
-            )
-              throw new Error('A confirmed defect requires repository evidence');
             return {
               value: {
                 ...current,
@@ -1638,7 +1667,17 @@ export class ObservabilityGovernance {
             files: z.array(z.string().min(1).max(500)).max(50).optional(),
             message: z.string().min(1).max(200).optional(),
           })
-          .strict(),
+          .strict()
+          .refine(
+            input =>
+              (input.operation !== 'read' && input.operation !== 'write') ||
+              (input.path.length > 0 && (input.operation !== 'write' || input.content !== undefined)),
+            'Read and write require a file path, and write requires content',
+          )
+          .refine(
+            input => input.operation !== 'commit' || Boolean(input.files?.length && input.message),
+            'Explicit changed files and commit message required',
+          ),
         execute: async (input, execution) => {
           const bound = await resolve(execution, 'observability_checkout');
           if (bound.card.stages[0] === 'review' && !['read', 'diff', 'changes'].includes(input.operation))
@@ -1678,14 +1717,11 @@ export class ObservabilityGovernance {
             throw new Error('Git could not read the scoped patch');
           }
           if (input.operation === 'commit') {
-            if (!input.files?.length || !input.message)
-              throw new Error('Explicit changed files and commit message required');
-            const files = input.files.map(path => scopedRepositoryPath(app, path));
+            const files = input.files!.map(path => scopedRepositoryPath(app, path));
             await run('git', ['add', '--', ...files], false, input.files);
-            await run('git', ['commit', '-m', input.message, '--', ...files], false, input.files);
+            await run('git', ['commit', '-m', input.message!, '--', ...files], false, input.files);
             return { commit: await run('git', ['rev-parse', 'HEAD']) };
           }
-          if (input.operation === 'write' && input.content === undefined) throw new Error('Write content required');
           const path = scopedRepositoryPath(app, input.path);
           if (!path) throw new Error('File path required');
           await boundary([input.path]);
@@ -1868,10 +1904,17 @@ export class ObservabilityGovernance {
       });
       return await this.completeIssue(bound, issue);
     } catch {
-      await this.store.updateInvestigation(bound.connection, bound.incident.id, 'incident-lifetime', current => {
-        if (!current?.issue) throw new Error('Issue intent unavailable');
-        return { value: { ...current, issue: { ...current.issue, status: 'ambiguous' } }, result: undefined };
-      });
+      const known = await this.store.updateInvestigation(
+        bound.connection,
+        bound.incident.id,
+        'incident-lifetime',
+        current => {
+          if (current?.issue?.marker !== marker) throw new Error('Issue intent unavailable');
+          if (current.issue.status === 'complete') return { value: current, result: current.issue };
+          return { value: { ...current, issue: { ...current.issue, status: 'ambiguous' } }, result: undefined };
+        },
+      );
+      if (known) return known;
       throw new Error('Issue creation result is ambiguous; reconcile before retrying.');
     }
   }

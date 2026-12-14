@@ -13,11 +13,7 @@ export function preserveInputHistoryOrder(list: MessageList) {
     value: {
       ...clear,
       input: {
-        db: () =>
-          clear.input.db().sort((a, b) => {
-            const difference = a.createdAt.getTime() - b.createdAt.getTime();
-            return difference || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-          }),
+        db: () => clear.input.db().sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()),
       },
     },
   });

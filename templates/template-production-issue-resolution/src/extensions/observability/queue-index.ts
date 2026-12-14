@@ -6,11 +6,11 @@ export const issueActionTable = 'observability_issue_actions';
 export const queueIndexTable = 'observability_queue_index';
 export const legacyIndexTableCount = queueTables.length + 1;
 export const indexTables = [...queueTables, bindingTable, issueActionTable];
-export const issueActionIndexVersion = 2;
+export const issueActionIndexVersion = 3;
 export const claimPageSize = 32;
 export type QueueIndex = {
   mode: 'compatibility' | 'reconciling' | 'indexed';
-  version?: typeof issueActionIndexVersion;
+  version?: 2 | typeof issueActionIndexVersion;
   legacyReadersIndexed?: boolean;
   table: number;
   cursor?: string;
@@ -29,7 +29,9 @@ export function issueActionCheckpointComplete(state?: QueueIndex) {
 }
 export async function issueActionsIndexed(ops: FactoryStorageOps, connection: string) {
   const state = (await ops.findOne<{ data: QueueIndex }>(queueIndexTable, { id: connection }))?.data;
-  return state?.mode === 'indexed' && issueActionCheckpointComplete(state);
+  return (
+    state?.mode === 'indexed' && state.complete && state.table === indexTables.length && state.version !== undefined
+  );
 }
 export function indexColumns(table: string, data: unknown): Record<string, unknown> {
   const value = data as Record<string, unknown>;
@@ -39,7 +41,12 @@ export function indexColumns(table: string, data: unknown): Record<string, unkno
       readyAt: Math.max(Number(value.due) || 0, Number(value.leaseUntil) || 0),
     };
   if (table === bindingTable) return { cardId: value.cardId || null };
-  if (table === issueActionTable) return { incident: value.incidentId || null };
+  if (table === issueActionTable)
+    return {
+      incident: value.incidentId || null,
+      runnable: value.status === 'pending',
+      readyAt: Math.max(Number(value.due) || 0, Number(value.leaseUntil) || 0),
+    };
   return {};
 }
 

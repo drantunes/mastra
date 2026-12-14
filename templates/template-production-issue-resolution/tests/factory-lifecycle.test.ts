@@ -80,11 +80,11 @@ async function start(root: string, port: number, configured: NodeJS.ProcessEnv, 
       throw new Error(`Factory startup failed (code=${code}, signal=${signal}): ${output}`);
     }
     try {
-      await fetch(`${base}/api/health`, { signal: AbortSignal.timeout(1000) });
-      return { child, request, output: () => output, base };
-    } catch {
-      await setTimeout(100);
-    }
+      const health = await fetch(`${base}/health`, { signal: AbortSignal.timeout(1000) });
+      if (health.ok) return { child, request, output: () => output, base };
+      await health.body?.cancel();
+    } catch {}
+    await setTimeout(100);
   }
   await stop(child);
   throw new Error(`Factory did not listen: ${output}`);
@@ -92,11 +92,32 @@ async function start(root: string, port: number, configured: NodeJS.ProcessEnv, 
 
 async function restartJourney(t: TestContext, provider: string, configured: NodeJS.ProcessEnv) {
   const root = await mkdtemp(join(tmpdir(), `production-issues-${provider}-`));
-  // The first run uses a project .env just like the one-command setup output.
+  let server: Awaited<ReturnType<typeof start>>;
+  let port: number;
+  const projects = new Set<string>();
+  configured = { ...configured, FACTORY_CREDENTIAL_ENCRYPTION_KEY: undefined };
+  t.after(async () => {
+    try {
+      if (projects.size) {
+        if (!server || server.child.exitCode !== null || server.child.signalCode !== null)
+          server = await start(root, port, configured);
+        const cleanup = await Promise.allSettled(
+          [...projects].map(id => server.request(`/web/factory/projects/${id}`, 'DELETE')),
+        );
+        const errors = cleanup.filter(result => result.status === 'rejected').map(result => result.reason);
+        if (errors.length) throw new AggregateError(errors, 'Managed test projects could not be removed');
+      }
+    } finally {
+      try {
+        await stop(server?.child);
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    }
+  });
   await writeFile(join(root, '.env'), `FACTORY_CREDENTIAL_ENCRYPTION_KEY=${testKey}\n`);
-  const port = await freePort();
-  let server = await start(root, port, configured);
-  t.after(() => stop(server.child));
+  port = await freePort();
+  server = await start(root, port, configured);
   const credential = 'sk-test-local-operator-only';
   if (provider === 'local') {
     const identity = await server.request('/auth/me');
@@ -149,7 +170,9 @@ async function restartJourney(t: TestContext, provider: string, configured: Node
   }
   const name = `Checkout incident ${randomUUID()}`;
   const { project } = await server.request('/web/factory/projects', 'POST', { name });
+  projects.add(project.id);
   const { project: other } = await server.request('/web/factory/projects', 'POST', { name: `Other ${randomUUID()}` });
+  projects.add(other.id);
   assert.equal(project.name, name);
   assert.equal(project.orgId, 'local');
   const operator = {
@@ -188,7 +211,9 @@ async function restartJourney(t: TestContext, provider: string, configured: Node
   assert.equal((await server.request(`/web/factory/projects/${project.id}`)).project.id, project.id);
   assert.deepEqual(await server.request(`/web/factory/projects/${project.id}/boards/observability`), board);
   await server.request(`/web/factory/projects/${other.id}`, 'DELETE');
+  projects.delete(other.id);
   await server.request(`/web/factory/projects/${project.id}`, 'DELETE');
+  projects.delete(project.id);
   await stop(server.child);
   if (provider === 'local') {
     const databaseFiles = (await readdir(root)).filter(name => name.startsWith('mastra.db'));
@@ -243,7 +268,7 @@ test('managed_factory_storage_survives_restart', { timeout: 360_000 }, async t =
   }
 });
 
-test('managed_configuration_fails_without_local_fallback', { timeout: 120_000 }, async () => {
+test('managed_configuration_fails_without_local_fallback', { timeout: 120_000 }, async t => {
   const secret = 'credential-must-never-appear';
   const cases = [
     { MASTRA_ENVIRONMENT_ID: 'hosted' },
@@ -263,6 +288,7 @@ test('managed_configuration_fails_without_local_fallback', { timeout: 120_000 },
   ];
   for (const configured of cases) {
     const root = await mkdtemp(join(tmpdir(), 'production-issues-invalid-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
     const child = spawn(executable, [entry], { cwd: root, env: environment(root, 4111, configured), stdio: 'pipe' });
     let output = '';
     child.stdout!.on('data', chunk => (output += chunk));
@@ -409,7 +435,7 @@ test('hosted_github_app_uses_stable_environment_configuration', { timeout: 120_0
   await stop(changedKey.child);
 
   const restarted = await boot(configured);
-  const invalidState = state.slice(0, -1) + (state.endsWith('A') ? 'B' : 'A');
+  const invalidState = (state.startsWith('A') ? 'B' : 'A') + state.slice(1);
   assert.equal(
     await githubRedirect(restarted.base, callback('invalid-state', invalidState), operatorHeaders),
     '/?github=error',
@@ -491,11 +517,27 @@ test('github_app_configuration_preserves_existing_boot_modes', { timeout: 120_00
   assert.equal((await status.json()).diagnostics.stateSecretConfigured, true);
   await stop(explicit.child);
 
-  const local = await boot({ FACTORY_PUBLIC_URL: publicOrigin });
+  const local = await boot({ ...githubApp, FACTORY_PUBLIC_URL: publicOrigin });
   const identity = await local.request('/auth/me');
   assert.equal(identity.authenticated, true);
   const foreignOrigin = await fetch(`${local.base}/web/factory/projects`, { headers: { Origin: publicOrigin } });
   assert.ok([401, 403].includes(foreignOrigin.status), 'Local operator access must stay bound to the loopback origin');
+  const navigation = { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'document' };
+  const denied = await fetch(`${local.base}/web/factory/projects`, { headers: navigation });
+  assert.ok([401, 403].includes(denied.status));
+  const auth = new URL(await githubRedirect(local.base, connectPath, {}));
+  const state = auth.searchParams.get('state');
+  assert.ok(state);
+  const query = new URLSearchParams({ code: 'valid-code', state });
+  const result = await new Promise<{ status?: number; location?: string }>((resolve, reject) => {
+    const callback = httpRequest(local.base + callbackPath + '?' + query, { headers: navigation }, response => {
+      response.resume();
+      resolve({ status: response.statusCode, location: response.headers.location });
+    });
+    callback.on('error', reject);
+    callback.end();
+  });
+  assert.deepEqual(result, { status: 302, location: '/?github=connected' });
   await stop(local.child);
 
   const platform = await boot({

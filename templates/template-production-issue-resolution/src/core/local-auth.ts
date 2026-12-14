@@ -5,7 +5,7 @@ type AuthRequest = Parameters<IMastraAuthProvider['authenticateToken']>[1];
 const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
 /** Single-user identity for a server bound to one exact loopback origin. */
-export function localOperatorAuth(origin: string): IMastraAuthProvider {
+export function localOperatorAuth(origin: string, githubCallback = false): IMastraAuthProvider {
   const expected = new URL(origin);
   if (!['127.0.0.1', '[::1]', 'localhost'].includes(expected.hostname)) {
     throw new Error('Local operator identity requires a loopback origin.');
@@ -19,7 +19,17 @@ export function localOperatorAuth(origin: string): IMastraAuthProvider {
     if (suppliedOrigin && suppliedOrigin !== expected.origin) return false;
     if (!READ_METHODS.has(request.method) && suppliedOrigin !== expected.origin) return false;
     const site = request.headers.get('sec-fetch-site');
-    return !site || site === 'same-origin' || site === 'none';
+    if (!site || site === 'same-origin' || site === 'none') return true;
+    // Factory checks the signed OAuth state against this local operator before
+    // exchanging the code. Keep all other routes on the exact-origin policy.
+    return (
+      githubCallback &&
+      request.method === 'GET' &&
+      url.pathname === '/auth/github/callback' &&
+      request.headers.get('sec-fetch-mode') === 'navigate' &&
+      request.headers.get('sec-fetch-dest') === 'document' &&
+      Boolean(url.searchParams.get('state'))
+    );
   }
   return {
     name: 'local-operator',

@@ -3,12 +3,12 @@ import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, writeFile, cp, rm, mkdir, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { parseEnv } from 'node:util';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { selectStorageConfiguration } from '../src/core/storage.ts';
 
 const temporary = await mkdtemp(join(tmpdir(), 'production-issues-unit-'));
+after(() => rm(temporary, { recursive: true, force: true }));
 process.env.MASTRA_APP_DATA_DIR = temporary;
 const { factoryConfiguration, projectScope, sandboxEnvironment, serverAddress } =
   await import('../src/configs/factory.ts');
@@ -22,7 +22,7 @@ function node(args: string[], cwd: string, env: NodeJS.ProcessEnv = process.env)
     child.stdout.on('data', chunk => (output += chunk));
     child.stderr.on('data', chunk => (output += chunk));
     child.on('error', reject);
-    child.on('exit', code => (code === 0 ? resolve() : reject(new Error(output))));
+    child.on('close', code => (code === 0 ? resolve() : reject(new Error(output))));
   });
 }
 
@@ -61,6 +61,8 @@ test('managed and invalid connection settings fail before a database opens witho
     { DATABASE_PROVIDER: 'postgres', DATABASE_URL: 'postgres://private-marker@host:999999/issues' },
     { DATABASE_PROVIDER: 'turso', ...turso, TURSO_DATABASE_URL: 'libsql://example.turso.io?authToken=private-marker' },
     { DATABASE_PROVIDER: 'turso', ...turso, TURSO_DATABASE_URL: 'file:/private-marker.db' },
+    { DATABASE_PROVIDER: 'turso', ...turso, TURSO_DATABASE_URL: 'http://example.turso.io' },
+    { DATABASE_PROVIDER: 'turso', ...turso, TURSO_DATABASE_URL: 'libsql://example.turso.io?tls=0' },
     { DATABASE_PROVIDER: 'local', MASTRA_STORAGE_URL: 'file::memory:' },
     { DATABASE_PROVIDER: 'local', MASTRA_STORAGE_URL: 'file:/private-marker.db?mode=memory' },
   ];
@@ -93,6 +95,7 @@ test('local server configuration rejects non-loopback exposure and sandbox crede
     { HOME: '/home/operator' },
   );
   assert.throws(() => projectScope({ FACTORY_PROJECT_ID: 'project' }), /together/);
+  assert.throws(() => projectScope({ FACTORY_PROJECT_ID: 'project', FACTORY_ORG_ID: 'acme' }), /FACTORY_ORG_ID=local/);
   assert.throws(() => factoryConfiguration({} as never, {}), /ENCRYPTION_KEY/);
 });
 
@@ -122,7 +125,9 @@ test('repeated and concurrent setup repairs scaffold keys while preserving all e
 test('environment is loaded from project root without replacing injected deployment values', async () => {
   const root = await mkdtemp(join(temporary, 'environment-'));
   await writeFile(join(root, '.env'), 'F1_ENVIRONMENT_PROBE=from-file\nF1_INJECTED_PROBE=from-file\n');
-  const module = fileURLToPath(new URL('../src/core/environment.ts', import.meta.url));
+  const module = new URL('../src/core/environment.ts', import.meta.url).href;
+  const env: NodeJS.ProcessEnv = { ...process.env, MASTRA_PROJECT_ROOT: root, F1_INJECTED_PROBE: 'from-host' };
+  delete env.F1_ENVIRONMENT_PROBE;
   await node(
     [
       '--input-type=module',
@@ -130,7 +135,7 @@ test('environment is loaded from project root without replacing injected deploym
       `import assert from 'node:assert/strict'; import { loadProjectEnvironment } from ${JSON.stringify(module)}; loadProjectEnvironment(); assert.equal(process.env.F1_ENVIRONMENT_PROBE, 'from-file'); assert.equal(process.env.F1_INJECTED_PROBE, 'from-host');`,
     ],
     temporary,
-    { ...process.env, MASTRA_PROJECT_ROOT: root, F1_INJECTED_PROBE: 'from-host' },
+    env,
   );
 });
 

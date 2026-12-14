@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
@@ -123,9 +124,13 @@ for (const backend of ['libsql', 'postgres'] as const)
       const legacy = await app.operator('/observability/connections/generic?format=legacy');
       assert.equal(legacy.incidents[0].id, page.rows[0].id);
       const address = app.base + summary.detail.split('/collections/')[0];
-      const capture = execFileSync(process.execPath, ['scripts/observability-diagnostics.mjs', address, 'incidents'], {
-        encoding: 'utf8',
-      });
+      const capture = execFileSync(
+        process.execPath,
+        [fileURLToPath(new URL('../scripts/observability-diagnostics.mjs', import.meta.url)), address, 'incidents'],
+        {
+          encoding: 'utf8',
+        },
+      );
       assert.equal(JSON.parse(capture.trim()).id, page.rows[0].id);
     });
     await t.test('invalid_deliveries_leave_no_state', async () => {
@@ -290,7 +295,13 @@ for (const backend of ['libsql', 'postgres'] as const)
         model.setModelError(primary);
       }
     });
-    await t.test('pretriage_retries_without_premature_or_stale_handoff', async () => {
+    await t.test('pretriage_retries_without_premature_or_stale_handoff', async subtest => {
+      subtest.after(() => {
+        model.setInvalid(false);
+        model.setTimeout(false);
+        model.setHold(false);
+        model.release();
+      });
       model.setInvalid(true);
       await send('retry', 'invalid-output');
       await until(

@@ -5,7 +5,7 @@ import type { IntegrationContext } from '@mastra/factory';
 import type { Connection, ObservabilityConfiguration } from '../../core/observability.ts';
 import { ProviderReadError, type ProviderAdapter, type IssueState } from './contracts.ts';
 import { identity, configurationIdentity, IntakeStorage, tables, type Incident } from './storage.ts';
-import { issueActionsIndexed } from './queue-index.ts';
+import { claimPageSize, issueActionCheckpointComplete, issueActionsIndexed, type QueueIndex } from './queue-index.ts';
 
 export type DispositionMember = { incidentId: string; cardId: string; version: number };
 export type FinalDisposition = {
@@ -79,7 +79,7 @@ export async function observeIssueActions(
   provider: string,
   signal: Incident['signal'],
   statusOnly: boolean,
-  newEvent: boolean,
+  newOccurrence: boolean,
 ) {
   const rows = await incidentIssueActions(ops, connection, incidentId);
   let confirmation = false;
@@ -106,11 +106,7 @@ export async function observeIssueActions(
         issueCount === expectedCount);
     if (
       (signal.status === 'open' &&
-        (later ||
-          (order === 0 &&
-            !sameSnapshot &&
-            signal.occurrenceId !== baseline.occurrenceId &&
-            (signal.countMode === 'snapshot' || newEvent)))) ||
+        (later || (order === 0 && !sameSnapshot && signal.occurrenceId !== baseline.occurrenceId && newOccurrence))) ||
       (requestedStatus && action.status === 'pending' && action.writeBaselineIssueCount !== undefined && later)
     ) {
       action.status = 'retired';
@@ -193,10 +189,7 @@ export class ReconciliationWorker extends MastraWorker {
   async tick() {
     for (const connection of this.config.connections) {
       if (!(await this.store.connectionActive(connection))) continue;
-      const rows = await this.store.storage.ops.findMany<Row<IssueAction>>(tables.issueActions, {
-        connection: connection.id,
-      });
-      for (const row of rows) {
+      for await (const row of this.dueActions(connection.id)) {
         if (row.data.status !== 'pending' || Math.max(row.data.due, row.data.leaseUntil) > Date.now()) continue;
         const decision = await disposition(this.store, row.data.decisionId);
         if (!decision) continue;
@@ -239,6 +232,51 @@ export class ReconciliationWorker extends MastraWorker {
       }
     }
   }
+  private async *dueActions(connection: string) {
+    // Check the reader version and page together so rollback and activation
+    // cannot change visibility between the checkpoint and the selection.
+    let cursor: string | undefined;
+    let indexedCursor: [number, string] | undefined;
+    const now = Date.now();
+    for (;;) {
+      const page: { indexed: boolean; rows: (Row<IssueAction> & { readyAt: number })[] } = await this.store.transaction(
+        connection,
+        async ops => {
+          const state = (await ops.findOne<Row<QueueIndex>>(tables.queueIndex, { id: connection }))?.data;
+          const indexed = state?.mode === 'indexed' && issueActionCheckpointComplete(state);
+          const rows = await ops.findMany<Row<IssueAction> & { readyAt: number }>(
+            tables.issueActions,
+            indexed ? { connection, runnable: true } : { connection },
+            indexed
+              ? {
+                  orderBy: [
+                    ['readyAt', 'asc'],
+                    ['id', 'asc'],
+                  ],
+                  limit: claimPageSize,
+                  ...(indexedCursor ? { cursor: { values: indexedCursor } } : {}),
+                }
+              : { orderBy: [['id', 'asc']], limit: claimPageSize, ...(cursor ? { cursor: { values: [cursor] } } : {}) },
+          );
+          return { indexed, rows };
+        },
+      );
+      if (page.indexed) {
+        for (const row of page.rows) {
+          if (row.readyAt > now) return;
+          yield row;
+        }
+        const last = page.rows.at(-1);
+        if (last) indexedCursor = [last.readyAt, last.id];
+        cursor = undefined;
+      } else {
+        yield* page.rows;
+        cursor = page.rows.at(-1)?.id;
+        indexedCursor = undefined;
+      }
+      if (page.rows.length < claimPageSize) return;
+    }
+  }
   private async reconcile(connection: Connection, id: string, token: string) {
     let action = (await this.store.storage.ops.findOne<Row<IssueAction>>(tables.issueActions, { id }))?.data;
     if (!action || action.token !== token || action.status !== 'pending') return;
@@ -271,10 +309,14 @@ export class ReconciliationWorker extends MastraWorker {
       const all = await this.store.transaction(connection.id, ops =>
         incidentIssueActions(ops, connection.id, action!.incidentId),
       );
+      const original = await disposition(this.store, action!.decisionId);
+      if (!original) return false;
       for (const row of all) {
-        if (row.id === id || row.data.history[0]!.at < action!.history[0]!.at) continue;
+        if (row.id === id) continue;
         const newer = await disposition(this.store, row.data.decisionId);
-        if (!newer) continue;
+        // Both decisions belong to this card; native accepted revision orders
+        // decisions even when their timestamps are identical.
+        if (!newer || newer.cardId !== original.cardId || newer.revision <= original.revision) continue;
         const accepted = await this.context.runtime?.workItems.getTransitionResultByIngress(
           newer.orgId,
           newer.factoryProjectId,
@@ -364,9 +406,23 @@ export class ReconciliationWorker extends MastraWorker {
       )
         return save('blocked', 'Issue-wide baseline unavailable; fresh observation required');
       if (!(await current(action.observed.count))) return;
-      writing = true;
-      await adapter.updateIssue(request(), { status: action.requested, archivePolicy: policy.archivePolicy });
-      writing = false;
+      // Persist the reservation first, then hold the connection guard while
+      // dispatching. A committed pause or configuration change fences the write.
+      let dispatch: Promise<void> | undefined;
+      const dispatched = await this.store.transaction(connection.id, async (ops, guard) => {
+        if (guard.paused || guard.configuration !== configurationIdentity(connection)) return false;
+        const latest = (await ops.findOne<Row<IssueAction>>(tables.issueActions, { id }))?.data;
+        if (!latest || latest.token !== token || latest.status !== 'pending' || !latest.writeStartedAt) return false;
+        const incident = (await ops.findOne<Row<Incident>>(tables.incidents, { id: latest.incidentId }))?.data;
+        if (!actionCurrent(incident, latest)) return false;
+        writing = true;
+        dispatch ??= adapter.updateIssue!(request(), { status: latest.requested, archivePolicy: policy.archivePolicy });
+        await dispatch;
+        writing = false;
+        return true;
+      });
+      if (!dispatched && !dispatch)
+        return save('pending', 'Provider dispatch deferred by connection or incident change', Date.now() + 1000, true);
       action.observed = await adapter.readIssue(request());
       if (later(action.observed)) return save('retired', 'Provider has a later recurrence');
       if (matches(action.observed)) return save('confirmed', 'Provider write and readback confirmed');

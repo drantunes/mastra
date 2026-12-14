@@ -56,6 +56,7 @@ export function unitCapture(): Capture {
   performance.kind = 'performance';
   performance.measurement = {
     current: 188.97,
+    operation: 'demo.latency',
     unit: 'ms',
     workload: 6,
     observedAt: performance.observedAt,
@@ -181,6 +182,13 @@ export function unitCapture(): Capture {
       restoredFromRevision: baseline,
       repairedRevision: repaired,
       replayRevision: 'c'.repeat(40),
+      faultRegion: {
+        path: 'src/scenarios/error.mjs',
+        baselineSha256: 'a'.repeat(64),
+        repairedSha256: 'b'.repeat(64),
+        replaySha256: 'a'.repeat(64),
+        evidence,
+      },
       observedAt: '2026-12-10T12:40:00Z',
       provider: error.provider,
       connection: error.connection,

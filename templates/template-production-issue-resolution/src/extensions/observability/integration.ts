@@ -5,7 +5,7 @@ import type { FactoryIntegration, IntegrationContext } from '@mastra/factory';
 import type { ObservabilityConfiguration } from '../../core/observability.ts';
 import { safeSignal, type ProviderAdapter } from './contracts.ts';
 import { providerRegistry } from './providers/index.ts';
-import { IntakeStorage } from './storage.ts';
+import { IntakeStorage, QueueMigrationConflict } from './storage.ts';
 import { PollingWorker } from './polling.ts';
 import { createPretriageAgent, PretriageWorker } from './pretriage.ts';
 import { ObservabilityGovernance } from './governance.ts';
@@ -224,19 +224,26 @@ export class ObservabilityIntegration implements FactoryIntegration {
             return c.json({ error: 'Forbidden' }, 403);
           const action = z.enum(['backfill', 'reconcile', 'activate', 'rollback']).safeParse(c.req.param('action'));
           if (!action.success) return c.json({ error: 'Unknown migration action' }, 404);
+          let input;
           try {
-            const input = z
+            input = z
               .object({
                 limit: z.number().int().min(1).max(250).default(100),
                 writersMaintained: z.boolean().default(false),
               })
               .strict()
               .parse(JSON.parse((await readBounded(c.req.raw)).toString('utf8') || '{}'));
+          } catch (error) {
+            if (error instanceof BodyLimitError) return c.json({ error: 'Request body too large' }, 413);
+            return c.json({ error: 'Invalid migration request' }, 400);
+          }
+          try {
             return c.json(
               await this.store.queueMigration(connection.id, action.data, input.limit, input.writersMaintained),
             );
-          } catch {
-            return c.json({ error: 'Migration rejected; reconcile after retiring old writers before activation' }, 409);
+          } catch (error) {
+            if (error instanceof QueueMigrationConflict) return c.json({ error: error.message }, 409);
+            return c.json({ error: 'Storage unavailable' }, 503);
           }
         },
       }),
@@ -249,8 +256,9 @@ export class ObservabilityIntegration implements FactoryIntegration {
           const user = z.object({ id: z.string().min(1) }).parse(await ctx.auth.ensureUser(c as never));
           if (!(await ctx.auth.isOrganizationAdmin(c as never, connection.orgId)))
             return c.json({ error: 'Forbidden' }, 403);
+          let input;
           try {
-            const input = z
+            input = z
               .object({
                 factoryProjectId: z.string().min(1),
                 workItemId: z.string().min(1),
@@ -273,6 +281,11 @@ export class ObservabilityIntegration implements FactoryIntegration {
               })
               .strict()
               .parse(JSON.parse((await readBounded(c.req.raw)).toString('utf8')));
+          } catch (error) {
+            if (error instanceof BodyLimitError) return c.json({ error: 'Request body too large' }, 413);
+            return c.json({ error: 'Invalid final disposition request' }, 400);
+          }
+          try {
             const card = await ctx.runtime?.workItems.getForProject(
               connection.orgId,
               input.factoryProjectId,

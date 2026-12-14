@@ -34,7 +34,7 @@ export async function mappedComparisonTarget(app: Application, run: Run, access:
 async function localMergeBase(reference: string, head: string, run: Run) {
   let ancestors: string[] = [];
   try {
-    ancestors = (await run('git', ['merge-base', '--all', reference, head])).split('\n');
+    ancestors = (await run('git', ['merge-base', '--all', reference, head])).trim().split('\n');
   } catch {
     // Local history may be absent or disjoint. Check for complete history below.
   }
@@ -126,7 +126,8 @@ export async function publishedPatch(
     const previous = typeof file.previous_filename === 'string' && visible(app, file.previous_filename);
     if (!current && !previous) continue;
     const name = current ? file.filename : file.previous_filename;
-    if (selected && name !== selected && !name.startsWith(selected + '/')) continue;
+    const inside = (candidate: string) => candidate === selected || candidate.startsWith(selected + '/');
+    if (selected && !(current && inside(file.filename)) && !(previous && inside(file.previous_filename))) continue;
     const crossesBoundary = file.previous_filename && (!current || !previous);
     if (operation === 'changes') {
       parts.push((crossesBoundary ? (current ? 'added' : 'removed') : file.status) + '\t' + name);

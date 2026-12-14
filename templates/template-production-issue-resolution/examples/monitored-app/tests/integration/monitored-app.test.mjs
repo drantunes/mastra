@@ -33,6 +33,7 @@ async function savedItem(app) {
     ).status,
     200,
   );
+  assert.equal((await request(app, `/api/items/${created.body.item.id}`, { method: 'PATCH', body: null })).status, 400);
   return { ...created.body.item, purchased: true };
 }
 
@@ -86,7 +87,11 @@ test('demo_scenarios_emit_distinguishable_observations', { timeout: 240000 }, as
     );
   }
   assert.equal(
-    receiver.items.filter(item => item.payload.tags?.scenario).length,
+    receiver.items.filter(
+      item =>
+        item.payload.tags?.scenario ||
+        (item.type === 'span' && item.payload.items?.some(span => span.attributes?.['demo.scenario'] !== undefined)),
+    ).length,
     0,
     'Disabled, ordinary and unauthenticated traffic must emit no scenario observation',
   );

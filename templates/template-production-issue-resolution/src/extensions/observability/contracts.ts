@@ -84,6 +84,7 @@ export const signalSchema = z.object({
 export type Signal = z.infer<typeof signalSchema>;
 export type EvidenceResult = { status: 'unsupported' | 'unavailable' | 'denied' | 'expired' | 'empty'; reason: string };
 export type PollRequest = {
+  deadline?: number;
   origin: string;
   organization: string;
   token: string;

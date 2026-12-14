@@ -1,5 +1,5 @@
-import { MessageList } from '@mastra/core/agent';
 import './investigation-environment.ts';
+import { MessageList } from '@mastra/core/agent';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHmac, randomUUID } from 'node:crypto';
@@ -48,7 +48,49 @@ import { json } from './sentry-server.ts';
 const require = createRequire(import.meta.url);
 // This is the already-installed HTTP transport, not a substitute for fetch.
 const { Agent, getGlobalDispatcher, setGlobalDispatcher } = require('undici');
+type Dispatch = (options: any, handler: any) => boolean;
+const wireDispatchers: Dispatch[] = [];
+let baseDispatcher: ReturnType<typeof getGlobalDispatcher>;
+
 export type WireRequest = { url: URL; method: string; body: any; authorization: string; response: ServerResponse };
+const fixtureCommit = 'a'.repeat(40);
+const fixtureTree = 'b'.repeat(40);
+export const fixtureBlob = 'c'.repeat(40);
+const repositoryEndpoint = '/repos/example/checkout';
+export function isRepositoryObject(path: string) {
+  return path.startsWith(repositoryEndpoint + '/git/');
+}
+export function repositoryResponse(request: WireRequest, commit = fixtureCommit) {
+  assert.equal(request.authorization, 'Bearer fixture-installation-token');
+  switch (request.url.pathname) {
+    case repositoryEndpoint + '/git/ref/heads/main':
+      return json(request.response, { ref: 'refs/heads/main', object: { type: 'commit', sha: commit } });
+    case repositoryEndpoint + '/git/commits/' + commit:
+      return json(request.response, { sha: commit, tree: { sha: fixtureTree } });
+    case repositoryEndpoint + '/git/trees/' + fixtureTree:
+      return json(request.response, {
+        sha: fixtureTree,
+        truncated: false,
+        tree: [
+          { path: 'checkout.cjs', type: 'blob', mode: '100644', sha: fixtureBlob },
+          { path: 'secrets', type: 'blob', mode: '100644', sha: fixtureBlob },
+          { path: 'linked.cjs', type: 'blob', mode: '120000', sha: fixtureBlob },
+        ],
+      });
+    case repositoryEndpoint + '/git/blobs/' + fixtureBlob: {
+      const content = Buffer.from('module.exports = quantity => quantity > 1;');
+      return json(request.response, {
+        sha: fixtureBlob,
+        encoding: 'base64',
+        size: content.length,
+        content: content.toString('base64'),
+      });
+    }
+    default:
+      assert.fail(`Unexpected repository endpoint: ${request.url.pathname}`);
+  }
+}
+
 export function investigationModel(request: WireRequest) {
   const body = request.body;
   const messages = body.messages;
@@ -153,7 +195,6 @@ export async function investigationWire(options: { modelOnly?: boolean; pretriag
   await once(server, 'listening');
   const address = server.address();
   assert.ok(address && typeof address === 'object');
-  const previous = getGlobalDispatcher();
   const certificate = await readFile(ca);
   // The connector cannot use an origin's host/port: its only TCP destination
   // is this fixture's literal loopback address and allocated port.
@@ -168,25 +209,33 @@ export async function investigationWire(options: { modelOnly?: boolean; pretriag
   // scripted Factory model has a literal loopback URL, never a public origin.
   const modelOnly = options.modelOnly === true;
   const pretriageOrigin = options.pretriageEndpoint && new URL(options.pretriageEndpoint).origin;
-  setGlobalDispatcher({
-    dispatch(options: any, handler: any) {
-      const origin = new URL(String(options.origin));
-      if (
-        origin.origin === `http://127.0.0.1:${modelAddress.port}` ||
-        (origin.hostname === '127.0.0.1' && origin.origin === pretriageOrigin)
-      )
-        return previous.dispatch(options, handler);
-      if (
-        !modelOnly &&
-        ['https://de.sentry.io', 'https://api.github.com', 'https://monitor.example.test'].includes(origin.origin)
-      )
-        return agent.dispatch(options, handler);
-      handler.onError(new Error(`Network destination outside local fixtures: ${origin.origin}`));
-      return false;
-    },
-    close: () => Promise.resolve(),
-    destroy: () => Promise.resolve(),
-  });
+  const dispatch: Dispatch = (options, handler) => {
+    const origin = new URL(String(options.origin));
+    if (
+      origin.origin === `http://127.0.0.1:${modelAddress.port}` ||
+      (origin.hostname === '127.0.0.1' && origin.origin === pretriageOrigin)
+    )
+      return baseDispatcher.dispatch(options, handler);
+    if (
+      !modelOnly &&
+      ['https://de.sentry.io', 'https://api.github.com', 'https://monitor.example.test'].includes(origin.origin)
+    )
+      return agent.dispatch(options, handler);
+    return false;
+  };
+  if (!wireDispatchers.length) {
+    baseDispatcher = getGlobalDispatcher();
+    setGlobalDispatcher({
+      dispatch(options: any, handler: any) {
+        for (const route of wireDispatchers.toReversed()) if (route(options, handler)) return true;
+        handler.onError(new Error(`Network destination outside local fixtures: ${options.origin}`));
+        return false;
+      },
+      close: () => Promise.resolve(),
+      destroy: () => Promise.resolve(),
+    });
+  }
+  wireDispatchers.push(dispatch);
   return {
     modelEndpoint: `http://127.0.0.1:${modelAddress.port}/v1`,
     requests,
@@ -194,8 +243,11 @@ export async function investigationWire(options: { modelOnly?: boolean; pretriag
       handler = fn;
     },
     async close() {
-      setGlobalDispatcher(previous);
-      await agent.close();
+      const index = wireDispatchers.indexOf(dispatch);
+      if (index < 0) return;
+      wireDispatchers.splice(index, 1);
+      if (!wireDispatchers.length) setGlobalDispatcher(baseDispatcher);
+      await agent.destroy();
       server.closeAllConnections();
       model.closeAllConnections();
       await Promise.all([
@@ -309,6 +361,7 @@ export async function investigationRuntime(
     path: '.',
     language: 'TypeScript',
     applicationType: 'web',
+    verificationCommands: [{ command: 'node', args: ['--test', 'regression.test.cjs'] }],
     ...(options.customBoard ? { board: 'operator-observability' } : {}),
   };
   const configured = await loadObservabilityConfiguration(env, {
@@ -325,7 +378,6 @@ export async function investigationRuntime(
             ...base,
             remediation,
             issueCreationAuthorized: remediation === 'issue-driven',
-            verificationCommands: [{ command: 'node', args: ['--test', 'regression.test.cjs'] }],
           },
           ...(options.alternateRoute && remediation === 'direct'
             ? [{ ...base, service: 'billing', repository: 'example/billing', remediation }]
@@ -481,9 +533,16 @@ export async function investigationRuntime(
             response => {
               const chunks: Buffer[] = [];
               response.on('data', chunk => chunks.push(chunk));
-              response.on('end', () =>
-                resolve({ status: response.statusCode!, body: JSON.parse(Buffer.concat(chunks).toString()) }),
-              );
+              response.on('error', reject);
+              response.on('end', () => {
+                try {
+                  resolve({ status: response.statusCode!, body: JSON.parse(Buffer.concat(chunks).toString()) });
+                } catch (error) {
+                  reject(
+                    new Error(`Webhook returned a non-JSON response (HTTP ${response.statusCode})`, { cause: error }),
+                  );
+                }
+              });
             },
           );
           request.on('error', reject);
@@ -626,21 +685,24 @@ export async function investigationRuntime(
     };
   }
   const fixtureProvider = `fixture-${randomUUID()}`;
-  let initialized = false;
+  let initialization: Promise<void> | undefined;
+  let providerCreated = false;
   async function startDispatcher(endpoint: string) {
-    if (!initialized) {
-      initialized = true;
-      await storage.getDomain<CustomProvidersStorage>('custom-providers').create({
-        owner: { orgId: 'local' },
-        createdBy: 'local',
-        input: {
-          providerId: fixtureProvider,
-          name: fixtureProvider,
-          url: endpoint,
-          apiKey: 'fixture-model-only',
-          models: ['model'],
-        },
-      });
+    initialization ??= (async () => {
+      if (!providerCreated) {
+        await storage.getDomain<CustomProvidersStorage>('custom-providers').create({
+          owner: { orgId: 'local' },
+          createdBy: 'local',
+          input: {
+            providerId: fixtureProvider,
+            name: fixtureProvider,
+            url: endpoint,
+            apiKey: 'fixture-model-only',
+            models: ['model'],
+          },
+        });
+        providerCreated = true;
+      }
       await ctx.storage.projects.update({
         orgId: 'local',
         id: project.id,
@@ -652,7 +714,11 @@ export async function investigationRuntime(
         patch: { observationThreshold: 1000000, reflectionThreshold: 1000000 },
       });
       await factory.finalize();
-    }
+    })().catch(error => {
+      initialization = undefined;
+      throw error;
+    });
+    return initialization;
   }
   async function approveRuns() {
     for (const decision of await ctx.runtime!.workItems.listDeferredDecisions('local', project.id, {

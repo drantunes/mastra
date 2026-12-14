@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { resolve } from 'node:path';
 import { createFactorySecretEncryption, LocalFactorySandbox } from '@mastra/factory';
 import type { MastraFactoryConfig, StoredBoardScope } from '@mastra/factory';
@@ -44,6 +45,7 @@ export function projectScope(env: NodeJS.ProcessEnv): StoredBoardScope | undefin
   const factoryProjectId = env.FACTORY_PROJECT_ID?.trim();
   if (!orgId && !factoryProjectId) return undefined;
   if (!orgId || !factoryProjectId) throw new Error('Set FACTORY_ORG_ID and FACTORY_PROJECT_ID together.');
+  if (!isHostedExecution(env) && orgId !== 'local') throw new Error('Local Factory requires FACTORY_ORG_ID=local.');
   return { orgId, factoryProjectId };
 }
 
@@ -89,14 +91,19 @@ export function factoryConfiguration(
     );
   }
   const managed = isHostedExecution(env);
+  const encryptionKey = Buffer.from(key, 'base64');
+  const githubCallback = Boolean(dedicatedGithubAppId(env));
   serverAddress(env);
   return {
     storage,
-    secretEncryption: createFactorySecretEncryption({ primary: { id: 'v1', key: Buffer.from(key, 'base64') } }),
+    secretEncryption: createFactorySecretEncryption({ primary: { id: 'v1', key: encryptionKey } }),
     ...(managed
       ? hostedGithubApp
       : {
-          auth: localOperatorAuth(localOrigin(env)),
+          auth: localOperatorAuth(localOrigin(env), githubCallback),
+          ...(githubCallback && {
+            stateSecret: createHmac('sha256', encryptionKey).update('local Factory GitHub OAuth state').digest('hex'),
+          }),
           allowedOrigins: [localOrigin(env)],
           sandbox: new LocalFactorySandbox({
             root: resolve(env.MASTRA_PROJECT_ROOT || process.cwd(), '.mastra/sandboxes'),

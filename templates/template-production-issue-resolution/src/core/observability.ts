@@ -38,7 +38,11 @@ const applicationSchema = z
       .max(10)
       .optional(),
   })
-  .strict();
+  .strict()
+  .refine(app => app.remediation !== 'direct' || Boolean(app.verificationCommands?.length), {
+    path: ['verificationCommands'],
+    message: 'Direct remediation requires at least one verification command',
+  });
 const policySchema = z
   .object({
     environments: z.array(identifier).max(50).default(['production']),

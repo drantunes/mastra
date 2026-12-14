@@ -4,7 +4,20 @@ import { signalSchema, safeSignal } from '../contracts.ts';
 import type { ProviderAdapter } from '../contracts.ts';
 import { equal } from './utils/signatures.ts';
 
-const genericEnvelope = z.object({ installation: z.string().min(1).max(200), signal: signalSchema });
+const rawIdentifier = z.string().refine(value => !/^opaque:[a-f0-9]{64}$/.test(value), 'Reserved provider ID');
+const rawIdentifiers = z.object({
+  incidentId: rawIdentifier,
+  occurrenceId: rawIdentifier,
+  release: rawIdentifier.optional(),
+  references: z.array(z.object({ id: rawIdentifier })).optional(),
+});
+const genericEnvelope = z.object({
+  installation: z.string().min(1).max(200),
+  signal: z
+    .unknown()
+    .refine(value => rawIdentifiers.safeParse(value).success, 'Invalid provider identifiers')
+    .pipe(signalSchema),
+});
 export const genericProvider: ProviderAdapter = {
   id: 'generic',
   capabilities: { webhook: true, polling: false, evidence: false },

@@ -56,7 +56,8 @@ const validate = (${validateCheckoutPaths.toString()});`;
 
 export const checkoutBoundaryScript = `${validation}
 const [root, app, files] = process.argv.slice(1);
-process.stdout.write(JSON.stringify(validate(fs, path, root, app, JSON.parse(files))));`;
+const checked = validate(fs, path, root, app, JSON.parse(files));
+process.stdout.write(JSON.stringify({ root: checked.root, application: checked.application }));`;
 
 export function textPage(source: string, safe: string, offset: number) {
   if (!Number.isSafeInteger(offset) || offset < 0 || offset > safe.length) throw new Error('Invalid read offset');
@@ -93,7 +94,8 @@ if (operation === 'write') {
 }`;
 
 /** Page after redaction, inside the sandbox, so retained stdout cannot lose part of a hunk or secret. */
-export const checkoutDiffScript = `${pageSource}
+export const checkoutDiffScript = `${validation}
+${pageSource}
 const [app, base, head, file, offset, operation] = process.argv.slice(1);
 const { execFileSync, spawnSync } = require('node:child_process');
 const prefix = app === '.' ? '' : app.replace(/^\\.\\//, '').replace(/\\/$/, '') + '/';
@@ -111,6 +113,36 @@ if (base && spawnSync('git', ['merge-base', '--is-ancestor', base, head]).status
 let diff;
 try { diff = execFileSync('git', args, { encoding: 'utf8', maxBuffer: 1024*1024, stdio: ['ignore','pipe','pipe'] }); }
 catch (e) { process.stdout.write(JSON.stringify({unavailable:e.code === 'ENOBUFS' ? 'size' : 'patch'})); process.exit(0); }
+if (!base) {
+  const options = { encoding: 'utf8', maxBuffer: 1024*1024, stdio: ['ignore','pipe','pipe'] };
+  const listing = spawnSync('git', ['ls-files', '--others', '--exclude-standard', '-z', '--', ...args.slice(args.indexOf('--') + 1)], options);
+  if (listing.status !== 0) {
+    process.stdout.write(JSON.stringify({unavailable:listing.error?.code === 'ENOBUFS' ? 'size' : 'patch'}));
+    process.exit(0);
+  }
+  for (const item of listing.stdout.split('\\0').filter(Boolean)) {
+    if (!item.startsWith(prefix)) continue;
+    try {
+      const checked = validate(fs, path, process.cwd(), app, [item.slice(prefix.length)]);
+      if (!fs.lstatSync(checked.files[0]).isFile()) continue;
+    } catch {
+      continue;
+    }
+    if (operation === 'changes') diff += 'A\\t' + JSON.stringify(item).slice(1,-1) + '\\n';
+    else {
+      const added = spawnSync('git', ['--no-pager', 'diff', '--no-index', '--no-ext-diff', '--no-textconv', '--no-color', '--', '/dev/null', item], options);
+      if (added.status !== 1) {
+        process.stdout.write(JSON.stringify({unavailable:added.error?.code === 'ENOBUFS' ? 'size' : 'patch'}));
+        process.exit(0);
+      }
+      diff += added.stdout;
+    }
+    if (Buffer.byteLength(diff) > 1024*1024) {
+      process.stdout.write(JSON.stringify({unavailable:'size'}));
+      process.exit(0);
+    }
+  }
+}
 const {result, ...rest} = page(diff, offset);
 process.stdout.write(JSON.stringify({diff: result, ...rest}));
 `;

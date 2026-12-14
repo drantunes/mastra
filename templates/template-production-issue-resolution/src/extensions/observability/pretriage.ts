@@ -78,6 +78,7 @@ export class PretriageWorker extends MastraWorker {
         () => this.store.claim(connection, settings.leaseMs, settings.maxAttempts),
         async claimed => {
           const { task, incident } = claimed;
+          if (!this.running) return this.store.releaseTask(connection, task);
           this.abort = new AbortController();
           const timeout = setTimeout(() => this.abort?.abort(), settings.timeoutMs);
           let decision;
@@ -114,7 +115,8 @@ export class PretriageWorker extends MastraWorker {
             clearTimeout(timeout);
             this.abort = undefined;
           }
-          await this.store.finish(connection, task, decision, settings.retryMs, settings.maxAttempts);
+          if (!this.running) await this.store.releaseTask(connection, task);
+          else await this.store.finish(connection, task, decision, settings.retryMs, settings.maxAttempts);
         },
       );
     }

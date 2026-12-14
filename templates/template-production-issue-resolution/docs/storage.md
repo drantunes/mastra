@@ -17,7 +17,7 @@ The application uses one Factory storage backend for project data and Mastra age
 
 ## Local operator and credentials
 
-The default origin is `http://127.0.0.1:4111`. `HOST` may select `localhost` or `::1`; `PORT` may select another port. Open the exact configured origin. Other hostnames are refused. Local project and provider mutations require that exact `Origin`, and requests from another browser site are refused.
+The default origin is `http://127.0.0.1:4111`. `HOST` may select `localhost` or `::1`; `PORT` may select another port. Open the exact configured origin. Other hostnames are refused. Local project and provider mutations require that exact `Origin`. A dedicated GitHub App can return through the signed OAuth callback in a top-level browser navigation. Local OAuth state signing derives a separate key from the persisted Factory encryption key.
 
 A local HTTP client must send the origin on writes, for example:
 

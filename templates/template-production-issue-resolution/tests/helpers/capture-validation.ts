@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { access, readFile, realpath } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 
 const text = z.string().trim().min(1);
 const sha = z.string().regex(/^[a-f0-9]{40}$/);
+const sha256 = z.string().regex(/^[a-f0-9]{64}$/);
 const timestamp = z.iso.datetime({ offset: true });
 const sourcePath = text.refine(
   value => !value.startsWith('/') && !value.includes('\\') && !value.split('/').includes('..'),
@@ -19,6 +20,7 @@ const signal = reference.extend({
   measurement: reference
     .extend({
       current: z.number().finite().positive(),
+      operation: text,
       unit: text,
       workload: z.number().int().positive(),
       observedAt: timestamp,
@@ -143,6 +145,12 @@ export const captureSchema = z.object({
     restoredFromRevision: sha,
     repairedRevision: sha,
     replayRevision: sha,
+    faultRegion: reference.extend({
+      path: sourcePath,
+      baselineSha256: sha256,
+      repairedSha256: sha256,
+      replaySha256: sha256,
+    }),
     observedAt: timestamp,
     provider: text,
     connection: text,
@@ -181,7 +189,7 @@ export async function loadCapture(path = process.env.F6_EVIDENCE_PATH): Promise<
     if (dirname(directory) === directory) break;
   }
   const inside = relative(boundary, actual);
-  assert.ok(inside.startsWith('..' + '/') || isAbsolute(inside), 'Keep live capture records outside the repository');
+  assert.ok(inside.startsWith('..' + sep) || isAbsolute(inside), 'Keep live capture records outside the repository');
   return captureSchema.parse(JSON.parse(await readFile(resolve(actual), 'utf8')));
 }
 
@@ -282,7 +290,8 @@ export function verifyReview(capture: Capture) {
   const repair = capture.repair;
   if (capture.duplicate.scenario) {
     const duplicate = getDuplicateSignal(capture);
-    assert.notEqual(repair.workItemId, duplicate.workItemId, 'Repair must not use the report-only duplicate card');
+    for (const workItemId of [repair.workItemId, capture.performanceRepair.workItemId])
+      assert.notEqual(workItemId, duplicate.workItemId, 'Repair must not use the report-only duplicate card');
     assert.notEqual(
       repair.approval.investigationId,
       duplicate.investigation.id,
@@ -363,6 +372,7 @@ export function verifyReview(capture: Capture) {
   assert.equal(before.revision, repair.regression.before.revision);
   assert.equal(after.revision, revision);
   assert.equal(before.operation, after.operation, 'Benchmark operations must match');
+  assert.equal(before.operation, observation.operation, 'Benchmark operation must match the cited observation');
   assert.deepEqual(before.inputs, after.inputs, 'Benchmark inputs must match');
   assert.equal(before.unit, after.unit, 'Benchmark units must match');
   assert.equal(before.samples.length, after.samples.length, 'Benchmark sample counts must match');
@@ -457,6 +467,17 @@ export function verifyReplay(capture: Capture) {
   assert.equal(replay.restoredFromRevision, capture.destinations.appBaselineRevision);
   assert.equal(replay.repairedRevision, capture.repair.regression.after.revision);
   assert.notEqual(replay.replayRevision, replay.repairedRevision, 'Replay must restore the faulty revision');
+  assert.equal(replay.faultRegion.path, 'src/scenarios/error.mjs', 'Replay must identify the original faulty source');
+  assert.notEqual(
+    replay.faultRegion.repairedSha256,
+    replay.faultRegion.baselineSha256,
+    'The repair must change the faulty region',
+  );
+  assert.equal(
+    replay.faultRegion.replaySha256,
+    replay.faultRegion.baselineSha256,
+    'Replay must restore the original faulty region',
+  );
   assert.notEqual(replay.occurrenceId, error.occurrenceId, 'Replay requires a distinct provider occurrence');
   assert.ok(
     Date.parse(replay.observedAt) > Date.parse(capture.repair.verification.verifiedAt),

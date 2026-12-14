@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer as httpServer } from 'node:http';
 import { createServer as httpsServer } from 'node:https';
 import type { ServerResponse } from 'node:http';
@@ -95,6 +95,7 @@ export async function sentryServer() {
         new Promise<void>(resolve => server.close(() => resolve())),
         new Promise<void>(resolve => proxy.close(() => resolve())),
       ]);
+      await rm(root, { recursive: true, force: true });
     },
   };
 }

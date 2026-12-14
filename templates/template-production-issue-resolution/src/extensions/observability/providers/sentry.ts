@@ -33,50 +33,50 @@ const metricAlertSchema = z.object({
     environment: z.string().max(200).nullish(),
     time_window: z.number().int().min(1).max(1440),
     triggers: z
-      .array(z.object({ alert_threshold: z.number().finite().optional() }))
+      .array(z.object({ label: z.string().optional(), alert_threshold: z.number().finite().optional() }))
       .max(20)
       .default([]),
   }),
+});
+const eventSchema = z.object({
+  event_id: short,
+  project: short.optional(),
+  issue_id: short.optional(),
+  level: z.enum(['debug', 'info', 'warning', 'error', 'fatal']).optional(),
+  title: z.string().max(2000).optional(),
+  message: z.string().max(2000).optional(),
+  datetime: z.iso.datetime({ offset: true }).optional(),
+  timestamp: z.union([z.number(), z.string()]).optional(),
+  environment: z.string().max(200).optional(),
+  release: z.union([z.string().max(200), z.object({ version: z.string().max(200) })]).nullish(),
+  contexts: z
+    .object({
+      trace: z
+        .object({
+          trace_id: z
+            .string()
+            .regex(/^[a-fA-F0-9]{32}$/)
+            .refine(id => !/^0+$/.test(id))
+            .optional()
+            .catch(undefined),
+        })
+        .nullish()
+        .catch(undefined),
+    })
+    .nullish()
+    .catch(undefined),
+  tags: z
+    .array(z.tuple([z.string(), z.string()]))
+    .max(100)
+    .optional(),
 });
 const sentryEnvelope = z.object({
   installation: z.object({ uuid: short }),
   action: z.string().min(1).max(100),
   data: z.object({
     issue: issueSchema.optional(),
-    event: z
-      .object({
-        event_id: short,
-        project: short.optional(),
-        issue_id: short.optional(),
-        level: z.enum(['debug', 'info', 'warning', 'error', 'fatal']).optional(),
-        title: z.string().max(2000).optional(),
-        message: z.string().max(2000).optional(),
-        datetime: z.iso.datetime({ offset: true }).optional(),
-        timestamp: z.union([z.number(), z.string()]).optional(),
-        environment: z.string().max(200).optional(),
-        release: z.union([z.string().max(200), z.object({ version: z.string().max(200) })]).nullish(),
-        contexts: z
-          .object({
-            trace: z
-              .object({
-                trace_id: z
-                  .string()
-                  .regex(/^[a-fA-F0-9]{32}$/)
-                  .refine(id => !/^0+$/.test(id))
-                  .optional()
-                  .catch(undefined),
-              })
-              .nullish()
-              .catch(undefined),
-          })
-          .nullish()
-          .catch(undefined),
-        tags: z
-          .array(z.tuple([z.string(), z.string()]))
-          .max(100)
-          .optional(),
-      })
-      .optional(),
+    event: eventSchema.optional(),
+    error: eventSchema.optional(),
     metric_alert: metricAlertSchema.optional(),
   }),
 });
@@ -207,7 +207,8 @@ export const sentryProvider: ProviderAdapter = {
   normalizeWebhook(payload, headers) {
     const parsed = sentryEnvelope.parse(payload);
     const resource = headers.get('sentry-hook-resource');
-    const { issue, event, metric_alert: metric } = parsed.data;
+    const { issue, metric_alert: metric } = parsed.data;
+    const event = resource === 'error' ? (parsed.data.error ?? parsed.data.event) : parsed.data.event;
     let signal: Signal;
     if (resource === 'metric_alert' && metric) {
       // Native metric webhooks do not include sampled values or units. Preserve unknowns.
@@ -228,7 +229,7 @@ export const sentryProvider: ProviderAdapter = {
         observedAt,
         metric: {
           measure: metric.alert_rule.aggregate,
-          threshold: metric.alert_rule.triggers[0]?.alert_threshold,
+          threshold: metric.alert_rule.triggers.find(trigger => trigger.label === parsed.action)?.alert_threshold,
           windowStart: new Date(Date.parse(observedAt) - metric.alert_rule.time_window * 60000).toISOString(),
           windowEnd: observedAt,
           sentryAlertPopulation: metricPopulation(metric),
@@ -321,6 +322,7 @@ export const sentryProvider: ProviderAdapter = {
       redirect: 'error',
       signal: request.signal,
     });
+    if (!response.ok) await response.body?.cancel().catch(() => {});
     if (response.status === 429) {
       const retry = response.headers.get('retry-after');
       const deadline =
@@ -398,8 +400,12 @@ export const sentryProvider: ProviderAdapter = {
       if (!nextCursor || nextCursor.length > 500 || nextCursor === request.cursor)
         throw new ProviderReadError('invalid');
     }
-    if (request.captureIssueCounts) {
-      for (let offset = 0; offset < signals.length; offset += 4) {
+    // Reserve time to commit the valid page even when an optional detail stalls.
+    const countBudget = Math.min(2000, Math.floor(((request.deadline ?? Date.now() + 4000) - Date.now()) / 2));
+    if (request.captureIssueCounts && countBudget > 0) {
+      const countDeadline = AbortSignal.timeout(countBudget);
+      const countSignal = AbortSignal.any([request.signal, countDeadline]);
+      for (let offset = 0; offset < signals.length && !countSignal.aborted; offset += 4) {
         await Promise.all(
           signals.slice(offset, offset + 4).map(async signal => {
             let global: IssueState;
@@ -410,12 +416,12 @@ export const sentryProvider: ProviderAdapter = {
                 token: request.token,
                 project: signal.project,
                 issueId: signal.incidentId,
-                signal: request.signal,
+                signal: countSignal,
               });
             } catch (error) {
-              // A missing or unreadable detail must not strand the entire intake page.
-              if (error instanceof ProviderReadError && ['denied', 'invalid'].includes(error.status)) return;
-              throw error;
+              if (request.signal.aborted || (error instanceof ProviderReadError && error.status === 'throttled'))
+                throw error;
+              return;
             }
             if (Date.parse(global.lastSeen) === Date.parse(signal.observedAt) && global.count >= signal.count)
               signal.issueCount = global.count;
@@ -474,6 +480,7 @@ async function issueRequest(url: URL, request: IssueRequest, init: RequestInit =
     redirect: 'error',
     signal: request.signal,
   });
+  if (!response.ok) await response.body?.cancel().catch(() => {});
   if (response.status === 429) {
     const raw = response.headers.get('retry-after') || '';
     const until = /^\d+(?:\.\d+)?$/.test(raw) ? Date.now() + Number(raw) * 1000 : Date.parse(raw);

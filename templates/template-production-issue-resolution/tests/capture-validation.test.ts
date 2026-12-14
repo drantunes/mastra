@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -47,7 +48,7 @@ test('capture reader fails closed for absent, malformed and repository-local rec
   await assert.rejects(loadCapture(''), /F6_EVIDENCE_PATH/);
   await assert.rejects(loadCapture('relative.json'), /absolute path/);
   await assert.rejects(
-    loadCapture(new URL('./fixtures/capture.ts', import.meta.url).pathname),
+    loadCapture(fileURLToPath(new URL('./fixtures/capture.ts', import.meta.url))),
     /outside the repository/,
   );
   const traversal = unitCapture();
@@ -240,6 +241,12 @@ test('replay capture rejects reused occurrences and lost investigation history',
       'Replay must restore the faulty revision',
       value => {
         value.replay.replayRevision = value.replay.repairedRevision;
+      },
+    ],
+    'different faulty source': [
+      'Replay must restore the original faulty region',
+      value => {
+        value.replay.faultRegion.replaySha256 = 'd'.repeat(64);
       },
     ],
     'before repair': [

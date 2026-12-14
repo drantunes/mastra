@@ -80,6 +80,7 @@ export async function observeIssueActions(
   signal: Incident['signal'],
   statusOnly: boolean,
   newOccurrence: boolean,
+  incident: Incident | undefined,
 ) {
   const rows = await incidentIssueActions(ops, connection, incidentId);
   let confirmation = false;
@@ -93,7 +94,8 @@ export async function observeIssueActions(
     const expectedCount = baselineCount ?? baseline.eventCountLowerBound ?? baseline.count;
     const order = Date.parse(signal.observedAt) - Date.parse(baseline.observedAt);
     const later = order > 0 || (baselineCount !== undefined && issueCount !== undefined && issueCount > baselineCount);
-    const requestedStatus = signal.status === action.requested && statusOnly && action.attempts > 0;
+    const requestedStatus =
+      signal.status === action.requested && statusOnly && action.attempts > 0 && actionCurrent(incident, action);
     // Poll and webhook snapshots can name the same observation using different scoped counts.
     const sameSnapshot =
       action.status === 'pending' &&
@@ -465,14 +467,28 @@ export class ReconciliationWorker extends MastraWorker {
         if (!actionCurrent(incident, latest)) return false;
         const successor = await newerDisposition(ops, true);
         if (successor) return successor;
-        dispatchStarted = true;
-        writing = true;
-        dispatch ??= adapter.updateIssue!(request(), { status: latest.requested, archivePolicy: policy.archivePolicy });
+        if (!dispatch) {
+          // Sentry offers no conditional status write. Recheck the exact count
+          // and state under the same connection guard immediately before dispatch.
+          action!.observed = await adapter.readIssue!(request());
+          if (stale(action!.observed)) return 'stale';
+          if (later(action!.observed)) return 'recurrence';
+          if (matches(action!.observed)) return 'confirmed';
+          if (action!.observed.status !== 'open') return 'changed';
+          dispatchStarted = true;
+          writing = true;
+          dispatch = adapter.updateIssue!(request(), { status: latest.requested, archivePolicy: policy.archivePolicy });
+        }
         await dispatch;
         writing = false;
         return true;
       });
       if (dispatched === 'accepted') return save('retired', 'Superseding accepted decision');
+      if (dispatched === 'stale')
+        return save('pending', 'Provider observation is behind the action baseline. Retry read.', retryAt(), true);
+      if (dispatched === 'recurrence') return save('retired', 'Provider has a later recurrence', 0, true);
+      if (dispatched === 'confirmed') return save('confirmed', 'Requested provider state verified', 0, true);
+      if (dispatched === 'changed') return save('blocked', 'Provider state changed since decision', 0, true);
       if (dispatched !== true && !dispatch)
         return save('pending', 'Provider dispatch deferred by connection or incident change', Date.now() + 1000, true);
       action.observed = await adapter.readIssue(request());

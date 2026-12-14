@@ -106,10 +106,12 @@ async function start(
   try {
     for (;;) {
       startup.throwIfAborted();
-      if (spawnError || child.exitCode !== null || child.signalCode !== null)
+      if (spawnError || child.exitCode !== null || child.signalCode !== null) {
+        await closed;
         throw new Error(`Factory startup failed (code=${child.exitCode}, signal=${child.signalCode}): ${output}`, {
           cause: spawnError,
         });
+      }
       if (ready) {
         let healthy = false;
         try {

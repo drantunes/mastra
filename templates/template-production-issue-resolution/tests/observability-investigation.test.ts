@@ -1676,6 +1676,7 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   git('init', '-b', 'main');
   git('config', 'user.name', 'Fixture reviewer');
   git('config', 'user.email', 'fixture@example.invalid');
+  git('config', 'commit.gpgSign', 'false');
   git('remote', 'add', 'origin', 'https://github.com/example/checkout.git');
   git('commit', '--allow-empty', '-m', 'Record older deployed release');
   const olderRelease = git('rev-parse', 'HEAD');
@@ -1710,13 +1711,17 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   const readPages = async (path: string) => {
     let offset = 0;
     let text = '';
+    let contentId: string | undefined;
     for (;;) {
       const page = await builder.call(
         'observability_checkout',
-        { operation: 'read', path, ...(offset ? { offset } : {}) },
+        { operation: 'read', path, offset, contentId },
         execution,
       );
       assert.equal(typeof page.result, 'string');
+      assert.match(page.contentId, /^[a-f0-9]{64}$/);
+      if (contentId) assert.equal(page.contentId, contentId);
+      contentId = page.contentId;
       text += page.result;
       if (page.nextOffset === null) return { text, redacted: page.redacted };
       assert.ok(Number.isInteger(page.nextOffset) && page.nextOffset > offset, 'Expected a continuation offset');
@@ -1767,6 +1772,21 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   const sensitive = await readPages('sensitive.cjs');
   assert.equal(sensitive.redacted, true);
   assert.equal(sensitive.text, padding + 'const [redacted]');
+  const read = { operation: 'read', path: 'sensitive.cjs' };
+  const firstRead = await builder.call('observability_checkout', read, execution);
+  assert.ok(firstRead.nextOffset > 0);
+  await writeFile(join(checkout, 'sensitive.cjs'), padding + 'const token = "different-private-value";\n');
+  await assert.rejects(
+    builder.call(
+      'observability_checkout',
+      { ...read, offset: firstRead.nextOffset, contentId: firstRead.contentId },
+      execution,
+    ),
+    /restart at offset zero/i,
+  );
+  const restartedRead = await builder.call('observability_checkout', read, execution);
+  assert.notEqual(restartedRead.contentId, firstRead.contentId);
+  assert.equal(restartedRead.result, firstRead.result, 'Redaction still hides the changed value');
   await unlink(join(checkout, 'sensitive.cjs'));
   await assert.rejects(builder.call('observability_verify', {}, execution), /did not pass/);
   assert.equal((await runtime.move(direct.card.id, 'review')).status, 'rejected');
@@ -1783,8 +1803,16 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   );
   const committed = { operation: 'changes', range: 'committed' };
   assert.equal((await builder.call('observability_checkout', committed, execution)).diff, 'M\tcheckout.cjs\n');
+  git('config', 'status.showUntrackedFiles', 'no');
+  const untracked = join(checkout, 'untracked-notes.txt');
+  await writeFile(untracked, 'untracked data');
+  await assert.rejects(builder.call('observability_verify', {}, execution), /Commit the final change/);
+  await unlink(untracked);
   const verified = await builder.call('observability_verify', {}, execution);
   assert.equal(verified.commit, git('rev-parse', 'HEAD'));
+  await writeFile(untracked, 'untracked data after verification');
+  await assert.rejects(builder.call('source_control_push_branch', {}, execution), /Verify the final clean commit/);
+  await unlink(untracked);
   const pushed = await builder.call('source_control_push_branch', {}, execution);
   publishedHead = execFileSync('git', ['--git-dir', bare, 'rev-parse', `refs/heads/${pushed.branch}`], {
     encoding: 'utf8',
@@ -1825,6 +1853,19 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   } while (offset !== null);
   assert.match(patch, /\+module.exports = quantity => quantity >= 1/);
   assert.doesNotMatch(reviewChanges.diff + patch, /credentials|secrets|node_modules|protected-value/i);
+  assert.ok(sandbox.executeCommand);
+  const executeCommand = sandbox.executeCommand.bind(sandbox);
+  sandbox.executeCommand = async (...args) => {
+    if (args[0] === 'git' && args[1]?.[1] === 'merge-base')
+      return { exitCode: 1, stdout: '', stderr: '', timedOut: true, success: false, executionTimeMs: 0 };
+    return executeCommand(...args);
+  };
+  try {
+    assert.equal((await reviewer.call('observability_verify', {}, execution)).commit, verified.commit);
+    assert.equal(comparisons, 1, 'A timed-out local merge-base must defer to the published comparison');
+  } finally {
+    sandbox.executeCommand = executeCommand;
+  }
   // An advanced remote ref and a shallow boundary must not change which two commits the reviewer compares.
   git('update-ref', 'refs/remotes/origin/main', verified.commit);
   await writeFile(join(checkout, '.git/shallow'), verified.commit + '\n');
@@ -1833,7 +1874,7 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   assert.match(shallowList.diff, /checkout\.cjs/);
   assert.match(shallowPatch.diff, /\+new/);
   assert.doesNotMatch(shallowList.diff + shallowPatch.diff, /credentials|secrets|node_modules|protected-value/i);
-  assert.equal(comparisons, 2);
+  assert.equal(comparisons, 3);
   await unlink(join(checkout, '.git/shallow'));
   assert.equal((await reviewer.call('observability_verify', {}, execution)).commit, verified.commit);
   assert.equal(
@@ -2102,6 +2143,7 @@ test(
     git(source, 'init', '-b', 'main');
     git(source, 'config', 'user.name', 'Fixture reviewer');
     git(source, 'config', 'user.email', 'fixture@example.invalid');
+    git(source, 'config', 'commit.gpgSign', 'false');
     git(source, 'commit', '--allow-empty', '-m', 'Record older deployed release');
     const release = git(source, 'rev-parse', 'HEAD');
     await writeFile(join(source, 'checkout.cjs'), 'module.exports = quantity => quantity > 1;\n');
@@ -2133,6 +2175,7 @@ test(
     assert.equal(git(checkout, 'for-each-ref', 'refs/remotes/origin/main'), '');
     git(checkout, 'config', 'user.name', 'Fixture reviewer');
     git(checkout, 'config', 'user.email', 'fixture@example.invalid');
+    git(checkout, 'config', 'commit.gpgSign', 'false');
     await writeFile(join(checkout, 'checkout.cjs'), 'module.exports = quantity => quantity >= 1;\n');
     git(checkout, 'commit', '-am', 'Fix checkout quantity boundary');
     const head = git(checkout, 'rev-parse', 'HEAD');
@@ -2258,6 +2301,7 @@ test('native_publication_requires_a_current_reviewer_verification', { timeout: 1
   git('init', '-b', 'main');
   git('config', 'user.name', 'Fixture reviewer');
   git('config', 'user.email', 'fixture@example.invalid');
+  git('config', 'commit.gpgSign', 'false');
   git('init', '--bare', remote);
   git('remote', 'add', 'origin', 'https://github.com/example/checkout.git');
   git('remote', 'set-url', '--push', 'origin', remote);
@@ -2943,6 +2987,7 @@ test('superseded_direct_build_and_review_require_human_reinvestigation', { timeo
   git('init', '-b', 'main');
   git('config', 'user.name', 'Fixture reviewer');
   git('config', 'user.email', 'fixture@example.invalid');
+  git('config', 'commit.gpgSign', 'false');
   git('remote', 'add', 'origin', 'https://github.com/example/checkout.git');
   await writeFile(join(checkout, 'checkout.cjs'), 'module.exports = quantity => quantity >= 1;\n');
   await writeFile(
@@ -3099,6 +3144,46 @@ test('an approved session resumes with its elapsed-time reminder before the user
     expected,
   );
   assert.deepEqual(list.get.input.db(), []);
+});
+
+test('OOM verification reads the nearest cgroup counter exposed by either memory controller', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const { memoryDiagnostics, readOomKills } = await import('../src/extensions/observability/verification-failure.ts');
+  const mount = '/sys/fs/cgroup';
+  for (const version of [1, 2]) {
+    const counter = version === 2 ? 'memory.events' : 'memory.oom_control';
+    const marker = version === 2 ? 'memory.max' : 'memory.limit_in_bytes';
+    const matchingController = version === 2 ? 'cgroup2 cgroup rw' : 'cgroup cgroup rw,memory';
+    const files = new Map([
+      ['/proc/self/cgroup', (version === 2 ? '0::' : '5:memory:') + '/parent/child'],
+      ['/proc/self/mountinfo', `1 2 0:1 / ${mount} rw - ${matchingController}`],
+      [`${mount}/parent/${marker}`, '1024'],
+      [`${mount}/parent/${counter}`, 'oom_kill 7'],
+    ]);
+    const run = () => {
+      let output = '';
+      runInNewContext(readOomKills, {
+        require: (name: string) =>
+          name === 'node:fs'
+            ? { readFileSync: (path: string) => files.get(path) ?? '', existsSync: (path: string) => files.has(path) }
+            : require(name),
+        process: {
+          stdout: {
+            write: (value: string) => {
+              output += value;
+            },
+          },
+        },
+      });
+      return output;
+    };
+    const before = run();
+    assert.equal(before, '7 - -');
+    files.set(`${mount}/parent/${counter}`, 'oom_kill 9');
+    assert.deepEqual(memoryDiagnostics(before, run()), ['cgroup OOM kills during check=2']);
+    files.set(`${mount}/parent/child/${counter}`, 'oom_kill 0');
+    assert.equal(run(), '0 - -');
+  }
 });
 
 test('failed verification reports diagnostics without including assertion values', async () => {

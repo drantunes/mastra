@@ -466,6 +466,71 @@ test('provider reads behind the action baseline retry before confirming or writi
   assert.ok((await f.actions()).every(action => action.status === 'confirmed'));
 });
 
+test('a provider occurrence between authorization and the status write prevents dispatch', async t => {
+  const f = await fixture('libsql', t);
+  const incident = await f.deliver('count-changed-before-write');
+  await f.resolve([incident]);
+  let reads = 0;
+  f.fault((request, id) => {
+    if (request.method !== 'GET' || ++reads !== 2) return false;
+    const issue = f.issues.get(id)!;
+    issue.count = String(Number(issue.count) + 1);
+    return false;
+  });
+  await f.worker().tick();
+  assert.deepEqual(f.mutations, []);
+  const [action] = await f.actions();
+  assert.equal(action.status, 'retired');
+  assert.equal(action.observed?.count, Number(f.issues.get(incident.id)!.count));
+  assert.equal(action.writeStartedAt, undefined);
+});
+
+test('provider status receipts only acknowledge actions for the current incident version and issue', async t => {
+  const f = await fixture('libsql', t);
+  const send = (value: ReturnType<typeof issue>) =>
+    f.receiver.send(
+      { installation: { uuid: 'installation' }, action: 'updated', data: { issue: value } },
+      randomUUID(),
+    );
+  const old = await f.deliver('old-action');
+  const wrongIssue = await f.deliver('wrong-action-issue');
+  const current = await f.deliver('current-action');
+  await f.resolve([old, wrongIssue, current]);
+  const store = f.runtime.integration.store;
+  for (const action of await f.actions()) {
+    await store.storage.ops.updateMany(
+      tables.issueActions,
+      { id: action.id },
+      {
+        data: {
+          ...action,
+          attempts: 1,
+          ...(action.issueId === wrongIssue.id ? { issueId: 'different-provider-issue' } : {}),
+        },
+      },
+    );
+  }
+  const before = f.issues.get(old.id)!;
+  const newer = {
+    ...before,
+    title: 'New evidence changed the incident version',
+    lastSeen: new Date(Date.parse(before.lastSeen) + 1000).toISOString(),
+    status: 'ignored',
+  };
+  assert.equal((await send(newer)).status, 202);
+  assert.ok((await store.incident(old.incidentId))!.version > old.version);
+  assert.equal((await send({ ...newer, status: 'resolved' })).status, 202);
+  for (const item of [wrongIssue, current]) {
+    assert.equal((await send({ ...f.issues.get(item.id)!, status: 'resolved' })).status, 202);
+  }
+  const actions = await f.actions();
+  assert.deepEqual(Object.fromEntries(actions.map(action => [action.incidentId, action.status])), {
+    [old.incidentId]: 'pending',
+    [wrongIssue.incidentId]: 'pending',
+    [current.incidentId]: 'confirmed',
+  });
+});
+
 test('event_only_reconciliation_preserves_real_recurrences', { timeout: 120000 }, async t => {
   for (const backend of backends)
     await t.test(backend, async subtest => {
@@ -654,10 +719,7 @@ test('issue_action_reads_are_bounded_by_incident', { timeout: 120000 }, async t 
       const actionReads = () =>
         reads
           .splice(0)
-          .filter(
-            read =>
-              read.table === tables.issueActions && (read.where as { connection?: string }).connection === connection,
-          )
+          .filter(read => read.table === tables.issueActions)
           .map(({ where, returned }) => ({ where, returned }));
       const scopedRead = (incident: string, returned: number) => ({ where: { connection, incident }, returned });
       watch(store.storage);
@@ -669,6 +731,7 @@ test('issue_action_reads_are_bounded_by_incident', { timeout: 120000 }, async t 
         { data: { ...currentCheckpoint, ...legacyCheckpoint } },
       );
       await assert.rejects(store.queueMigration(connection, 'activate'), /reconciliation/);
+      reads.length = 0;
       const preUpgrade = await f.receiver.send(
         { installation: { uuid: 'installation' }, action: 'created', data: { issue: issue('before-migration') } },
         randomUUID(),
@@ -757,7 +820,11 @@ test('issue_action_reads_are_bounded_by_incident', { timeout: 120000 }, async t 
         ),
         'Only a bounded page of pending actions should reach the worker',
       );
+      const emptyConnections = f.runtime.config.connections
+        .filter(candidate => candidate.id !== connection)
+        .map(candidate => ({ where: { connection: candidate.id }, returned: 0 }));
       assert.deepEqual(actionReads(), [
+        ...emptyConnections,
         { where: { connection, runnable: true }, returned: 1 },
         scopedRead(tracked.incidentId, 1),
         scopedRead(tracked.incidentId, 1),
@@ -810,6 +877,7 @@ test('issue_action_reads_are_bounded_by_incident', { timeout: 120000 }, async t 
         count: '8',
         lastSeen: new Date(Date.parse(action.baseline.observedAt) + 1000).toISOString(),
       });
+      reads.length = 0;
       const delivered = await f.receiver.send(
         { installation: { uuid: 'installation' }, action: 'reopened', data: { issue: recurrence } },
         randomUUID(),

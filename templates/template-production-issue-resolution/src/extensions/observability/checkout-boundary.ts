@@ -87,20 +87,23 @@ export function patchContentId(createHash: typeof import('node:crypto').createHa
     .digest('hex');
 }
 
-const pageSource = `function page(source, offsetArg, expectedContentId) {
+const pageSource = `function page(source, offsetArg, expectedContentId, fileContentId) {
   let incomplete = false;
   const safe = (${redactSensitiveText.toString()})(source, () => { incomplete = true; });
   const offset = Number(offsetArg ?? 0);
-  const contentId = expectedContentId === undefined
-    ? undefined
-    : (${patchContentId.toString()})(require('node:crypto').createHash, safe, incomplete);
+  const contentId = fileContentId ??
+    (${patchContentId.toString()})(require('node:crypto').createHash, safe, incomplete);
   if (offset > 0 && contentId !== expectedContentId) return { unavailable: 'changed' };
-  return { ...(${textPage.toString()})(source, safe, offset, contentId), ...(incomplete ? { incomplete: true } : {}) };
+  return {
+    ...(${textPage.toString()})(source, safe, offset, contentId),
+    ...(fileContentId ? { contentId: fileContentId } : {}),
+    ...(incomplete ? { incomplete: true } : {}),
+  };
 }`;
 
 export const checkoutFileScript = `${validation}
 ${pageSource}
-const [root, app, file, operation, encodedContent, offsetArg] = process.argv.slice(1);
+const [root, app, file, operation, encodedContent, offsetArg, expectedContentId, contentKey] = process.argv.slice(1);
 const checked = validate(fs, path, root, app, [file]);
 const target = checked.files[0];
 if (operation === 'write') {
@@ -110,8 +113,10 @@ if (operation === 'write') {
 } else {
   const stat = fs.statSync(target);
   if (!stat.isFile() || stat.size > ${checkoutFileLimit}) throw new Error('File unavailable');
-  const source = fs.readFileSync(target, 'utf8');
-  process.stdout.write(JSON.stringify(page(source, offsetArg)));
+  const source = fs.readFileSync(target);
+  // Bind pages to the original bytes while keeping the identifier opaque for redacted files.
+  const contentId = require('node:crypto').createHmac('sha256', contentKey).update(source).digest('hex');
+  process.stdout.write(JSON.stringify(page(source.toString('utf8'), offsetArg, expectedContentId, contentId)));
 }`;
 
 /** Page after redaction, inside the sandbox, so retained stdout cannot lose part of a hunk or secret. */

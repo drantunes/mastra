@@ -1,7 +1,7 @@
 import { actionable, buildTransition, mayRefreshDirectInvestigation } from './approval-policy.ts';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { comparisonBase, mappedComparisonTarget, publishedPatch, type Run } from './review-diff.ts';
+import { BoundCommandError, comparisonBase, mappedComparisonTarget, publishedPatch, type Run } from './review-diff.ts';
 import { preserveInputHistoryOrder } from './thread-history.ts';
 import { memoryDiagnostics, readOomKills, verificationCpu, verificationFailure } from './verification-failure.ts';
 import { z } from 'zod';
@@ -173,6 +173,8 @@ function matchesChangeBranch(pr: z.infer<typeof pullRequestRecord>, scope: Chang
 function matchesChangeScope(pr: z.infer<typeof pullRequestRecord>, scope: ChangeScope) {
   return pr.head.sha === scope.commit && matchesChangeBranch(pr, scope);
 }
+
+const checkoutContentKey = randomBytes(32).toString('hex');
 
 export class ObservabilityGovernance {
   context?: IntegrationContext;
@@ -1113,7 +1115,8 @@ export class ObservabilityGovernance {
         },
       );
       if (result.exitCode !== 0 || result.timedOut || result.killed) {
-        if (!configuredCheck) throw new Error('Bound command did not pass');
+        if (!configuredCheck)
+          throw new BoundCommandError(result.timedOut || result.killed ? undefined : result.exitCode);
         const label =
           command === 'npm' && args[0] === 'run' && /^[a-z][a-z0-9:-]{0,49}$/.test(args[1] ?? '')
             ? 'npm run ' + args[1]
@@ -1488,12 +1491,15 @@ export class ObservabilityGovernance {
     const report = await this.report(bound);
     const { run } = await this.sandbox(bound, execution);
     const head = await run('git', ['rev-parse', 'HEAD']);
-    const dirty = await run('git', ['status', '--porcelain']);
+    const dirty = await run('git', ['status', '--porcelain', '--untracked-files=normal']);
     if (!report.verification || report.verification.commit !== head || dirty)
       throw new Error('Verify the final clean commit before publishing');
     if (requireComparison) {
       await this.comparisonFor(bound, head, run, 'review');
-      if (head !== (await run('git', ['rev-parse', 'HEAD'])) || (await run('git', ['status', '--porcelain'])))
+      if (
+        head !== (await run('git', ['rev-parse', 'HEAD'])) ||
+        (await run('git', ['status', '--porcelain', '--untracked-files=normal']))
+      )
         throw new Error('Reviewed commit changed');
     }
     return head;
@@ -1682,7 +1688,7 @@ export class ObservabilityGovernance {
       observability_checkout: createTool({
         id: 'observability_checkout',
         description:
-          'Read/write a scoped application file or commit named files. Use changes to list files, then diff for a patch. In Building range=committed compares the mapped base with HEAD; Review always compares the verified commit to its base. Follow nextOffset until null, passing the returned contentId on each diff or changes continuation. If incomplete is true, request separate file patches using path.',
+          'Read/write a scoped application file or commit named files. Use changes to list files, then diff for a patch. In Building range=committed compares the mapped base with HEAD; Review always compares the verified commit to its base. Follow nextOffset until null, passing the returned contentId on each read, diff or changes continuation. If incomplete is true, request separate file patches using path.',
         inputSchema: z
           .object({
             operation: z.enum(['read', 'write', 'diff', 'changes', 'commit']),
@@ -1783,12 +1789,17 @@ export class ObservabilityGovernance {
               input.operation,
               Buffer.from(input.content ?? '', 'utf8').toString('base64'),
               String(input.offset ?? 0),
+              input.contentId ?? '',
+              checkoutContentKey,
             ],
             false,
             [input.path],
           );
-          if (input.operation === 'read')
-            return JSON.parse(output) as { result: string; nextOffset: number | null; redacted: boolean };
+          if (input.operation === 'read') {
+            const page = JSON.parse(output);
+            if (page.unavailable === 'changed') throw new Error('Scoped file changed. Restart at offset zero.');
+            return page;
+          }
           return { result: redact(output) };
         },
       }),
@@ -1829,13 +1840,16 @@ export class ObservabilityGovernance {
           if (!commands.length) throw new Error('Operator verification commands are required');
           const { run } = await this.sandbox(bound, execution);
           const head = await run('git', ['rev-parse', 'HEAD']);
-          if (await run('git', ['status', '--porcelain'])) {
+          if (await run('git', ['status', '--porcelain', '--untracked-files=normal'])) {
             if (attemptId) throw new Error('Verify the final clean commit before publishing');
             throw new Error('Commit the final change before verification');
           }
           if (attemptId && head !== reviewedHead) throw new Error('Review must check the verified commit');
           for (const command of commands) await run(command.command, command.args, true, [], true);
-          if (head !== (await run('git', ['rev-parse', 'HEAD'])) || (await run('git', ['status', '--porcelain'])))
+          if (
+            head !== (await run('git', ['rev-parse', 'HEAD'])) ||
+            (await run('git', ['status', '--porcelain', '--untracked-files=normal']))
+          )
             throw new Error('Verification changed the tested checkout');
           await this.comparisonFor(bound, head, run, attemptId ? 'review' : 'building');
           if (attemptId) {

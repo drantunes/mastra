@@ -187,7 +187,8 @@ test('demo_scenarios_emit_distinguishable_observations', { timeout: 240000 }, as
     'TURSO_AUTH_TOKEN',
     `file:${join(root, '.data/shopping.db')}`,
   ]) {
-    assert.equal(wire.includes(secret), false, `Telemetry leaked private input or configuration: ${secret}`);
+    const encoded = JSON.stringify(secret).slice(1, -1);
+    assert.equal(wire.includes(encoded), false, 'Telemetry leaked private input or configuration');
   }
   assert.ok(receiver.requests.every(receipt => receipt.path.startsWith('/api/123/envelope/')));
   await assertList(recovered, item);

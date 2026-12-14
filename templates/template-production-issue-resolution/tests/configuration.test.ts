@@ -67,11 +67,20 @@ test('managed and invalid connection settings fail before a database opens witho
     { DATABASE_PROVIDER: 'local', MASTRA_STORAGE_URL: 'file:/private-marker.db?mode=memory' },
   ];
   for (const env of cases) {
+    const forbidden = [
+      env.DATABASE_URL,
+      env.TURSO_DATABASE_URL,
+      env.MASTRA_STORAGE_URL,
+      env.TURSO_AUTH_TOKEN,
+      'private-marker',
+    ];
     assert.throws(
       () => selectStorageConfiguration(env),
       error => {
         assert.ok(error instanceof Error);
-        assert.ok(!error.message.includes('private-marker'));
+        for (const value of forbidden) {
+          if (value) assert.equal(error.message.includes(value), false, 'Connection errors must omit private values');
+        }
         return true;
       },
     );

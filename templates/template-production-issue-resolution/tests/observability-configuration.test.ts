@@ -268,8 +268,9 @@ test('invalid overrides and incomplete mappings fail without exposing credential
   }
 });
 
-test('legacy JSON requires explicit opt-in and generic providers keep their own identity and key', async () => {
+test('legacy JSON requires explicit opt-in and generic providers keep their own identity and key', async t => {
   const root = await mkdtemp(join(tmpdir(), 'monitoring-legacy-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
   const legacy = observabilityConfiguration(essential);
   const connection = legacy.connections![0];
   connection.id = 'generic-checkout';
@@ -294,8 +295,9 @@ test('legacy JSON requires explicit opt-in and generic providers keep their own 
   }
 });
 
-test('malformed legacy nested values cannot be coerced into empty configuration objects', async () => {
+test('malformed legacy nested values cannot be coerced into empty configuration objects', async t => {
   const root = await mkdtemp(join(tmpdir(), 'monitoring-invalid-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
   for (const malformed of [false, [], 0, 'unexpected', null]) {
     for (const location of ['root', 'connection', 'application', 'policy', 'polling', 'pretriage']) {
       const source: any = observabilityConfiguration(essential);
@@ -315,8 +317,9 @@ test('malformed legacy nested values cannot be coerced into empty configuration 
   }
 });
 
-test('native loadEnvFile supports dotted keys, injected precedence and fresh blank setup through the real configuration entry', async () => {
+test('native loadEnvFile supports dotted keys, injected precedence and fresh blank setup through the real configuration entry', async t => {
   const root = await mkdtemp(join(tmpdir(), 'monitoring-env-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
   const environment = new URL('../src/core/environment.ts', import.meta.url).href;
   const editable = new URL('../src/configs/observability.ts', import.meta.url).href;
   const core = new URL('../src/core/observability.ts', import.meta.url).href;
@@ -362,7 +365,7 @@ test('native loadEnvFile supports dotted keys, injected precedence and fresh bla
   );
 });
 
-test('generic intake maps its explicit service when the shared Sentry service differs', async () => {
+test('generic intake maps its explicit service when the shared Sentry service differs', async t => {
   const { genericProvider } = await import('../src/extensions/observability/providers/generic.ts');
   const { createFactoryStorage } = await import('../src/core/storage.ts');
   const { IntakeStorage } = await import('../src/extensions/observability/storage.ts');
@@ -411,21 +414,24 @@ test('generic intake maps its explicit service when the shared Sentry service di
     new Headers(),
   );
   const temporary = await mkdtemp(join(tmpdir(), 'generic-service-mapping-'));
-  const storage = createFactoryStorage({ provider: 'local', url: pathToFileURL(join(temporary, 'mapping.db')).href });
-  try {
-    const intake = new IntakeStorage(storage);
-    await intake.init([configured, inherited]);
-    const accepted = await intake.receive(configured, 'generic', 'configured-delivery', signal);
-    const unmapped = await intake.receive(inherited, 'generic', 'inherited-delivery', signal);
-    const incident = await intake.incident(accepted.incidentId);
-    assert.equal(incident?.eligibility, 'eligible');
-    assert.equal(incident?.application?.service, 'checkout');
-    assert.equal(incident?.application?.repository, essential.APPLICATION_REPOSITORY);
-    assert.equal(incident?.application?.factoryProjectId, essential.FACTORY_PROJECT_ID);
-    assert.equal((await intake.incident(unmapped.incidentId))?.eligibility, 'unmapped');
-    assert.equal(application.service, 'monitored-shopping-list-test');
-  } finally {
-    await storage.close();
-    await rm(temporary, { recursive: true, force: true });
-  }
+  let storage: ReturnType<typeof createFactoryStorage> | undefined;
+  t.after(async () => {
+    try {
+      await storage?.close();
+    } finally {
+      await rm(temporary, { recursive: true, force: true });
+    }
+  });
+  storage = createFactoryStorage({ provider: 'local', url: pathToFileURL(join(temporary, 'mapping.db')).href });
+  const intake = new IntakeStorage(storage);
+  await intake.init([configured, inherited]);
+  const accepted = await intake.receive(configured, 'generic', 'configured-delivery', signal);
+  const unmapped = await intake.receive(inherited, 'generic', 'inherited-delivery', signal);
+  const incident = await intake.incident(accepted.incidentId);
+  assert.equal(incident?.eligibility, 'eligible');
+  assert.equal(incident?.application?.service, 'checkout');
+  assert.equal(incident?.application?.repository, essential.APPLICATION_REPOSITORY);
+  assert.equal(incident?.application?.factoryProjectId, essential.FACTORY_PROJECT_ID);
+  assert.equal((await intake.incident(unmapped.incidentId))?.eligibility, 'unmapped');
+  assert.equal(application.service, 'monitored-shopping-list-test');
 });

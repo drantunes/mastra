@@ -6,6 +6,13 @@ import { githubRequest, scopedRepositoryPath } from './repository.ts';
 
 const sha = /^[a-f0-9]{40}$/i;
 export type Run = (command: string, args: string[]) => Promise<string>;
+export class BoundCommandError extends Error {
+  readonly exitCode?: number | null;
+  constructor(exitCode?: number | null) {
+    super('Bound command did not pass');
+    this.exitCode = exitCode;
+  }
+}
 type Access = () => Promise<string>;
 const commitId = (value: unknown) => (typeof value === 'string' && sha.test(value) ? value.toLowerCase() : undefined);
 
@@ -33,11 +40,14 @@ export async function mappedComparisonTarget(app: Application, run: Run, access:
 }
 
 async function localMergeBase(reference: string, head: string, run: Run) {
-  let ancestors: string[] = [];
+  let ancestors: string[];
   try {
     ancestors = (await run('git', ['merge-base', '--all', reference, head])).trim().split('\n');
-  } catch {
-    // Local history may be absent or disjoint. Check for complete history below.
+  } catch (error) {
+    // Git reports no merge base with exit 1. A failed or timed-out command
+    // leaves ancestry unknown and lets the published comparison decide.
+    if (!(error instanceof BoundCommandError) || error.exitCode !== 1) return undefined;
+    ancestors = [];
   }
   if (ancestors.length > 1) throw new Error('Mapped target branch has more than one merge base');
   const base = commitId(ancestors[0]);
@@ -45,6 +55,7 @@ async function localMergeBase(reference: string, head: string, run: Run) {
   if (base === reference || base === head) return base;
   if ((await run('git', ['rev-parse', '--is-shallow-repository'])) !== 'false') return undefined;
   if (base) return base;
+  if (ancestors.length) return undefined;
   try {
     await run('git', ['cat-file', '-e', reference + '^{commit}']);
     await run('git', ['cat-file', '-e', head + '^{commit}']);

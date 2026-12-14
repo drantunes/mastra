@@ -38,9 +38,13 @@ export async function isolatedApp(t) {
 }
 
 function isolatedGitEnvironment(root) {
-  const env = { ...process.env };
+  const home = join(root, '.git', 'fixture-home');
+  const env = { ...process.env, HOME: home, XDG_CONFIG_HOME: home, GIT_CONFIG_NOSYSTEM: '1' };
+  delete env.GIT_CONFIG_GLOBAL;
+  delete env.GIT_CONFIG_SYSTEM;
   const local = execFileSync('git', ['rev-parse', '--local-env-vars'], {
     cwd: root,
+    env,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
   })

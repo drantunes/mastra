@@ -55,6 +55,21 @@ test('performance evidence compares the full observation instant across timezone
   assert.throws(() => verifyReview(captureSchema.parse(input)), /Measurement must belong to the captured observation/);
 });
 
+test('capture causality preserves strict ordering within one millisecond', () => {
+  const input = unitCapture();
+  input.signals[0]!.observedAt = '2026-12-10T12:00:00.00002Z';
+  input.repair.approval.approvedAt = '2026-12-10T09:00:00.000020-03:00';
+  input.repair.verification.verifiedAt = '2026-12-10T12:20:00.00001Z';
+  input.replay.observedAt = '2026-12-10T09:20:00.00002-03:00';
+  verifyReview(captureSchema.parse(input));
+  verifyReplay(captureSchema.parse(input));
+
+  input.replay.observedAt = '2026-12-10T09:20:00.000010-03:00';
+  assert.throws(() => verifyReplay(captureSchema.parse(input)), /Replay observation must follow verified repair/);
+  input.repair.approval.approvedAt = '2026-12-10T09:00:00.000019-03:00';
+  assert.throws(() => verifyReview(captureSchema.parse(input)), /Approval must follow the signal/);
+});
+
 test('capture reader fails closed for absent, malformed and repository-local records', async () => {
   await assert.rejects(loadCapture(''), /F6_EVIDENCE_PATH/);
   await assert.rejects(loadCapture('relative.json'), /absolute path/);

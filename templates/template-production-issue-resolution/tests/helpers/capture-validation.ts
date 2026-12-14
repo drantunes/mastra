@@ -12,7 +12,15 @@ const timestamp = z.iso.datetime({ offset: true });
 function normalizedInstant(value: string) {
   // Date normalizes the offset but truncates fractions to milliseconds.
   const fraction = /\.(\d+)/.exec(value)?.[1]?.replace(/0+$/, '') ?? '';
-  return [Date.parse(value.replace(/\.\d+/, '')), fraction];
+  return [Date.parse(value.replace(/\.\d+/, '')), fraction] as const;
+}
+
+function compareInstants(left: string, right: string) {
+  const [leftSecond, leftFraction] = normalizedInstant(left);
+  const [rightSecond, rightFraction] = normalizedInstant(right);
+  return leftSecond === rightSecond
+    ? Number(leftFraction > rightFraction) - Number(leftFraction < rightFraction)
+    : leftSecond - rightSecond;
 }
 const sourcePath = text.refine(
   value => !value.startsWith('/') && !value.includes('\\') && !value.split('/').includes('..'),
@@ -269,9 +277,9 @@ export function verifyReview(capture: Capture) {
   const observation = performance.measurement;
   const diagnosis = performance.investigation.repositoryDiagnosis;
   assert.ok(observation && diagnosis, 'Performance proof needs a cited observation and repository diagnosis');
-  assert.deepEqual(
-    normalizedInstant(observation.observedAt),
-    normalizedInstant(performance.observedAt),
+  assert.equal(
+    compareInstants(observation.observedAt, performance.observedAt),
+    0,
     'Measurement must belong to the captured observation',
   );
   assert.ok(
@@ -317,7 +325,7 @@ export function verifyReview(capture: Capture) {
     error.investigation.id,
     'Repair approval must identify the investigated report',
   );
-  assert.ok(Date.parse(repair.approval.approvedAt) >= Date.parse(error.observedAt), 'Approval must follow the signal');
+  assert.ok(compareInstants(repair.approval.approvedAt, error.observedAt) >= 0, 'Approval must follow the signal');
   assert.equal(
     repair.regression.before.revision,
     capture.destinations.appBaselineRevision,
@@ -328,8 +336,8 @@ export function verifyReview(capture: Capture) {
   assert.equal(repair.verification.revision, revision, 'Verification must cover the passing revision');
   assert.equal(repair.review.revision, revision, 'Review must cover the verified revision');
   assert.notEqual(repair.review.actor, repair.implementationActor, 'Capture an independent reviewer');
-  assert.ok(Date.parse(repair.verification.verifiedAt) >= Date.parse(repair.approval.approvedAt));
-  assert.ok(Date.parse(repair.review.reviewedAt) >= Date.parse(repair.verification.verifiedAt));
+  assert.ok(compareInstants(repair.verification.verifiedAt, repair.approval.approvedAt) >= 0);
+  assert.ok(compareInstants(repair.review.reviewedAt, repair.verification.verifiedAt) >= 0);
   assert.equal(repair.pullRequest.headRevision, revision, 'PR head must be the reviewed revision');
   assert.equal(repair.pullRequest.repository, capture.destinations.repository);
   const url = new URL(repair.pullRequest.url);
@@ -356,11 +364,11 @@ export function verifyReview(capture: Capture) {
     'Performance approval must bind to its report',
   );
   assert.ok(
-    Date.parse(performanceRepair.approval.approvedAt) >= Date.parse(performance.observedAt),
+    compareInstants(performanceRepair.approval.approvedAt, performance.observedAt) >= 0,
     'Performance approval must follow its observation',
   );
   assert.ok(
-    Date.parse(repair.verification.verifiedAt) >= Date.parse(performanceRepair.approval.approvedAt),
+    compareInstants(repair.verification.verifiedAt, performanceRepair.approval.approvedAt) >= 0,
     'Reviewed performance verification must follow approval',
   );
   assert.equal(
@@ -409,7 +417,7 @@ export function verifyReview(capture: Capture) {
     assert.deepEqual(outcome, expectedOutcome, 'Matched runs must preserve the authorized expected outcome');
   if (capture.productionRecovery.status === 'observed') {
     assert.equal(capture.productionRecovery.revision, revision);
-    assert.ok(Date.parse(capture.productionRecovery.observedAt) > Date.parse(repair.approval.approvedAt));
+    assert.ok(compareInstants(capture.productionRecovery.observedAt, repair.approval.approvedAt) > 0);
   }
   const mean = (samples: number[]) => samples.reduce((sum, value) => sum + value, 0) / samples.length;
   assert.ok(mean(after.samples) < mean(before.samples), 'Matched performance measurements must improve');
@@ -501,10 +509,10 @@ export function verifyReplay(capture: Capture) {
   );
   assert.notEqual(replay.occurrenceId, error.occurrenceId, 'Replay requires a distinct provider occurrence');
   assert.ok(
-    Date.parse(replay.observedAt) > Date.parse(capture.repair.verification.verifiedAt),
+    compareInstants(replay.observedAt, capture.repair.verification.verifiedAt) > 0,
     'Replay observation must follow verified repair',
   );
-  assert.ok(Date.parse(replay.observedAt) > Date.parse(error.observedAt));
+  assert.ok(compareInstants(replay.observedAt, error.observedAt) > 0);
   for (const key of [
     'provider',
     'connection',

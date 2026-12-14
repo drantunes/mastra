@@ -807,12 +807,19 @@ test('trace changes and aggregate snapshots retain one task and the applicable e
   const { connectionSchema } = await import('../src/core/observability.ts');
   const { createFactoryStorage } = await import('../src/core/storage.ts');
   const { IntakeStorage, tables } = await import('../src/extensions/observability/storage.ts');
-  const { mkdtemp } = await import('node:fs/promises');
+  const { mkdtemp, rm } = await import('node:fs/promises');
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
   const root = await mkdtemp(join(tmpdir(), 'trace-merge-'));
-  const db = createFactoryStorage({ provider: 'local', url: 'file:' + join(root, 'intake.db') });
-  t.after(() => db.close());
+  let db: ReturnType<typeof createFactoryStorage> | undefined;
+  t.after(async () => {
+    try {
+      await db?.close();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  db = createFactoryStorage({ provider: 'local', url: 'file:' + join(root, 'intake.db') });
   const store = new IntakeStorage(db);
   const connection = connectionSchema.parse({
     id: 'merge',

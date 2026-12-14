@@ -41,7 +41,12 @@ export const readOomKills =
   String.raw`
 const count = text => text.match(/^oom_kill\s+(\d+)$/m)?.[1];
 const { version, directories } = memoryHierarchy();
-const cg = count(read(path.join(directories[0], version === 2 ? 'memory.events' : 'memory.oom_control')));
+const counterFile = version === 2 ? 'memory.events' : 'memory.oom_control';
+let cg;
+for (const directory of directories) {
+  cg = count(read(path.join(directory, counterFile)));
+  if (cg !== undefined) break;
+}
 const vm = count(read('/proc/vmstat'));
 const kib = read('/proc/meminfo').match(/^MemTotal:\s+(\d+) kB$/m)?.[1];
 process.stdout.write([cg ?? '-', vm ?? '-', kib ?? '-'].join(' '));

@@ -860,6 +860,7 @@ export class IntakeStorage {
       signal,
       statusOnly,
       !existingOccurrence,
+      previous,
     );
     const stale = previous && Date.parse(signal.observedAt) < Date.parse(previous.signal.observedAt);
     const fingerprint = facts(signal);

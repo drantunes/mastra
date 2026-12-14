@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { randomBytes } from 'node:crypto';
-import { mkdtemp } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { connectionSchema } from '../src/core/observability.ts';
@@ -260,16 +260,23 @@ for (const backend of ['libsql', 'postgres'] as const) {
     await app.stop();
     // Exercise the fencing and atomic admission boundary with two live owners
     // against the same persistent adapter, including a partially written page.
-    const root = await mkdtemp(join(tmpdir(), 'poll-fencing-'));
-    const factory = createFactoryStorage(
-      backend === 'libsql'
+    const root = backend === 'libsql' ? await mkdtemp(join(tmpdir(), 'poll-fencing-')) : undefined;
+    let factory: ReturnType<typeof createFactoryStorage> | undefined;
+    t.after(async () => {
+      try {
+        await factory?.close();
+      } finally {
+        if (root) await rm(root, { recursive: true, force: true });
+      }
+    });
+    factory = createFactoryStorage(
+      root
         ? { provider: 'local', url: `file:${join(root, 'polls.db')}` }
         : {
             provider: 'postgres',
             connectionString: postgresUrl!,
           },
     );
-    t.after(() => factory.close());
     const store = new IntakeStorage(factory);
     const connection = connectionSchema.parse({
       id: `fencing-${randomBytes(6).toString('hex')}`,
@@ -382,8 +389,15 @@ for (const backend of ['libsql', 'postgres'] as const) {
 test('daily polling covers missed hours and resumes the committed page with a new owner', async t => {
   const root = await mkdtemp(join(tmpdir(), 'daily-poll-'));
   const url = 'file:' + join(root, 'poll.db');
-  let db = createFactoryStorage({ provider: 'local', url });
-  t.after(() => db.close());
+  let db: ReturnType<typeof createFactoryStorage> | undefined;
+  t.after(async () => {
+    try {
+      await db?.close();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  db = createFactoryStorage({ provider: 'local', url });
   let store = new IntakeStorage(db);
   const connection = connectionSchema.parse({
     id: 'daily',
@@ -429,6 +443,7 @@ test('daily polling covers missed hours and resumes the committed page with a ne
       await store.pause(connection, true);
       await store.pause(connection, false);
       await db.close();
+      db = undefined;
       db = createFactoryStorage({ provider: 'local', url });
       store = new IntakeStorage(db);
       await store.init([connection]);
@@ -450,20 +465,27 @@ test('daily polling covers missed hours and resumes the committed page with a ne
 for (const backend of ['libsql', 'postgres'] as const) {
   const skip = backend === 'postgres' && missingPostgres;
   test(`${backend} policy_updates_preserve_compatible_polling_progress`, { skip }, async t => {
-    const root = await mkdtemp(join(tmpdir(), 'scoped-poll-progress-'));
-    const storageConfig =
-      backend === 'libsql'
-        ? { provider: 'local' as const, url: `file:${join(root, 'polls.db')}` }
-        : {
-            provider: 'postgres' as const,
-            connectionString: postgresUrl!,
-          };
-    const original = new IntakeStorage(createFactoryStorage(storageConfig));
-    const restarted = new IntakeStorage(createFactoryStorage(storageConfig));
+    const root = backend === 'libsql' ? await mkdtemp(join(tmpdir(), 'scoped-poll-progress-')) : undefined;
+    const stores: ReturnType<typeof createFactoryStorage>[] = [];
     t.after(async () => {
-      await restarted.storage.close();
-      await original.storage.close();
+      try {
+        const closures = await Promise.allSettled(stores.map(storage => storage.close()));
+        const failures = closures.filter(result => result.status === 'rejected');
+        if (failures.length)
+          throw new AggregateError(
+            failures.map(result => result.reason),
+            'Could not close polling stores',
+          );
+      } finally {
+        if (root) await rm(root, { recursive: true, force: true });
+      }
     });
+    const storageConfig = root
+      ? { provider: 'local' as const, url: `file:${join(root, 'polls.db')}` }
+      : { provider: 'postgres' as const, connectionString: postgresUrl! };
+    stores.push(createFactoryStorage(storageConfig));
+    stores.push(createFactoryStorage(storageConfig));
+    const [original, restarted] = stores.map(storage => new IntakeStorage(storage));
     let now = Date.parse('2026-01-01T00:00:00Z');
     t.mock.method(Date, 'now', () => now);
     const connection = connectionSchema.parse({

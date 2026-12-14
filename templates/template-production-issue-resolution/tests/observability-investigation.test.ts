@@ -173,6 +173,14 @@ test('concurrent_approvals_preserve_the_accepted_transition', { timeout: 120000 
   for (const backend of backends)
     await t.test(backend, async subtest => {
       const wire = await investigationWire();
+      let closeRuntime: (() => Promise<void>) | undefined;
+      subtest.after(async () => {
+        try {
+          await closeRuntime?.();
+        } finally {
+          await wire.close();
+        }
+      });
       const gateForMove = () => ({
         arrived: latch(),
         commit: latch(),
@@ -193,10 +201,7 @@ test('concurrent_approvals_preserve_the_accepted_transition', { timeout: 120000 
           return result;
         },
       });
-      subtest.after(async () => {
-        await runtime.close();
-        await wire.close();
-      });
+      closeRuntime = () => runtime.close();
       wire.handle(repositoryResponse);
       const checkout = join(runtime.root, 'checkout');
       await mkdir(checkout);
@@ -1118,11 +1123,16 @@ test('handoff_restart_creates_one_investigation', { timeout: 120000 }, async t =
   for (const backend of backends)
     await t.test(backend, async subtest => {
       const wire = await investigationWire();
-      const runtime = await investigationRuntime({ backend, hybridSentry: true });
+      let closeRuntime: (() => Promise<void>) | undefined;
       subtest.after(async () => {
-        await runtime.close();
-        await wire.close();
+        try {
+          await closeRuntime?.();
+        } finally {
+          await wire.close();
+        }
       });
+      const runtime = await investigationRuntime({ backend, hybridSentry: true });
+      closeRuntime = () => runtime.close();
       const receiver = await runtime.sentryReceiver();
       const snapshot = issue('checkout-replay', { count: '10' });
       const modelRequests: any[] = [];
@@ -1329,7 +1339,7 @@ test('evidence_tools_enforce_binding_and_retention', { timeout: 120000 }, async 
     if (oversized) return json(request.response, { title: 'x'.repeat(270000) });
     if (request.url.pathname.endsWith('event-1/'))
       return json(request.response, {
-        project: { id: unrelated ? 'inventory' : 'checkout' },
+        projectID: unrelated ? 'inventory' : 'checkout',
         environment: 'production',
         title: 'Authorization: Bearer secret-token',
         request: { password: 'raw-request-secret' },
@@ -1373,6 +1383,9 @@ test('evidence_tools_enforce_binding_and_retention', { timeout: 120000 }, async 
   assert.match(JSON.stringify(stack), /checkout.ts:14/);
   assert.match(stack.uncertainty, /bounded/);
   assert.doesNotMatch(JSON.stringify(stack), /raw-request-secret|secret-token|vendor-secret|token=secret/);
+  unrelated = true;
+  assert.equal((await bound.call('observability_evidence', { kind: 'stack' })).status, 'denied');
+  unrelated = false;
   for (const [code, expected] of [
     [403, 'denied'],
     [404, 'expired'],
@@ -1449,7 +1462,9 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   let comparisonBase = '';
   let comparisons = 0;
   let publishedBranch = '';
+  let publishedOpen = true;
   let pullRequests = 0;
+  let issuesDisabled = false;
   wire.handle(request => {
     if (isRepositoryObject(request.url.pathname)) return repositoryResponse(request);
     if (request.url.pathname.startsWith('/repos/example/checkout/compare/')) {
@@ -1468,11 +1483,11 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
     }
     if (request.url.pathname === '/repos/example/checkout/pulls/23') {
       return json(request.response, {
-        state: 'open',
+        state: publishedOpen ? 'open' : 'closed',
         merged: false,
         html_url: 'https://github.com/example/checkout/pull/23',
-        head: { sha: publishedHead, ref: publishedBranch, repo: { full_name: 'example/checkout' } },
-        base: { ref: 'main', repo: { full_name: 'example/checkout' } },
+        head: { sha: publishedHead, ref: publishedBranch, repo: { full_name: 'Example/Checkout' } },
+        base: { ref: 'main', repo: { full_name: 'Example/Checkout' } },
       });
     }
     if (request.url.pathname === '/repos/example/checkout/pulls') {
@@ -1492,7 +1507,9 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
     assert.equal(request.url.pathname, '/repos/example/checkout/issues');
     if (request.method === 'POST') {
       issuePosts++;
-      issue = { number: 17, html_url: 'https://github.com/example/checkout/issues/17', body: request.body.body };
+      if (issuesDisabled) return json(request.response, {}, {}, 410);
+      const number = issuePosts === 1 ? 17 : 18;
+      issue = { number, html_url: `https://github.com/Example/Checkout/issues/${number}`, body: request.body.body };
       if (ambiguous) {
         request.response.destroy();
         return;
@@ -1510,7 +1527,7 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   assert.equal(issuePosts, 0);
   const issueMode = await runtime.deliver('issue-defect', 'issue-driven');
   const issueBound = await runtime.bind(issueMode.card);
-  await report(issueBound);
+  assert.equal((await report(issueBound, 'performance_regression')).next, 'observability_file_issue');
   await assert.rejects(issueBound.call('observability_file_issue', {}), /ambiguous/);
   assert.equal((await runtime.move(issueMode.card.id, 'closed')).status, 'rejected');
   await assert.rejects(issueBound.call('observability_file_issue', {}), /ambiguous/);
@@ -1523,6 +1540,14 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   assert.equal((await recovered.call('observability_file_issue', {})).number, 17);
   assert.equal(issuePosts, 1);
   assert.equal((await runtime.move(issueMode.card.id, 'closed')).status, 'accepted');
+  const disabled = await runtime.deliver('issues-disabled', 'issue-driven');
+  const disabledBound = await runtime.bind(disabled.card);
+  await report(disabledBound);
+  issuesDisabled = true;
+  await assert.rejects(disabledBound.call('observability_file_issue', {}), /GitHub Issues is disabled/);
+  issuesDisabled = false;
+  assert.equal((await disabledBound.call('observability_file_issue', {})).number, 18);
+  assert.equal(issuePosts, 3);
   const direct = await runtime.deliver('direct-defect', 'direct', { release: 'a'.repeat(40) });
   const investigator = await runtime.bind(direct.card);
   const listing = await investigator.call('observability_repository', { path: '' });
@@ -1617,7 +1642,22 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   assert.match(listed.diff, /A\tsensitive.cjs/);
   const added = await builder.call('observability_checkout', { operation: 'diff', path: 'sensitive.cjs' }, execution);
   assert.match(added.diff, /new file mode/);
+  assert.equal(added.incomplete, true, 'A truncated patch must be marked even before its final page');
   assert.doesNotMatch(added.diff, /private-value/);
+  assert.match(
+    JSON.stringify(await builder.call('observability_checkout', { operation: 'read', path: '.' }, execution)),
+    /require a file path/,
+  );
+  const oversized = await builder.call(
+    'observability_checkout',
+    {
+      operation: 'write',
+      path: 'large.txt',
+      content: '界'.repeat(22000),
+    },
+    execution,
+  );
+  assert.match(JSON.stringify(oversized), /64000 UTF-8 bytes/);
   const sensitive = await readPages('sensitive.cjs');
   assert.equal(sensitive.redacted, true);
   assert.equal(sensitive.text, padding + 'const [redacted]');
@@ -1767,6 +1807,16 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   );
   assert.equal(change.url, 'https://github.com/example/checkout/pull/23');
   assert.equal(pullRequests, 1);
+  publishedOpen = false;
+  const closedReview = await runtime.move(
+    direct.card.id,
+    'human-review',
+    { type: 'agent', bindingId: reviewer.binding.id },
+    reviewer.binding.id,
+  );
+  assert.equal(closedReview.status, 'rejected');
+  assert.match(closedReview.reason, /verified change request is closed/);
+  publishedOpen = true;
   const humanReview = await runtime.move(
     direct.card.id,
     'human-review',
@@ -1913,7 +1963,7 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
     await readFile(join(checkout, 'checkout.cjs'), 'utf8'),
     oldSource.replace('quantity > 1', 'quantity >= 1'),
   );
-  assert.equal(issuePosts, 1);
+  assert.equal(issuePosts, 3);
   assert.ok(
     (await runtime.integration.store.investigation(direct.incidentId))!.changeRequest,
     'Direct remediation must complete native verified review/publication through local provider fixtures',
@@ -2963,14 +3013,14 @@ test('failed verification reports diagnostics without including assertion values
     stderr:
       "TypeError: Cannot read properties of undefined (reading 'private-value') at /workspace/repo/tests/unit/cart.test.mjs:13:18",
   });
-  assert.match(located, /property access on a missing value.*tests\/unit\/cart.test.mjs:13/);
-  assert.doesNotMatch(located, /private-value|workspace/);
+  assert.match(located, /property access on a missing value/);
+  assert.doesNotMatch(located, /private-value|workspace|cart.test/);
   const compiler = verificationFailure({
     exitCode: 1,
     stderr: 'Error: bindings not loaded yet. private-request-body at tests/unit/component.test.mjs:10:36',
   });
-  assert.match(compiler, /asynchronous initialization.*tests\/unit\/component.test.mjs:10/);
-  assert.doesNotMatch(compiler, /private-request-body/);
+  assert.match(compiler, /asynchronous initialization/);
+  assert.doesNotMatch(compiler, /private-request-body|component.test/);
   assert.match(
     verificationFailure({ exitCode: 1, stderr: 'TypeError: dependency.method is not a function' }),
     /inspect runtime exports/,
@@ -2981,15 +3031,20 @@ test('sentry_metric_evidence_matches_the_alert_population', { timeout: 120000 },
   for (const backend of backends)
     await t.test(backend, async subtest => {
       const wire = await investigationWire();
+      let closeRuntime: (() => Promise<void>) | undefined;
+      subtest.after(async () => {
+        try {
+          await closeRuntime?.();
+        } finally {
+          await wire.close();
+        }
+      });
       const runtime = await investigationRuntime({
         backend,
         reconciliation: true,
         sentryEnvironments: ['production', 'unknown'],
       });
-      subtest.after(async () => {
-        await runtime.close();
-        await wire.close();
-      });
+      closeRuntime = () => runtime.close();
       const receiver = await runtime.sentryReceiver();
       const store = runtime.integration.store;
       const end = new Date().toISOString();
@@ -3275,11 +3330,16 @@ test('sentry_metric_evidence_matches_the_alert_population', { timeout: 120000 },
 
 test('metric periods and delayed reads preserve the current investigation', { timeout: 30000 }, async t => {
   const wire = await investigationWire();
-  const runtime = await investigationRuntime();
+  let closeRuntime: (() => Promise<void>) | undefined;
   t.after(async () => {
-    await runtime.close();
-    await wire.close();
+    try {
+      await closeRuntime?.();
+    } finally {
+      await wire.close();
+    }
   });
+  const runtime = await investigationRuntime();
+  closeRuntime = () => runtime.close();
   const incident = await runtime.deliver('measurement', 'sentry', {
     references: [{ kind: 'issue', id: 'measurement' }],
     metric: {
@@ -3320,7 +3380,15 @@ test('metric periods and delayed reads preserve the current investigation', { ti
   }
   const held = new Promise<WireRequest>(resolve => wire.handle(request => resolve(request)));
   const delayed = session.call('observability_evidence', { kind: 'issue' });
-  const providerRequest = await held;
+  const providerRequest = await Promise.race([
+    held,
+    delayed.then(
+      () => assert.fail('Evidence resolved before reaching the provider'),
+      (error: unknown) => {
+        throw new Error('Evidence failed before reaching the provider', { cause: error });
+      },
+    ),
+  ]);
   const store = runtime.integration.store;
   const old = (await store.incident(incident.incidentId))!;
   await store.receive(incident.connection, 'sentry', 'changed-release', {
@@ -3344,11 +3412,16 @@ test('metric periods and delayed reads preserve the current investigation', { ti
 
 test('a superseded approval recovers on the original card after poll and webhook delivery', async t => {
   const wire = await investigationWire();
-  const runtime = await investigationRuntime({ hybridSentry: true, sentryRemediation: 'direct' });
+  let closeRuntime: (() => Promise<void>) | undefined;
   t.after(async () => {
-    await runtime.close();
-    await wire.close();
+    try {
+      await closeRuntime?.();
+    } finally {
+      await wire.close();
+    }
   });
+  const runtime = await investigationRuntime({ hybridSentry: true, sentryRemediation: 'direct' });
+  closeRuntime = () => runtime.close();
   const snapshot = issue('waiting-incident');
   wire.handle(request => {
     if (request.url.hostname === 'de.sentry.io') return json(request.response, [snapshot]);
@@ -3467,6 +3540,14 @@ test('a connection claim failure isolates both workers and the original items re
 test('a registered provider polls its own origin and supplies scoped evidence to the session', async t => {
   const { genericProvider } = await import('../src/extensions/observability/providers/generic.ts');
   const wire = await investigationWire();
+  let closeRuntime: (() => Promise<void>) | undefined;
+  t.after(async () => {
+    try {
+      await closeRuntime?.();
+    } finally {
+      await wire.close();
+    }
+  });
   const origin = 'https://monitor.example.test';
   wire.handle(request => {
     assert.equal(request.url.origin, origin);
@@ -3506,10 +3587,7 @@ test('a registered provider polls its own origin and supplies scoped evidence to
       },
     },
   });
-  t.after(async () => {
-    await runtime.close();
-    await wire.close();
-  });
+  closeRuntime = () => runtime.close();
   const connection = runtime.config.connections.find(c => c.provider === 'inventory-monitor')!;
   const poll = runtime.polling();
   await poll.start();

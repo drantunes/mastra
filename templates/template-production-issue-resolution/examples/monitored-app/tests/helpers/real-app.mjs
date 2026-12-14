@@ -66,6 +66,7 @@ export function initializeRepository(root) {
   git(root, 'config', 'user.name', 'Local proof');
   git(root, 'config', 'user.email', 'local-proof@example.invalid');
   git(root, 'config', 'commit.gpgsign', 'false');
+  git(root, 'config', 'core.hooksPath', '.git/fixture-hooks');
   git(root, 'config', 'demo.monitoredApp', 'true');
   git(root, 'add', '.');
   git(root, 'commit', '-m', 'test: record demonstration baseline');
@@ -209,7 +210,7 @@ export async function startApp(t, root, options = {}, retries = 2) {
       '--port',
       String(port),
     ],
-    { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] },
+    { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' },
   );
   let output = '';
   let startupError;
@@ -223,19 +224,25 @@ export async function startApp(t, root, options = {}, retries = 2) {
   child.stderr.on('data', data => {
     output = (output + data).slice(-16000);
   });
-  let stopped = false;
-  const stop = async () => {
-    if (stopped) return;
-    stopped = true;
-    if (child.exitCode !== null || child.signalCode !== null || startupError) return;
-    child.kill('SIGTERM');
-    const timer = setTimeout(() => child.kill('SIGKILL'), 5000);
+  function signalGroup(signal) {
     try {
-      await closed;
-    } finally {
-      clearTimeout(timer);
+      if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, signal);
+      else child.kill(signal);
+    } catch (error) {
+      if (error.code !== 'ESRCH') throw error;
     }
-  };
+  }
+  let stopping;
+  const stop = () =>
+    (stopping ??= (async () => {
+      signalGroup('SIGTERM');
+      const timer = setTimeout(() => signalGroup('SIGKILL'), 5000);
+      try {
+        await closed;
+      } finally {
+        clearTimeout(timer);
+      }
+    })());
   t.after(stop);
   cleanups.get(root).push(stop);
   const deadline = Date.now() + 60000;

@@ -307,9 +307,8 @@ export async function readSentryEvidence({
       return result('unavailable', 'Provider unavailable or rate limited; no unrestricted fallback.');
     const data = object(response.value);
     if (
-      (kind === 'issue' || kind === 'stack') &&
-      data.project &&
-      String(object(data.project).id || data.project) !== incident.signal.project
+      (kind === 'issue' && String(object(data.project).id) !== incident.signal.project) ||
+      (kind === 'stack' && String(data.projectID) !== incident.signal.project)
     )
       return result('denied', 'Provider returned unrelated project evidence.');
     if (kind === 'release' || kind === 'deploys') {
@@ -319,7 +318,9 @@ export async function readSentryEvidence({
       )
         return result('denied', 'Release project membership could not be established.');
       if (kind === 'deploys') {
-        response = await readJson(new URL(`${path}deploys/`, settings.origin), settings.token, signal);
+        const url = new URL(`${path}deploys/`, settings.origin);
+        url.searchParams.set('project', incident.signal.project);
+        response = await readJson(url, settings.token, signal);
         if (response.status !== 200)
           return result(
             response.status === 403 ? 'denied' : response.status === 404 ? 'expired' : 'unavailable',

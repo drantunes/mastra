@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHmac, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer as httpServer, request as httpRequest } from 'node:http';
 import type { ServerResponse } from 'node:http';
 import { createServer as httpsServer } from 'node:https';
@@ -48,7 +48,7 @@ import { json } from './sentry-server.ts';
 const require = createRequire(import.meta.url);
 // This is the already-installed HTTP transport, not a substitute for fetch.
 const { Agent, getGlobalDispatcher, setGlobalDispatcher } = require('undici');
-type Dispatch = (options: any, handler: any) => boolean;
+type Dispatch = { matches: (origin: URL) => boolean; dispatch: (options: any, handler: any) => boolean };
 const wireDispatchers: Dispatch[] = [];
 let baseDispatcher: ReturnType<typeof getGlobalDispatcher>;
 
@@ -148,114 +148,135 @@ export async function investigationWire(options: { modelOnly?: boolean; pretriag
   const root = await mkdtemp(join(tmpdir(), 'investigation-wire-'));
   const ca = join(root, 'cert.pem');
   const key = join(root, 'key.pem');
-  execFileSync(
-    'openssl',
-    [
-      'req',
-      '-x509',
-      '-newkey',
-      'rsa:2048',
-      '-nodes',
-      '-keyout',
-      key,
-      '-out',
-      ca,
-      '-days',
-      '1',
-      '-subj',
-      '/CN=de.sentry.io',
-      '-addext',
-      'subjectAltName=DNS:de.sentry.io,DNS:api.github.com',
-    ],
-    { stdio: 'ignore' },
-  );
-  const requests: WireRequest[] = [];
-  let handler = (request: WireRequest) => json(request.response, []);
-  const receive: import('node:http').RequestListener = async (req, response) => {
-    const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
-    const text = Buffer.concat(chunks).toString();
-    const request = {
-      url: new URL(req.url!, `https://${req.headers.host}`),
-      method: req.method!,
-      body: text ? JSON.parse(text) : undefined,
-      authorization: req.headers.authorization || '',
-      response,
-    };
-    requests.push(request);
-    handler(request);
-  };
-  const server = httpsServer({ key: await readFile(key), cert: await readFile(ca) }, receive);
-  const model = httpServer(receive);
-  model.listen(0, '127.0.0.1');
-  await once(model, 'listening');
-  const modelAddress = model.address();
-  assert.ok(modelAddress && typeof modelAddress === 'object');
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const address = server.address();
-  assert.ok(address && typeof address === 'object');
-  const certificate = await readFile(ca);
-  // The connector cannot use an origin's host/port: its only TCP destination
-  // is this fixture's literal loopback address and allocated port.
-  const agent = new Agent({
-    connect(_options: unknown, callback: (error: Error | null, socket?: any) => void) {
-      const socket = tlsConnect({ host: '127.0.0.1', port: address.port, servername: 'de.sentry.io', ca: certificate });
-      socket.once('secureConnect', () => callback(null, socket));
-      socket.once('error', (error: Error) => callback(error));
-    },
-  });
-  // Deny unknown destinations before the transport can open a socket. The
-  // scripted Factory model has a literal loopback URL, never a public origin.
-  const modelOnly = options.modelOnly === true;
-  const pretriageOrigin = options.pretriageEndpoint && new URL(options.pretriageEndpoint).origin;
-  const dispatch: Dispatch = (options, handler) => {
-    const origin = new URL(String(options.origin));
-    if (
-      origin.origin === `http://127.0.0.1:${modelAddress.port}` ||
-      (origin.hostname === '127.0.0.1' && origin.origin === pretriageOrigin)
-    )
-      return baseDispatcher.dispatch(options, handler);
-    if (
-      !modelOnly &&
-      ['https://de.sentry.io', 'https://api.github.com', 'https://monitor.example.test'].includes(origin.origin)
-    )
-      return agent.dispatch(options, handler);
-    return false;
-  };
-  if (!wireDispatchers.length) {
-    baseDispatcher = getGlobalDispatcher();
-    setGlobalDispatcher({
-      dispatch(options: any, handler: any) {
-        for (const route of wireDispatchers.toReversed()) if (route(options, handler)) return true;
-        handler.onError(new Error(`Network destination outside local fixtures: ${options.origin}`));
-        return false;
-      },
-      close: () => Promise.resolve(),
-      destroy: () => Promise.resolve(),
-    });
+  const listeners: ReturnType<typeof httpServer>[] = [];
+  async function cleanup() {
+    await Promise.all(
+      listeners.map(
+        server =>
+          new Promise<void>(resolve => {
+            server.close(() => resolve());
+            server.closeAllConnections();
+          }),
+      ),
+    );
+    await rm(root, { recursive: true, force: true });
   }
-  wireDispatchers.push(dispatch);
-  return {
-    modelEndpoint: `http://127.0.0.1:${modelAddress.port}/v1`,
-    requests,
-    handle(fn: typeof handler) {
-      handler = fn;
-    },
-    async close() {
-      const index = wireDispatchers.indexOf(dispatch);
-      if (index < 0) return;
-      wireDispatchers.splice(index, 1);
-      if (!wireDispatchers.length) setGlobalDispatcher(baseDispatcher);
-      await agent.destroy();
-      server.closeAllConnections();
-      model.closeAllConnections();
-      await Promise.all([
-        new Promise<void>(r => server.close(() => r())),
-        new Promise<void>(r => model.close(() => r())),
-      ]);
-    },
-  };
+  try {
+    execFileSync(
+      'openssl',
+      [
+        'req',
+        '-x509',
+        '-newkey',
+        'rsa:2048',
+        '-nodes',
+        '-keyout',
+        key,
+        '-out',
+        ca,
+        '-days',
+        '1',
+        '-subj',
+        '/CN=de.sentry.io',
+        '-addext',
+        'subjectAltName=DNS:de.sentry.io,DNS:api.github.com',
+      ],
+      { stdio: 'ignore' },
+    );
+    const requests: WireRequest[] = [];
+    let handler = (request: WireRequest) => json(request.response, []);
+    const receive: import('node:http').RequestListener = async (req, response) => {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const text = Buffer.concat(chunks).toString();
+      const request = {
+        url: new URL(req.url!, `https://${req.headers.host}`),
+        method: req.method!,
+        body: text ? JSON.parse(text) : undefined,
+        authorization: req.headers.authorization || '',
+        response,
+      };
+      requests.push(request);
+      handler(request);
+    };
+    const server = httpsServer({ key: await readFile(key), cert: await readFile(ca) }, receive);
+    const model = httpServer(receive);
+    listeners.push(model, server);
+    model.listen(0, '127.0.0.1');
+    await once(model, 'listening');
+    const modelAddress = model.address();
+    assert.ok(modelAddress && typeof modelAddress === 'object');
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    const certificate = await readFile(ca);
+    // The connector cannot use an origin's host/port: its only TCP destination
+    // is this fixture's literal loopback address and allocated port.
+    const agent = new Agent({
+      connect(_options: unknown, callback: (error: Error | null, socket?: any) => void) {
+        const socket = tlsConnect({
+          host: '127.0.0.1',
+          port: address.port,
+          servername: 'de.sentry.io',
+          ca: certificate,
+        });
+        socket.once('secureConnect', () => callback(null, socket));
+        socket.once('error', (error: Error) => callback(error));
+      },
+    });
+    // Deny unknown destinations before the transport can open a socket. The
+    // scripted Factory model has a literal loopback URL, never a public origin.
+    const modelOnly = options.modelOnly === true;
+    const pretriageOrigin = options.pretriageEndpoint && new URL(options.pretriageEndpoint).origin;
+    const modelOrigin = `http://127.0.0.1:${modelAddress.port}`;
+    const local = (origin: URL) =>
+      origin.origin === modelOrigin || (origin.hostname === '127.0.0.1' && origin.origin === pretriageOrigin);
+    const dispatch: Dispatch = {
+      matches: origin =>
+        local(origin) ||
+        (!modelOnly &&
+          ['https://de.sentry.io', 'https://api.github.com', 'https://monitor.example.test'].includes(origin.origin)),
+      dispatch: (options, handler) =>
+        (local(new URL(String(options.origin))) ? baseDispatcher : agent).dispatch(options, handler),
+    };
+    if (!wireDispatchers.length) {
+      baseDispatcher = getGlobalDispatcher();
+      setGlobalDispatcher({
+        dispatch(options: any, handler: any) {
+          const origin = new URL(String(options.origin));
+          const route = wireDispatchers.findLast(route => route.matches(origin));
+          if (route) return route.dispatch(options, handler);
+          handler.onError(new Error(`Network destination outside local fixtures: ${options.origin}`));
+          return false;
+        },
+        close: () => Promise.resolve(),
+        destroy: () => Promise.resolve(),
+      });
+    }
+    wireDispatchers.push(dispatch);
+    return {
+      modelEndpoint: `http://127.0.0.1:${modelAddress.port}/v1`,
+      requests,
+      handle(fn: typeof handler) {
+        handler = fn;
+      },
+      async close() {
+        const index = wireDispatchers.indexOf(dispatch);
+        if (index < 0) return;
+        wireDispatchers.splice(index, 1);
+        if (!wireDispatchers.length) setGlobalDispatcher(baseDispatcher);
+        try {
+          await agent.destroy();
+        } finally {
+          await cleanup();
+        }
+      },
+    };
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
 }
 
 export async function investigationRuntime(
@@ -276,11 +297,27 @@ export async function investigationRuntime(
   } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), 'investigation-factory-'));
+  const cleanup: (() => Promise<void>)[] = [];
+  try {
+    return await startInvestigationRuntime(root, options, cleanup);
+  } catch (error) {
+    for (const close of cleanup.reverse()) await close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+async function startInvestigationRuntime(
+  root: string,
+  options: NonNullable<Parameters<typeof investigationRuntime>[0]>,
+  startupCleanup: (() => Promise<void>)[],
+) {
   const storageConfig =
     options.backend === 'postgres'
       ? { provider: 'postgres' as const, connectionString: process.env.F4_TEST_POSTGRES_URL! }
       : { provider: 'local' as const, url: `file:${join(root, 'factory.db')}` };
   const storage = createFactoryStorage(storageConfig);
+  startupCleanup.push(() => storage.close());
   const env = {
     OPENAI_API_KEY: 'fixture-only',
     SIGNING_0: `whsec_${Buffer.alloc(32, 1).toString('base64')}`,
@@ -340,6 +377,7 @@ export async function investigationRuntime(
     },
     idleSessionUnload: false,
   });
+  startupCleanup.push(() => factory.shutdown());
   const prepared = await factory.prepare();
   const mastra = new Mastra(prepared);
   await mastra.getStorage()?.init();
@@ -480,12 +518,14 @@ export async function investigationRuntime(
     return { connection, incidentId: claim.incident.id };
   }
   let receiver: ReturnType<typeof httpServer> | undefined;
+  const receiverHandlers = new Set<Promise<void>>();
   async function closeReceiver() {
     if (!receiver) return;
     const server = receiver;
     receiver = undefined;
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
+    await Promise.all(receiverHandlers);
   }
   async function webhookReceiver(
     connection: Connection,
@@ -497,7 +537,7 @@ export async function investigationRuntime(
       .routes(ctx)
       .find(route => route.method === 'POST' && route.path === '/webhooks/observability/:connectionId')!;
     app.post(route.path, (route as any).handler);
-    receiver = httpServer(async (req, res) => {
+    async function respond(req: import('node:http').IncomingMessage, res: ServerResponse) {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const response = await app.fetch(
@@ -509,6 +549,13 @@ export async function investigationRuntime(
       );
       res.writeHead(response.status, Object.fromEntries(response.headers));
       res.end(Buffer.from(await response.arrayBuffer()));
+    }
+    receiver = httpServer((req, res) => {
+      const handler = respond(req, res)
+        .catch(() => res.destroy())
+        .then(() => {});
+      receiverHandlers.add(handler);
+      void handler.finally(() => receiverHandlers.delete(handler));
     });
     receiver.listen(0, '127.0.0.1');
     await once(receiver, 'listening');
@@ -790,21 +837,33 @@ export async function investigationRuntime(
     completeInvokedPhase,
     move,
     async restartObservability({ keepPrevious = false } = {}) {
-      if (reopenedStorage && keepPrevious) concurrentStores.push(reopenedStorage);
-      else await reopenedStorage?.close();
-      reopenedStorage = createFactoryStorage(storageConfig);
-      const replacement = new ObservabilityIntegration(config, reopenedStorage, env, adapters, github);
-      await replacement.prepare();
-      replacement.routes(ctx);
-      replacement.boardEngine(boardContext);
-      integration = replacement;
+      const previous = reopenedStorage;
+      const next = createFactoryStorage(storageConfig);
+      try {
+        const replacement = new ObservabilityIntegration(config, next, env, adapters, github);
+        await replacement.prepare();
+        replacement.routes(ctx);
+        replacement.boardEngine(boardContext);
+        integration = replacement;
+        reopenedStorage = next;
+      } catch (error) {
+        await next.close();
+        throw error;
+      }
+      if (previous && keepPrevious) concurrentStores.push(previous);
+      else await previous?.close();
     },
     async close() {
-      await closeReceiver();
-      await factory.shutdown();
-      await reopenedStorage?.close();
-      await Promise.all(concurrentStores.map(store => store.close()));
-      await storage.close();
+      try {
+        await closeReceiver();
+        await factory.shutdown();
+      } finally {
+        const closed = await Promise.allSettled(
+          [reopenedStorage, ...concurrentStores, storage].map(store => store?.close()),
+        );
+        await rm(root, { recursive: true, force: true });
+        for (const result of closed) if (result.status === 'rejected') throw result.reason;
+      }
     },
   };
 }

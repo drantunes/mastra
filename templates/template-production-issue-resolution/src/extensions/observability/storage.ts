@@ -56,6 +56,7 @@ const schemas: CollectionSchema[] = [...Object.values(tables), pollProgressTable
           readyAt: { type: 'bigint' as const, default: 0 },
         }
       : {}),
+    ...(name === tables.occurrences ? { mode: { type: 'text' as const, nullable: true } } : {}),
     ...(name === bindingTable ? { cardId: { type: 'text' as const, nullable: true } } : {}),
     ...(name === tables.buildIntents
       ? {
@@ -76,6 +77,7 @@ const schemas: CollectionSchema[] = [...Object.values(tables), pollProgressTable
     ...(queueTables.includes(name) || name === tables.issueActions
       ? [{ name: `${name}_ready`, columns: ['connection', 'runnable', 'readyAt', 'id'] }]
       : []),
+    ...(name === tables.occurrences ? [{ name: `${name}_mode_incident`, columns: ['mode', 'incident', 'id'] }] : []),
     ...(name === bindingTable ? [{ name: `${name}_card`, columns: ['cardId', 'id'] }] : []),
     ...(name === tables.issueActions
       ? [{ name: `${name}_connection_incident`, columns: ['connection', 'incident'] }]
@@ -178,7 +180,7 @@ export type Investigation = {
   recordedAt: string;
   evidence?: { bindingId: string; citations: string[]; statuses: string[] };
   capabilityStatuses?: Record<string, string>;
-  issue?: { status: 'intent' | 'ambiguous' | 'complete'; marker: string; url?: string; number?: number };
+  issue?: { status: 'intent' | 'ambiguous' | 'rejected' | 'complete'; marker: string; url?: string; number?: number };
   comparisonTarget?: string;
   comparisonBase?: string;
   verification?: { bindingId: string; commit: string; commands: string[] };
@@ -447,6 +449,7 @@ function eligibility(connection: Connection, incident: Incident): string {
 
 type CardBinding = { cardId: string; application: Application };
 type TerminalCardEntry = { cardId: string; enteredAt: string };
+type ObservedTerminalEntry = TerminalCardEntry & { incidentVersion: number };
 
 function scopedIncidentId(connection: Connection, provider: string, signal: Signal) {
   return identity(
@@ -472,6 +475,30 @@ export class IntakeStorage {
   }
   async init(connections: Connection[]): Promise<void> {
     await this.storage.ensureCollections(schemas);
+    // Backfill the occurrence projection in bounded batches. Null rows remain
+    // readable while an older replica is still writing them.
+    let occurrenceCursor: string | undefined;
+    for (;;) {
+      const next = await this.storage.withTransaction(async ops => {
+        const legacy = await ops.findMany<Row<{ mode: Signal['countMode'] }>>(
+          tables.occurrences,
+          { mode: null },
+          {
+            orderBy: [['id', 'asc']],
+            limit: 100,
+            ...(occurrenceCursor ? { cursor: { values: [occurrenceCursor] } } : {}),
+          },
+        );
+        for (const row of legacy) {
+          const { mode } = row.data;
+          if (mode === 'event' || mode === 'snapshot')
+            await ops.updateMany(tables.occurrences, { id: row.id, mode: null }, { mode });
+        }
+        return legacy.length === 100 ? legacy.at(-1)!.id : undefined;
+      });
+      if (next === undefined) break;
+      occurrenceCursor = next;
+    }
     for (const connection of connections) {
       // Initialize once; an operator pause and budget survive configuration reload/restart.
       let createdGuard = false;
@@ -690,7 +717,7 @@ export class IntakeStorage {
     connection: Connection,
     provider: string,
     signal: Signal,
-  ): Promise<TerminalCardEntry | undefined> {
+  ): Promise<ObservedTerminalEntry | undefined> {
     if (!this.terminalCardEntry || provider !== 'sentry' || signal.status !== 'open') return;
     const id = scopedIncidentId(connection, provider, safeSignal(signal));
     const previous = await this.incident(id);
@@ -698,10 +725,10 @@ export class IntakeStorage {
     const binding = await this.cardBinding(id);
     if (!binding?.cardId) return;
     // The native card read shares the connection pool. Read it before the
-    // receipt transaction and recheck the entry when a handoff moves the card.
+    // receipt transaction. Recheck its entry before invalidating an incident.
     const enteredAt = await this.terminalCardEntry(binding);
     if (enteredAt && Date.parse(signal.observedAt) > Date.parse(enteredAt))
-      return { cardId: binding.cardId, enteredAt };
+      return { cardId: binding.cardId, enteredAt, incidentVersion: previous.version };
   }
   private async receiveInTransaction(
     ops: FactoryStorageOps,
@@ -710,7 +737,7 @@ export class IntakeStorage {
     provider: string,
     delivery: string,
     signal: Signal,
-    terminalEntry: TerminalCardEntry | undefined,
+    terminalEntry: ObservedTerminalEntry | undefined,
     authoritativeBeforeRevision?: number,
   ): Promise<{ duplicate: boolean; incidentId: string }> {
     signal = safeSignal(signal);
@@ -735,6 +762,7 @@ export class IntakeStorage {
         id: occurrenceId,
         connection: connection.id,
         incident: incidentId,
+        mode: signal.countMode,
         data: { incidentId, mode: signal.countMode, observedAt: signal.observedAt },
       });
     const previous = (await ops.findOne<Row<Incident>>(tables.incidents, { id: incidentId }))?.data;
@@ -784,7 +812,7 @@ export class IntakeStorage {
     let terminalRecurrence = false;
     if (
       terminalEntry &&
-      previous &&
+      previous?.version === terminalEntry.incidentVersion &&
       !meaningful &&
       !ambiguous &&
       !actionObservation.confirmation &&
@@ -799,7 +827,9 @@ export class IntakeStorage {
       )?.data;
       // Compare with admitted intake evidence. The retired action's readback
       // may already include the incoming occurrence.
-      terminalRecurrence = binding?.cardId === terminalEntry.cardId;
+      terminalRecurrence =
+        binding?.cardId === terminalEntry.cardId &&
+        (await this.terminalCardEntry?.(binding)) === terminalEntry.enteredAt;
     }
     const incident: Incident = previous
       ? { ...previous }
@@ -820,7 +850,8 @@ export class IntakeStorage {
           reconcile: false,
           history: [],
         };
-    if (terminalRecurrence) incident.terminalRecurrence = terminalEntry;
+    if (terminalRecurrence && terminalEntry)
+      incident.terminalRecurrence = { cardId: terminalEntry.cardId, enteredAt: terminalEntry.enteredAt };
     else if (meaningful || ambiguous || actionObservation.recurrence) delete incident.terminalRecurrence;
     if (newEvent) incident.distinctEvents = (incident.distinctEvents ?? 0) + 1;
     if (provider === 'sentry') {
@@ -859,10 +890,12 @@ export class IntakeStorage {
     if (snapshotChanged) {
       // Only a new snapshot needs historical overlap reconciliation. Ordinary
       // event receipts increment stored counters without reading history.
-      const events = await ops.findMany<Row<{ mode: string; observedAt: string }>>(tables.occurrences, {
-        incident: incidentId,
-      });
-      const uncovered = events.filter(row => row.data.mode === 'event' && outsideSnapshot(row.data.observedAt)).length;
+      type Occurrence = Row<{ mode: string; observedAt: string }>;
+      const events = await ops.findMany<Occurrence>(tables.occurrences, { incident: incidentId, mode: 'event' });
+      const legacy = await ops.findMany<Occurrence>(tables.occurrences, { incident: incidentId, mode: null });
+      const uncovered = [...events, ...legacy].filter(
+        row => row.data.mode === 'event' && outsideSnapshot(row.data.observedAt),
+      ).length;
       incident.count = Math.max(incident.count, incident.snapshotCount + uncovered);
     }
     if (Date.parse(signal.firstSeen || signal.observedAt) < Date.parse(incident.firstSeen))
@@ -978,6 +1011,7 @@ export class IntakeStorage {
       const now = Date.now();
       if (Math.max(state.nextDue, state.retryAt, state.leaseUntil, budget?.data.retryAt || 0) > now) return;
       const settings = connection.polling!;
+      if (settings.overlapMs >= settings.lookbackMs) throw new Error('Overlap must be smaller than lookback');
       state.claimRevision = guard.revision;
       state.quota = quota;
       state.owner = owner;
@@ -1007,6 +1041,7 @@ export class IntakeStorage {
     signals: Signal[],
     nextCursor?: string,
     retainedFrom?: string,
+    quotaRetryAt?: number,
   ): Promise<boolean> {
     const { connection } = claim;
     if (signals.length > connection.polling!.pageSize || (nextCursor && nextCursor.length > 500))
@@ -1028,7 +1063,13 @@ export class IntakeStorage {
           guard,
           claim.connection,
           claim.connection.provider,
-          `poll:${identity(signal.project, signal.kind, signal.incidentId, signal.occurrenceId)}`,
+          `poll:${identity(
+            signal.project,
+            signal.kind,
+            signal.incidentId,
+            signal.occurrenceId,
+            ...(connection.policy.environments.length > 1 ? [signal.environment] : []),
+          )}`,
           signal,
           terminalEntry,
           claim.state.claimRevision,
@@ -1049,6 +1090,7 @@ export class IntakeStorage {
           };
         }
       }
+      if (quotaRetryAt !== undefined) await this.deferPollQuota(ops, claim.quota, quotaRetryAt);
       state.pages++;
       state.cursor = nextCursor;
       state.backlog = Boolean(nextCursor);
@@ -1082,16 +1124,15 @@ export class IntakeStorage {
       }
       state.health = health;
       releasePollLease(state);
-      if (health === 'throttled') {
-        const quota = (await ops.findOne<Row<Quota>>(tables.quotas, { id: claim.quota }))?.data;
-        await ops.upsertOne(tables.quotas, ['id'], {
-          id: claim.quota,
-          connection: claim.quota,
-          data: { retryAt: Math.max(state.retryAt, quota?.retryAt || 0), revision: (quota?.revision || 0) + 1 },
-        });
-      }
+      if (health === 'throttled') await this.deferPollQuota(ops, claim.quota, state.retryAt);
       await ops.updateMany(tables.polls, { id: claim.connection.id }, { data: state });
     });
+  }
+  private async deferPollQuota(ops: FactoryStorageOps, id: string, retryAt: number) {
+    const quota = await ops.updateAtomic<Row<Quota>>(tables.quotas, { id }, row => ({
+      data: { retryAt: Math.max(retryAt, row.data.retryAt), revision: row.data.revision + 1 },
+    }));
+    if (!quota) throw new Error('Provider quota unavailable');
   }
   async releasePoll(claim: PollClaim): Promise<void> {
     await this.transaction(claim.connection.id, async (ops, guard) => {
@@ -1426,7 +1467,8 @@ export class IntakeStorage {
         !report ||
         report.version !== version ||
         report.workItemId !== cardId ||
-        !intentRow
+        intentRow?.data.version !== version ||
+        intentRow.data.cardId !== cardId
       )
         return false;
       const data = { ...intentRow.data, transitionPending: false };
@@ -1438,6 +1480,8 @@ export class IntakeStorage {
           data,
           recoveryPending: false,
           recoveryPendingAt: null,
+          recoveryAttempts: 0,
+          recoveryNextAt: 0,
         },
       );
       return true;

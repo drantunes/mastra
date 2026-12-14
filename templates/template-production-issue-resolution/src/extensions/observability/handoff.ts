@@ -36,6 +36,8 @@ export function terminalCardEntry(card: Pick<Card, 'stages' | 'stageHistory'>) {
 export class HandoffWorker extends MastraWorker {
   readonly name = 'observability-native-handoff';
   private running = false;
+  private stopping?: Promise<void>;
+  private restartRequested = false;
   private timer?: ReturnType<typeof setTimeout>;
   private inFlight?: Promise<void>;
   constructor(
@@ -50,7 +52,13 @@ export class HandoffWorker extends MastraWorker {
   get isRunning() {
     return this.running;
   }
-  async start() {
+  async start(): Promise<void> {
+    if (this.stopping) {
+      this.restartRequested = true;
+      await this.stopping;
+      if (this.restartRequested) return this.start();
+      return;
+    }
     if (this.running) return;
     this.running = true;
     this.schedule(0);
@@ -492,7 +500,16 @@ export class HandoffWorker extends MastraWorker {
     if (!started && canStart(item)) throw new Error('Investigation revision contention');
     await this.store.finishHandoff(connection, claim, { workItemId: item.id, investigationStarted: started });
   }
-  async stop() {
+  stop(): Promise<void> {
+    this.restartRequested = false;
+    if (!this.stopping) {
+      this.stopping = this.stopCurrentRun().finally(() => {
+        this.stopping = undefined;
+      });
+    }
+    return this.stopping;
+  }
+  private async stopCurrentRun() {
     this.running = false;
     if (this.timer) clearTimeout(this.timer);
     await this.inFlight;

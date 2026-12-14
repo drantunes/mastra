@@ -285,6 +285,7 @@ for (const backend of ['libsql', 'postgres'] as const) {
     await store.init([connection]);
     const quota = connection.id;
     await store.ensurePollQuota(quota);
+    t.mock.timers.enable({ apis: ['Date'] });
     const first = await store.claimPoll(connection, 'old-owner', quota);
     assert.ok(first);
     await assert.rejects(
@@ -299,7 +300,7 @@ for (const backend of ['libsql', 'postgres'] as const) {
     assert.equal(persisted.incidents.length, 0);
     assert.equal((await store.pollSchedule(connection))!.cursor, undefined);
     assert.equal(await store.claimPoll(connection, 'contender', quota), undefined, 'A live lease cannot be stolen');
-    await setTimeout(1050);
+    t.mock.timers.tick(1050);
     const replacement = await store.claimPoll(connection, 'replacement', quota);
     assert.ok(replacement);
     assert.equal(await store.completePoll(first, [signal('late-owner')], 'stale-cursor'), false);

@@ -115,7 +115,10 @@ test('repeated and concurrent setup repairs scaffold keys while preserving all e
     const first = await readFile(join(root, '.env'), 'utf8');
     const values = parseEnv(first);
     assert.equal(Buffer.from(values.FACTORY_CREDENTIAL_ENCRYPTION_KEY!, 'base64').length, 32);
-    if (existing !== undefined) assert.ok(first.startsWith(existing));
+    if (existing !== undefined) {
+      const { FACTORY_CREDENTIAL_ENCRYPTION_KEY: _old, ...before } = parseEnv(existing);
+      assert.deepEqual(Object.fromEntries(Object.keys(before).map(key => [key, values[key]])), before);
+    }
     await node(['scripts/setup.mjs'], root);
     assert.equal(await readFile(join(root, '.env'), 'utf8'), first);
     assert.equal((await stat(join(root, '.env'))).mode & 0o777, 0o600);

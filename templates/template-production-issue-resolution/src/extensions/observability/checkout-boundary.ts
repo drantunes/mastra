@@ -59,6 +59,8 @@ const [root, app, files] = process.argv.slice(1);
 const checked = validate(fs, path, root, app, JSON.parse(files));
 process.stdout.write(JSON.stringify({ root: checked.root, application: checked.application }));`;
 
+export const checkoutFileLimit = 64000;
+
 export function textPage(source: string, safe: string, offset: number) {
   if (!Number.isSafeInteger(offset) || offset < 0 || offset > safe.length) throw new Error('Invalid read offset');
   // Keep the serialized response below the sandbox's 4096-byte stdout cap,
@@ -74,7 +76,9 @@ export function textPage(source: string, safe: string, offset: number) {
 }
 
 const pageSource = `function page(source, offsetArg) {
-  return (${textPage.toString()})(source, (${redactSensitiveText.toString()})(source), Number(offsetArg ?? 0));
+  let incomplete = false;
+  const safe = (${redactSensitiveText.toString()})(source, () => { incomplete = true; });
+  return { ...(${textPage.toString()})(source, safe, Number(offsetArg ?? 0)), ...(incomplete ? { incomplete: true } : {}) };
 }`;
 
 export const checkoutFileScript = `${validation}
@@ -88,7 +92,7 @@ if (operation === 'write') {
   fs.writeFileSync(target, content, { flag: 'w' });
 } else {
   const stat = fs.statSync(target);
-  if (!stat.isFile() || stat.size > 64000) throw new Error('File unavailable');
+  if (!stat.isFile() || stat.size > ${checkoutFileLimit}) throw new Error('File unavailable');
   const source = fs.readFileSync(target, 'utf8');
   process.stdout.write(JSON.stringify(page(source, offsetArg)));
 }`;
@@ -98,7 +102,9 @@ export const checkoutDiffScript = `${validation}
 ${pageSource}
 const [app, base, head, file, offset, operation] = process.argv.slice(1);
 const { execFileSync, spawnSync } = require('node:child_process');
-const prefix = app === '.' ? '' : app.replace(/^\\.\\//, '').replace(/\\/$/, '') + '/';
+const checked = validate(fs, path, process.cwd(), app, []);
+const relative = path.relative(checked.root, checked.application);
+const prefix = relative ? relative + '/' : '';
 const target = prefix + file;
 const args = ['--no-pager', 'diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--no-color',
   ...(operation === 'changes' ? ['--name-status'] : []), ...(base ? [base, head] : ['HEAD']), '--', ':(top,literal)' + target];

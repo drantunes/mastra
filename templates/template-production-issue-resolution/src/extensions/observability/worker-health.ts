@@ -30,6 +30,7 @@ export class WorkerHealth {
     let operation: Failure['operation'] = 'claim';
     try {
       const task = await claim();
+      if (task === undefined && previous?.operation === 'persist') return;
       operation = 'persist';
       const result = task === undefined ? undefined : await perform(task);
       this.failures.delete(key);

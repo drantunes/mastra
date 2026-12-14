@@ -103,6 +103,7 @@ export const connectionSchema = z
     provider: identifier,
     installation: identifier,
     projects: z.array(identifier).min(1).max(100),
+    sentryProjectSlugs: z.record(z.string().regex(/^[A-Za-z0-9_-]+$/), z.string().regex(/^\d+$/)).optional(),
     secretEnv: z.string().regex(/^[A-Z][A-Z0-9_]*$/),
     enabled: z.boolean().default(true),
     mode: z.enum(['webhook', 'poll', 'both']).default('webhook'),
@@ -117,6 +118,14 @@ export const connectionSchema = z
   })
   .strict()
   .superRefine((connection, context) => {
+    if (
+      connection.sentryProjectSlugs &&
+      (connection.provider !== 'sentry' ||
+        Object.entries(connection.sentryProjectSlugs).some(
+          ([slug, id]) => connection.projects.includes(slug) || !connection.projects.includes(id),
+        ))
+    )
+      context.addIssue({ code: 'custom', message: 'Sentry slugs must map to authorized numeric project IDs' });
     if (connection.provider === 'sentry' && connection.polling && !sentryOrigins.includes(connection.polling.origin))
       context.addIssue({ code: 'custom', message: 'Unsupported Sentry region' });
     if (connection.mode !== 'webhook' && (!connection.polling || !connection.policy.environments.length))

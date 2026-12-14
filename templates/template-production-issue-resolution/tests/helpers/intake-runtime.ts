@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHmac, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { ServerResponse } from 'node:http';
 import { createRequire } from 'node:module';
@@ -37,7 +37,7 @@ export async function until<T>(
   const elapsed = new Promise<never>((_, reject) => {
     rejectElapsed = reject;
   });
-  const abort = () => rejectElapsed(new Error(`${message}: ${JSON.stringify(value)}`));
+  const abort = () => rejectElapsed(new Error(message));
   deadline.addEventListener('abort', abort, { once: true });
   try {
     while (true) {
@@ -202,6 +202,20 @@ export async function runtime(
   polling?: { proxy: string; ca: string; timeoutMs?: number; leaseMs?: number },
 ) {
   const root = await mkdtemp(join(tmpdir(), `intake-${backend}-`));
+  try {
+    return await startRuntime(root, backend, endpoint, polling);
+  } catch (error) {
+    await rm(root, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+async function startRuntime(
+  root: string,
+  backend: 'libsql' | 'postgres',
+  endpoint: string,
+  polling?: { proxy: string; ca: string; timeoutMs?: number; leaseMs?: number },
+) {
   const listenPort = await port();
   const base = `http://127.0.0.1:${listenPort}`;
   const namespace = randomBytes(6).toString('hex');
@@ -310,6 +324,26 @@ export async function runtime(
       configured.DATABASE_URL,
       'F3_TEST_POSTGRES_URL or F2_TEST_POSTGRES_URL must attach an isolated local PostgreSQL test database',
     );
+  const schema = `intake_${namespace}`;
+  const databaseUrl = configured.DATABASE_URL;
+  const { Pool } = backend === 'postgres' ? require('pg') : {};
+  async function schemaQuery(sql: string) {
+    if (!databaseUrl) return;
+    const pool = new Pool({ connectionString: databaseUrl });
+    try {
+      await pool.query(sql);
+    } finally {
+      await pool.end();
+    }
+  }
+  if (databaseUrl) {
+    const scoped = new URL(databaseUrl);
+    scoped.searchParams.set(
+      'options',
+      `${scoped.searchParams.getAll('options').at(-1) ?? ''} -c search_path=${schema}`.trim(),
+    );
+    configured.DATABASE_URL = scoped.href;
+  }
   const env = {
     PATH: process.env.PATH,
     HOME: root,
@@ -342,9 +376,12 @@ export async function runtime(
   function processRuntime(listenPort: number) {
     const base = `http://127.0.0.1:${listenPort}`;
     let child: ReturnType<typeof spawn> | undefined;
+    let closed: Promise<unknown> | undefined;
     async function stop(signal: NodeJS.Signals = 'SIGTERM') {
-      if (!child || child.exitCode !== null || child.signalCode !== null) return;
-      const closed = once(child, 'close');
+      if (!child || child.exitCode !== null || child.signalCode !== null) {
+        await closed;
+        return;
+      }
       child.kill(signal);
       const timer = globalThis.setTimeout(() => child?.kill('SIGKILL'), 5000);
       timer.unref();
@@ -357,6 +394,8 @@ export async function runtime(
         env: { ...env, PORT: String(listenPort) },
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       });
+      const spawned = child;
+      closed = new Promise(resolve => spawned.once('close', resolve));
       let ready = false;
       let spawnError: Error | undefined;
       child.on('error', error => {
@@ -454,7 +493,14 @@ export async function runtime(
       }
     }
   }
-  await primary.start();
+  await schemaQuery(`CREATE SCHEMA "${schema}"`);
+  try {
+    await primary.start();
+  } catch (error) {
+    await primary.stop();
+    await schemaQuery(`DROP SCHEMA "${schema}" CASCADE`);
+    throw error;
+  }
   return {
     base,
     receiver: (id: string) => `${base}/webhooks/observability/${namespace}-${id}`,
@@ -522,9 +568,14 @@ export async function runtime(
       return { ...summary, ...result } as unknown as Snapshot;
     },
     async close() {
-      await Promise.all([primary.stop(), ...replicas.map(replica => replica.stop())]);
-      for (const secret of Object.values(keys))
-        assert.ok(!output.includes(secret), 'Signing credentials must never enter runtime logs');
+      try {
+        await Promise.all([primary.stop(), ...replicas.map(replica => replica.stop())]);
+        await schemaQuery(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+        for (const secret of Object.values(keys))
+          assert.ok(!output.includes(secret), 'Signing credentials must never enter runtime logs');
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
     },
   };
 }

@@ -249,8 +249,10 @@ for (const backend of ['libsql', 'postgres'] as const)
       });
       assert.equal(await store.claimHandoff(connection), undefined);
       await store.cardIntent(connection, admitted.incidentId, connection.applications[0]);
-      await store.bindCard(connection, admitted.incidentId, 'native-card', connection.applications[0]);
-      assert.equal(await replica.ownsCard('native-card'), true);
+      const cardId = `native-card-${admitted.incidentId}`;
+      await store.bindCard(connection, admitted.incidentId, cardId, connection.applications[0]);
+      assert.equal(await replica.ownsCard(cardId), true);
+      assert.equal((await replica.cardBinding(admitted.incidentId))?.cardId, cardId);
       assert.equal(await replica.ownsCard('foreign-card'), false);
       // Stable keyset pages traverse the complete collection once, never returning
       // completed history in one database read or duplicating a boundary row.

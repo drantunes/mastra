@@ -139,6 +139,14 @@ export class ObservabilityIntegration implements FactoryIntegration {
               JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)),
               c.req.raw.headers,
             );
+            if (
+              connection.provider === 'sentry' &&
+              normalized.signal.references.some(reference => reference.kind === 'alert')
+            ) {
+              const aliases = connection.sentryProjectSlugs;
+              if (aliases && Object.hasOwn(aliases, normalized.signal.project))
+                normalized.signal.project = aliases[normalized.signal.project]!;
+            }
             normalized.signal = safeSignal(normalized.signal);
             if (
               normalized.installation !== connection.installation ||
@@ -285,12 +293,19 @@ export class ObservabilityIntegration implements FactoryIntegration {
             if (error instanceof BodyLimitError) return c.json({ error: 'Request body too large' }, 413);
             return c.json({ error: 'Invalid final disposition request' }, 400);
           }
+          let card;
           try {
-            const card = await ctx.runtime?.workItems.getForProject(
+            card = await ctx.runtime?.workItems.getForProject(
               connection.orgId,
               input.factoryProjectId,
               input.workItemId,
             );
+          } catch {
+            return c.json({ error: 'Card lookup unavailable; retry the same disposition' }, 503, {
+              'Retry-After': '1',
+            });
+          }
+          try {
             if (!card || (await this.governance.authorizeCard(card)).connection.id !== connection.id)
               return c.json({ error: 'Unknown bound card' }, 403);
             const result = await this.governance.requestDisposition({

@@ -9,6 +9,8 @@ export class PollingWorker extends MastraWorker {
   readonly name = 'observability-polling';
   private readonly owner = randomUUID();
   private running = false;
+  private stopping?: Promise<void>;
+  private restartRequested = false;
   private startup?: Promise<void>;
   private lifecycle = 0;
   private timer?: ReturnType<typeof setTimeout>;
@@ -26,7 +28,13 @@ export class PollingWorker extends MastraWorker {
   get isRunning() {
     return this.running;
   }
-  async start() {
+  async start(): Promise<void> {
+    if (this.stopping) {
+      this.restartRequested = true;
+      await this.stopping;
+      if (this.restartRequested) return this.start();
+      return;
+    }
     if (this.running) return;
     if (this.startup) return this.startup;
     const lifecycle = this.lifecycle;
@@ -118,7 +126,7 @@ export class PollingWorker extends MastraWorker {
           deadline,
         });
         if (!this.abort.signal.aborted && this.running)
-          await this.store.completePoll(claim, page.signals, page.nextCursor, page.retainedFrom);
+          await this.store.completePoll(claim, page.signals, page.nextCursor, page.retainedFrom, page.quotaRetryAt);
         else if (this.running) await this.store.failPoll(claim, 'unavailable');
       } catch (error) {
         if (this.running)
@@ -137,7 +145,16 @@ export class PollingWorker extends MastraWorker {
     }
     return Math.max(25, nextWake - Date.now());
   }
-  async stop() {
+  stop(): Promise<void> {
+    this.restartRequested = false;
+    if (!this.stopping) {
+      this.stopping = this.stopCurrentRun().finally(() => {
+        this.stopping = undefined;
+      });
+    }
+    return this.stopping;
+  }
+  private async stopCurrentRun() {
     this.lifecycle++;
     this.running = false;
     clearTimeout(this.timer);

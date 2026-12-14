@@ -1,7 +1,7 @@
 import type { Card, FactoryBoardEngine } from '@mastra/factory';
 import type { Investigation } from './storage.ts';
 
-export const actionable = (report?: Investigation) =>
+export const actionable = (report?: Pick<Investigation, 'classification'>) =>
   report && ['confirmed_defect', 'performance_regression'].includes(report.classification);
 export function mayRefreshDirectInvestigation({
   stage,

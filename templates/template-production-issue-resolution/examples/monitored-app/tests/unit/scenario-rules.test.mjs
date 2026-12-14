@@ -80,6 +80,41 @@ test('JSON request parsing rejects malformed, wrong media type and oversized str
   );
 });
 
+test('a timed-out scenario body releases the execution slot', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const handler = createScenarioHandler({
+    enabled: 'true',
+    token: operatorToken,
+    telemetry: { observe: async () => ({ status: 'ok', durationMs: 0 }) },
+  });
+  const headers = { 'content-type': 'application/json', authorization: `Bearer ${operatorToken}` };
+  let cancelled = false;
+  const pending = handler(
+    new Request('http://localhost/api/scenarios/error', {
+      method: 'POST',
+      headers,
+      duplex: 'half',
+      body: new ReadableStream({
+        cancel() {
+          cancelled = true;
+        },
+      }),
+    }),
+    'error',
+  );
+  const valid = () =>
+    new Request('http://localhost/api/scenarios/error', {
+      method: 'POST',
+      headers,
+      body: '{"workload":1}',
+    });
+  assert.equal((await handler(valid(), 'error')).status, 429);
+  t.mock.timers.tick(5000);
+  assert.equal((await pending).status, 400);
+  assert.equal(cancelled, true);
+  assert.equal((await handler(valid(), 'error')).status, 200);
+});
+
 test('replay refuses ambiguous or uncommitted fault regions without mutating source or fixed refs', async t => {
   const root = await isolatedApp(t);
   initializeRepository(root);
@@ -90,7 +125,7 @@ test('replay refuses ambiguous or uncommitted fault regions without mutating sou
   const assertRefused = async () => {
     const before = await readFile(file, 'utf8');
     const refs = git(root, 'for-each-ref', 'refs/demo/fixes');
-    assert.throws(() => restore(root, 'error'));
+    assert.throws(() => restore(root, 'error'), { status: 1 });
     assert.equal(await readFile(file, 'utf8'), before);
     assert.equal(git(root, 'for-each-ref', 'refs/demo/fixes'), refs);
   };
@@ -103,16 +138,16 @@ test('replay refuses ambiguous or uncommitted fault regions without mutating sou
   await writeFile(file, fixed.replace('  // demo-fault:error:end', '// removed marker'));
   await assertRefused();
   await writeFile(file, fixed);
-  assert.throws(() => restore(root, 'unknown'));
-  assert.throws(() => restore(root, 'error', 'missing-baseline'));
+  assert.throws(() => restore(root, 'unknown'), { status: 1 });
+  assert.throws(() => restore(root, 'error', 'missing-baseline'), { status: 1 });
   git(root, 'config', 'demo.monitoredApp', 'false');
   await assertRefused();
   git(root, 'config', 'demo.monitoredApp', 'true');
   const outside = '// operator note with unchanged line ending\n';
-  const working = outside + fixed.replaceAll('\n', '\r\n');
+  const working = outside + fixed.replace(/\r?\n/g, '\r\n');
   await writeFile(file, working);
   assert.equal(restore(root, 'error').changed, true);
-  assert.equal(await readFile(file, 'utf8'), outside + baseline.replaceAll('\n', '\r\n'));
+  assert.equal(await readFile(file, 'utf8'), outside + baseline.replace(/\r?\n/g, '\r\n'));
   assert.equal(restore(root, 'error').changed, false);
   const target = join(root, 'operator-copy.mjs');
   await writeFile(target, baseline);

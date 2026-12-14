@@ -27,8 +27,21 @@ import type { ObservabilityConfiguration } from '../../core/observability.ts';
 import { collectEvidence, evidenceKinds } from './evidence.ts';
 import { redact, type ProviderAdapter } from './contracts.ts';
 import { investigationIngress, terminalCardEntry } from './handoff.ts';
-import { githubRequest, repositoryAccess, repositoryEvidence, scopedRepositoryPath } from './repository.ts';
-import { checkoutBoundaryScript, checkoutDiffScript, checkoutFileScript } from './checkout-boundary.ts';
+import {
+  GitHubResponseError,
+  githubRequest,
+  githubResourceNumber,
+  repositoryAccess,
+  repositoryEvidence,
+  sameGitHubRepository,
+  scopedRepositoryPath,
+} from './repository.ts';
+import {
+  checkoutBoundaryScript,
+  checkoutDiffScript,
+  checkoutFileLimit,
+  checkoutFileScript,
+} from './checkout-boundary.ts';
 import { disposition, type DispositionMember, type FinalDisposition, type IssueAction } from './reconciliation.ts';
 import {
   applicationFor,
@@ -142,7 +155,7 @@ function verdictInProgress(report?: Investigation) {
   return (report?.reviewVerdict?.leaseUntil ?? 0) > Date.now();
 }
 
-function changeScope(bound: Bound, commit: string): ChangeScope {
+function changeScope(bound: Pick<Bound, 'incident' | 'card'>, commit: string): ChangeScope {
   const app = bound.incident.application!;
   const branch = bound.card.sessions.work?.branch;
   if (!branch) throw new Error('Recorded work branch unavailable');
@@ -151,9 +164,9 @@ function changeScope(bound: Bound, commit: string): ChangeScope {
 
 function matchesChangeBranch(pr: z.infer<typeof pullRequestRecord>, scope: ChangeScope) {
   return (
-    pr.head.repo?.full_name === scope.repository &&
+    sameGitHubRepository(pr.head.repo?.full_name, scope.repository) &&
     pr.head.ref === scope.branch &&
-    pr.base.repo?.full_name === scope.repository &&
+    sameGitHubRepository(pr.base.repo?.full_name, scope.repository) &&
     pr.base.ref === scope.base
   );
 }
@@ -893,6 +906,16 @@ export class ObservabilityGovernance {
             report.changeRequest.verificationAttemptId !== receipt.attemptId
           )
             return reject('Approved verified change request required before human review');
+          try {
+            const change = await this.readPublishedChange(
+              bound,
+              changeScope(bound, receipt.commit),
+              report.changeRequest.url,
+            );
+            if (!change.open) return reject('The verified change request is closed');
+          } catch {
+            return reject('The verified change request could not be confirmed');
+          }
         } else if (request.stage === 'closed') {
           if (stage === 'human-review' || stage === 'awaiting-approval') {
             if (request.actor.type !== 'human' || request.ingress.type !== 'human')
@@ -1431,25 +1454,24 @@ export class ObservabilityGovernance {
     throw new Error('Change request history exceeds the recovery limit');
   }
   private async readPublishedChange(
-    bound: Bound,
+    bound: Pick<Bound, 'incident'>,
     scope: ChangeScope,
     url: string,
   ): Promise<{ url: string; open: boolean }>;
   private async readPublishedChange(
-    bound: Bound,
+    bound: Pick<Bound, 'incident'>,
     scope: ChangeScope,
     url: string,
     stale: boolean,
   ): Promise<{ url: string; open: boolean } | undefined>;
-  private async readPublishedChange(bound: Bound, scope: ChangeScope, url: string, stale = false) {
+  private async readPublishedChange(bound: Pick<Bound, 'incident'>, scope: ChangeScope, url: string, stale = false) {
     const app = bound.incident.application!;
-    const prefix = 'https://github.com/' + scope.repository + '/pull/';
-    const number = url.startsWith(prefix) ? url.slice(prefix.length) : '';
-    if (!/^[1-9][0-9]*$/.test(number)) throw new Error('Recorded change request scope mismatch');
+    const number = githubResourceNumber(url, scope.repository, 'pull');
+    if (!number) throw new Error('Recorded change request scope mismatch');
     const token = await repositoryAccess(this.context!, this.github, app);
     const response = await githubRequest(token, '/repos/' + scope.repository + '/pulls/' + number);
     const pr = pullRequestRecord.safeParse(response);
-    if (!pr.success || pr.data.html_url !== url)
+    if (!pr.success || githubResourceNumber(pr.data.html_url, scope.repository, 'pull') !== number)
       throw new Error('The change request must match the verified branch, base and commit');
     const open = pr.data.state === 'open' && !pr.data.merged;
     if (!matchesChangeScope(pr.data, scope)) {
@@ -1618,11 +1640,15 @@ export class ObservabilityGovernance {
               (!bound.incident.application!.issueCreationAuthorized || !this.github)
                 ? 'Downstream issue filing is not configured and authorized; report only.'
                 : undefined,
-            next:
-              bound.incident.application!.remediation === 'direct' &&
-              ['confirmed_defect', 'performance_regression'].includes(input.classification)
+            next: !actionable(input)
+              ? 'closed'
+              : bound.incident.application!.remediation === 'direct'
                 ? 'await_approval'
-                : 'closed',
+                : bound.incident.application!.remediation === 'issue-driven' &&
+                    bound.incident.application!.issueCreationAuthorized &&
+                    this.github
+                  ? 'observability_file_issue'
+                  : 'closed',
           };
         },
       }),
@@ -1656,14 +1682,20 @@ export class ObservabilityGovernance {
       observability_checkout: createTool({
         id: 'observability_checkout',
         description:
-          'Read/write a scoped application file or commit named files. Use changes to list files, then diff for a patch. In Building range=committed compares the mapped base with HEAD; Review always compares the verified commit to its base. For read, diff and changes follow nextOffset until null; a path restricts the patch.',
+          'Read/write a scoped application file or commit named files. Use changes to list files, then diff for a patch. In Building range=committed compares the mapped base with HEAD; Review always compares the verified commit to its base. For read, diff and changes follow nextOffset until null. If incomplete is true, request separate file patches using path.',
         inputSchema: z
           .object({
             operation: z.enum(['read', 'write', 'diff', 'changes', 'commit']),
             range: z.enum(['working', 'committed']).optional(),
             offset: z.number().int().nonnegative().optional(),
             path: z.string().max(500).default(''),
-            content: z.string().max(64000).optional(),
+            content: z
+              .string()
+              .refine(
+                content => Buffer.byteLength(content, 'utf8') <= checkoutFileLimit,
+                'Checkout content exceeds 64000 UTF-8 bytes',
+              )
+              .optional(),
             files: z.array(z.string().min(1).max(500)).max(50).optional(),
             message: z.string().min(1).max(200).optional(),
           })
@@ -1671,7 +1703,8 @@ export class ObservabilityGovernance {
           .refine(
             input =>
               (input.operation !== 'read' && input.operation !== 'write') ||
-              (input.path.length > 0 && (input.operation !== 'write' || input.content !== undefined)),
+              (input.path.split('/').some(part => part && part !== '.') &&
+                (input.operation !== 'write' || input.content !== undefined)),
             'Read and write require a file path, and write requires content',
           )
           .refine(
@@ -1722,8 +1755,7 @@ export class ObservabilityGovernance {
             await run('git', ['commit', '-m', input.message!, '--', ...files], false, input.files);
             return { commit: await run('git', ['rev-parse', 'HEAD']) };
           }
-          const path = scopedRepositoryPath(app, input.path);
-          if (!path) throw new Error('File path required');
+          scopedRepositoryPath(app, input.path);
           await boundary([input.path]);
           const output = await run(
             'node',
@@ -1871,7 +1903,8 @@ export class ObservabilityGovernance {
       bound.incident.version,
       current => {
         if (!current || current.version !== report.version) throw new Error('Investigation changed');
-        if (current.issue) return { value: current, result: { create: false, issue: current.issue } };
+        if (current.issue && current.issue.status !== 'rejected')
+          return { value: current, result: { create: false, issue: current.issue } };
         const issue = { status: 'intent' as const, marker };
         return { value: { ...current, issue }, result: { create: true, issue } };
       },
@@ -1903,7 +1936,9 @@ export class ObservabilityGovernance {
         body: `${marker}\n\n${redact(report.findings)}\n\nUncertainty: ${redact(report.uncertainty)}\n\nEvidence:\n${report.citations.map(citation => `- ${citation}`).join('\n')}`,
       });
       return await this.completeIssue(bound, issue);
-    } catch {
+    } catch (error) {
+      // GitHub explicitly reports that a repository with Issues disabled did not accept the POST.
+      const rejected = error instanceof GitHubResponseError && error.status === 410;
       const known = await this.store.updateInvestigation(
         bound.connection,
         bound.incident.id,
@@ -1911,10 +1946,14 @@ export class ObservabilityGovernance {
         current => {
           if (current?.issue?.marker !== marker) throw new Error('Issue intent unavailable');
           if (current.issue.status === 'complete') return { value: current, result: current.issue };
-          return { value: { ...current, issue: { ...current.issue, status: 'ambiguous' } }, result: undefined };
+          return {
+            value: { ...current, issue: { ...current.issue, status: rejected ? 'rejected' : 'ambiguous' } },
+            result: undefined,
+          };
         },
       );
       if (known) return known;
+      if (rejected) throw new Error('GitHub Issues is disabled. Enable Issues on the mapped repository and retry.');
       throw new Error('Issue creation result is ambiguous; reconcile before retrying.');
     }
   }
@@ -1924,7 +1963,7 @@ export class ObservabilityGovernance {
     if (
       !Number.isSafeInteger(issue.number) ||
       issue.number < 1 ||
-      issue.html_url !== `https://github.com/${repository}/issues/${issue.number}`
+      githubResourceNumber(issue.html_url, repository, 'issues') !== String(issue.number)
     )
       throw new Error('Issue reference scope mismatch');
     return this.store.updateInvestigation(bound.connection, bound.incident.id, 'incident-lifetime', current => {

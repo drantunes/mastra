@@ -27,7 +27,8 @@ function memoryHierarchy() {
       if (current === mount) break;
       current = path.dirname(current);
     }
-    return { version, directories };
+    const marker = version === 2 ? 'memory.max' : 'memory.limit_in_bytes';
+    if (directories.some(directory => fs.existsSync(path.join(directory, marker)))) return { version, directories };
   }
   return { version: 2, directories: ['/sys/fs/cgroup'] };
 }
@@ -131,12 +132,6 @@ export function verificationFailure(
   ];
   const labels = indicators.filter(([pattern]) => pattern.test(output)).map(([, label]) => label);
   const failures = [...output.matchAll(/(?:^|\n)\s*(?:not ok \d+\s*-\s*|✖\s+)([^\n]+)/g)].length;
-  const locations = [
-    ...output.matchAll(
-      /(?:^|[\s(/])((?:tests?|src)\/(?:[A-Za-z0-9_-]{1,45}\/){0,7}[A-Za-z0-9_.-]{1,65}\.(?:[cm]?[jt]sx?)):(\d{1,6})(?::\d{1,5})?/gm,
-    ),
-  ];
-  const frames = [...new Set(locations.map(match => match[1] + ':' + match[2]))].slice(0, 3);
   return [
     'Configured check did not pass',
     'exit=' + result.exitCode,
@@ -145,6 +140,5 @@ export function verificationFailure(
     'failure markers=' + failures,
     ...diagnostics,
     ...labels,
-    ...frames,
   ].join(', ');
 }

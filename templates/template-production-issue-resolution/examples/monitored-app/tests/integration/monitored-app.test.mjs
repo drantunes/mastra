@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   isolatedApp,
@@ -62,6 +62,21 @@ test('shopping_list_persists_across_requests', { timeout: 180000 }, async t => {
 
 test('demo_scenarios_emit_distinguishable_observations', { timeout: 240000 }, async t => {
   const root = await isolatedApp(t);
+  const flushRoute = join(root, 'src/app/api/test-telemetry-flush');
+  await mkdir(flushRoute, { recursive: true });
+  await writeFile(
+    join(flushRoute, 'route.ts'),
+    `
+    import * as Sentry from '@sentry/nextjs';
+    export async function POST() {
+      return Response.json({ flushed: await Sentry.flush(5000) });
+    }
+  `,
+  );
+  const flush = async app => {
+    const response = await request(app, '/api/test-telemetry-flush', { method: 'POST' });
+    assert.deepEqual(response.body, { flushed: true });
+  };
   const receiver = await sentryReceiver(t);
   const supplier = await supplierReceiver(t);
   const disabled = await startApp(t, root, { DEMO_SCENARIOS_ENABLED: 'false', SENTRY_DSN: receiver.dsn });
@@ -77,6 +92,7 @@ test('demo_scenarios_emit_distinguishable_observations', { timeout: 240000 }, as
       404,
     );
   }
+  await flush(disabled);
   await disabled.stop();
   const app = await startApp(t, root, { SENTRY_DSN: receiver.dsn, DEMO_SUPPLIER_URL: supplier.url });
   const item = await savedItem(app);
@@ -86,6 +102,7 @@ test('demo_scenarios_emit_distinguishable_observations', { timeout: 240000 }, as
       401,
     );
   }
+  await flush(app);
   assert.equal(
     receiver.items.filter(
       item =>
@@ -154,6 +171,7 @@ test('demo_scenarios_emit_distinguishable_observations', { timeout: 240000 }, as
   assert.equal(JSON.stringify(supplier.requests).includes(operatorToken), false);
   assert.deepEqual(recovery.result, { available: true, workload: 6 });
   await scopedSignals(receiver, recovery, { event: false });
+  await flush(recovered);
   assert.equal(
     receiver.items.filter(item => item.type === 'event' && item.payload.tags?.request_id === recovery.requestId).length,
     0,
@@ -326,6 +344,7 @@ test('restored_demo_scenario_reproduces_fault_after_fix', { timeout: 600000 }, a
     await app.stop();
     git(root, 'add', `src/scenarios/${scenario}.mjs`);
     git(root, 'commit', '-m', `test: retain ${scenario} replay`);
+    assert.equal(git(root, 'rev-parse', result.fixedRef), fixedRevision);
     if (scenario !== 'external-dependency') app = await startApp(t, root, { SENTRY_DSN: receiver.dsn });
   }
 });

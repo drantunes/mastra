@@ -46,6 +46,7 @@ async function localMergeBase(reference: string, head: string, run: Run) {
   if (base) return base;
   try {
     await run('git', ['cat-file', '-e', reference + '^{commit}']);
+    await run('git', ['cat-file', '-e', head + '^{commit}']);
   } catch {
     return undefined;
   }
@@ -78,12 +79,13 @@ export async function comparisonBase(
   access: Access,
   allowPending: boolean,
 ) {
-  if (!commitId(reference.commit) || !commitId(head)) throw new Error('Comparison requires commit identifiers');
-  let base = await localMergeBase(reference.commit, head, run);
-  if (base === undefined)
-    base = (await publishedComparison(app, reference.commit, head, access, allowPending))?.mergeBase;
+  const referenceId = commitId(reference.commit);
+  const headId = commitId(head);
+  if (!referenceId || !headId) throw new Error('Comparison requires commit identifiers');
+  let base = await localMergeBase(referenceId, headId, run);
+  if (base === undefined) base = (await publishedComparison(app, referenceId, headId, access, allowPending))?.mergeBase;
   if (base === undefined) return undefined;
-  if (reference.pinned && base !== reference.commit)
+  if (reference.pinned && base !== referenceId)
     throw new Error('The work commit does not descend from the pinned comparison base');
   if (base === null) throw new Error('Mapped target and work commit have no common ancestor');
   return base;
@@ -112,9 +114,11 @@ export async function publishedPatch(
   path: string,
   offset: number,
 ) {
-  if (!commitId(base) || !commitId(head)) throw new Error('Comparison requires commit identifiers');
-  const comparison = await publishedComparison(app, base, head, access);
-  if (!comparison || comparison.mergeBase !== base || !Array.isArray(comparison.files))
+  const baseId = commitId(base);
+  const headId = commitId(head);
+  if (!baseId || !headId) throw new Error('Comparison requires commit identifiers');
+  const comparison = await publishedComparison(app, baseId, headId, access);
+  if (!comparison || comparison.mergeBase !== baseId || !Array.isArray(comparison.files))
     throw new Error('Published comparison history unavailable');
   const files = comparison.files;
   // The compare endpoint returns at most 300 files, even when paginating commits.
@@ -138,6 +142,10 @@ export async function publishedPatch(
     parts.push('diff --git a/' + (file.previous_filename || name) + ' b/' + name + '\n' + file.patch);
   }
   const text = parts.join('\n');
-  const { result, ...rest } = textPage(text, redactSensitiveText(text), offset);
-  return { diff: result, ...rest };
+  let incomplete = false;
+  const safe = redactSensitiveText(text, () => {
+    incomplete = true;
+  });
+  const { result, ...rest } = textPage(text, safe, offset);
+  return { diff: result, ...rest, ...(incomplete ? { incomplete: true } : {}) };
 }

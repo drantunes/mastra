@@ -292,11 +292,12 @@ export function verifyReview(capture: Capture) {
     const duplicate = getDuplicateSignal(capture);
     for (const workItemId of [repair.workItemId, capture.performanceRepair.workItemId])
       assert.notEqual(workItemId, duplicate.workItemId, 'Repair must not use the report-only duplicate card');
-    assert.notEqual(
-      repair.approval.investigationId,
-      duplicate.investigation.id,
-      'Repair must not reuse the report-only investigation',
-    );
+    for (const approval of [repair.approval, capture.performanceRepair.approval])
+      assert.notEqual(
+        approval.investigationId,
+        duplicate.investigation.id,
+        'Repair must not reuse the report-only investigation',
+      );
   }
   assert.equal(repair.signalId, error.id);
   assert.equal(repair.workItemId, error.workItemId);

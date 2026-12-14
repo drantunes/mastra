@@ -166,6 +166,9 @@ function metricPopulation(metric: z.infer<typeof metricAlertSchema>) {
   }
 }
 
+const pollIssueSchema = issueSchema.extend({
+  status: z.enum(['unresolved', 'resolved', 'ignored', 'reprocessing']).default('unresolved'),
+});
 export const sentryProvider: ProviderAdapter = {
   id: 'sentry',
   pollingOrigins: sentryOrigins,
@@ -310,13 +313,22 @@ export const sentryProvider: ProviderAdapter = {
     // an outbound credential destination, path, project, environment or query.
     const url = new URL(`/api/0/organizations/${encodeURIComponent(request.organization)}/issues/`, request.origin);
     for (const project of request.projects) url.searchParams.append('project', project);
-    for (const environment of request.environments) url.searchParams.append('environment', environment);
+    const environments = [...new Set(request.environments)].sort();
+    // Sentry does not always include environment on issue rows. Scope each
+    // request to one environment and retain that scope in the page cursor.
+    const partitioned = environments.length > 1;
+    const partition = partitioned && request.cursor ? /^env:([0-9]+):(.*)$/.exec(request.cursor) : null;
+    const index = partition ? Number(partition[1]) : 0;
+    const environment = environments[index];
+    if (!environment || (partitioned && request.cursor && !partition)) throw new ProviderReadError('expired');
+    const providerCursor = partitioned ? partition?.[2] : request.cursor;
+    url.searchParams.set('environment', environment);
     url.searchParams.set('query', '');
     url.searchParams.set('start', request.start);
     url.searchParams.set('end', request.end);
     url.searchParams.set('sort', 'date');
     url.searchParams.set('limit', String(request.limit));
-    if (request.cursor) url.searchParams.set('cursor', request.cursor);
+    if (providerCursor) url.searchParams.set('cursor', providerCursor);
     const response = await fetch(url, {
       headers: { Authorization: `Bearer ${request.token}`, Accept: 'application/json' },
       redirect: 'error',
@@ -337,7 +349,7 @@ export const sentryProvider: ProviderAdapter = {
         ),
       );
     }
-    if ([400, 410].includes(response.status) && request.cursor) throw new ProviderReadError('expired');
+    if ([400, 410].includes(response.status) && providerCursor) throw new ProviderReadError('expired');
     if ([401, 403].includes(response.status)) throw new ProviderReadError('denied');
     if (!response.ok) throw new ProviderReadError('unavailable');
     if (Number(response.headers.get('content-length')) > 1048576) {
@@ -363,20 +375,15 @@ export const sentryProvider: ProviderAdapter = {
       reader.releaseLock();
     }
     const issues = z
-      .array(issueSchema)
+      .array(pollIssueSchema)
       .max(request.limit)
       .parse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-    const signals = issues.map<Signal>(issue => {
+    const signals = issues.flatMap<Signal>(issue => {
       const projectId = typeof issue.project === 'object' ? issue.project.id : issue.project;
-      if (
-        !request.projects.includes(projectId) ||
-        (issue.environment && !request.environments.includes(issue.environment))
-      )
+      if (!request.projects.includes(projectId) || (issue.environment && issue.environment !== environment))
         throw new ProviderReadError('denied');
-      // The API environment filter is authoritative when the aggregate issue has
-      // no environment field. A single-environment query provides that scope.
-      const environment =
-        issue.environment || (request.environments.length === 1 ? request.environments[0] : 'unknown');
+      // Reprocessing has no authoritative open or terminal disposition.
+      if (issue.status === 'reprocessing') return [];
       const normalized = sentryProvider.normalizeWebhook(
         {
           installation: { uuid: 'poll' },
@@ -386,7 +393,7 @@ export const sentryProvider: ProviderAdapter = {
         new Headers({ 'sentry-hook-resource': 'issue' }),
       ).signal;
       // The list count covers only the polling window and environments.
-      return { ...normalized, issueCount: undefined };
+      return [{ ...normalized, issueCount: undefined }];
     });
     const link = response.headers.get('link') || '';
     if (link.length > 8192) throw new ProviderReadError('invalid');
@@ -397,15 +404,18 @@ export const sentryProvider: ProviderAdapter = {
       nextCursor =
         /;\s*cursor="([^"]+)"/.exec(next)?.[1] ||
         (href ? new URL(href, request.origin).searchParams.get('cursor') || undefined : undefined);
-      if (!nextCursor || nextCursor.length > 500 || nextCursor === request.cursor)
-        throw new ProviderReadError('invalid');
+      if (!nextCursor || nextCursor === providerCursor) throw new ProviderReadError('invalid');
     }
+    if (partitioned && nextCursor) nextCursor = `env:${index}:${nextCursor}`;
+    else if (partitioned && index + 1 < environments.length) nextCursor = `env:${index + 1}:`;
+    if (nextCursor && nextCursor.length > 500) throw new ProviderReadError('invalid');
     // Reserve time to commit the valid page even when an optional detail stalls.
     const countBudget = Math.min(2000, Math.floor(((request.deadline ?? Date.now() + 4000) - Date.now()) / 2));
+    let quotaRetryAt: number | undefined;
     if (request.captureIssueCounts && countBudget > 0) {
       const countDeadline = AbortSignal.timeout(countBudget);
       const countSignal = AbortSignal.any([request.signal, countDeadline]);
-      for (let offset = 0; offset < signals.length && !countSignal.aborted; offset += 4) {
+      for (let offset = 0; offset < signals.length && !countSignal.aborted && !quotaRetryAt; offset += 4) {
         await Promise.all(
           signals.slice(offset, offset + 4).map(async signal => {
             let global: IssueState;
@@ -419,8 +429,9 @@ export const sentryProvider: ProviderAdapter = {
                 signal: countSignal,
               });
             } catch (error) {
-              if (request.signal.aborted || (error instanceof ProviderReadError && error.status === 'throttled'))
-                throw error;
+              request.signal.throwIfAborted();
+              if (error instanceof ProviderReadError && error.status === 'throttled')
+                quotaRetryAt = Math.max(quotaRetryAt ?? 0, error.retryAt ?? Date.now() + 60000);
               return;
             }
             if (Date.parse(global.lastSeen) === Date.parse(signal.observedAt) && global.count >= signal.count)
@@ -429,7 +440,8 @@ export const sentryProvider: ProviderAdapter = {
         );
       }
     }
-    return { signals, nextCursor };
+    request.signal.throwIfAborted();
+    return { signals, nextCursor, quotaRetryAt };
   },
   async getEvidence() {
     return {

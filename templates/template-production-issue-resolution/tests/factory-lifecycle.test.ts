@@ -47,9 +47,15 @@ function environment(root: string, port: number, configured: NodeJS.ProcessEnv =
   };
 }
 
+const childClosures = new WeakMap<ChildProcess, Promise<unknown>>();
+
 async function stop(child?: ChildProcess): Promise<void> {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  const closed = once(child, 'close');
+  if (!child) return;
+  const closed = childClosures.get(child);
+  if (child.exitCode !== null || child.signalCode !== null) {
+    await closed;
+    return;
+  }
   child.kill('SIGTERM');
   const kill = globalThis.setTimeout(() => child.kill('SIGKILL'), 5000);
   kill.unref();
@@ -58,8 +64,21 @@ async function stop(child?: ChildProcess): Promise<void> {
 }
 
 async function start(root: string, port: number, configured: NodeJS.ProcessEnv, args = [entry]) {
-  const child = spawn(executable, args, { cwd: root, env: environment(root, port, configured), stdio: 'pipe' });
-  const closed = once(child, 'close');
+  const child = spawn(executable, args, {
+    cwd: root,
+    env: environment(root, port, configured),
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+  });
+  const closed = new Promise(resolve => child.once('close', resolve));
+  childClosures.set(child, closed);
+  let spawnError: Error | undefined;
+  child.on('error', error => {
+    spawnError = error;
+  });
+  let ready = false;
+  child.on('message', (message: { type?: string; port?: number }) => {
+    if (message.type === 'server-ready' && message.port === port) ready = true;
+  });
   let output = '';
   child.stdout!.on('data', chunk => (output += chunk));
   child.stderr!.on('data', chunk => (output += chunk));
@@ -67,6 +86,7 @@ async function start(root: string, port: number, configured: NodeJS.ProcessEnv, 
   const request = async (path: string, method = 'GET', body?: unknown) => {
     const response = await fetch(`${base}${path}`, {
       method,
+      signal: AbortSignal.timeout(10000),
       headers: { Origin: base, ...(body ? { 'Content-Type': 'application/json' } : {}) },
       ...(body ? { body: JSON.stringify(body) } : {}),
     });
@@ -75,9 +95,15 @@ async function start(root: string, port: number, configured: NodeJS.ProcessEnv, 
     return text ? JSON.parse(text) : undefined;
   };
   for (let attempt = 0; attempt < 300; attempt++) {
-    if (child.exitCode !== null || child.signalCode !== null) {
-      const [code, signal] = await closed;
-      throw new Error(`Factory startup failed (code=${code}, signal=${signal}): ${output}`);
+    if (spawnError || child.exitCode !== null || child.signalCode !== null) {
+      await closed;
+      throw new Error(`Factory startup failed (code=${child.exitCode}, signal=${child.signalCode}): ${output}`, {
+        cause: spawnError,
+      });
+    }
+    if (!ready) {
+      await setTimeout(100);
+      continue;
     }
     try {
       const health = await fetch(`${base}/health`, { signal: AbortSignal.timeout(1000) });
@@ -523,8 +549,19 @@ test('github_app_configuration_preserves_existing_boot_modes', { timeout: 120_00
   const foreignOrigin = await fetch(`${local.base}/web/factory/projects`, { headers: { Origin: publicOrigin } });
   assert.ok([401, 403].includes(foreignOrigin.status), 'Local operator access must stay bound to the loopback origin');
   const navigation = { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'document' };
-  const denied = await fetch(`${local.base}/web/factory/projects`, { headers: navigation });
-  assert.ok([401, 403].includes(denied.status));
+  const denied = await new Promise<number>((resolve, reject) => {
+    const request = httpRequest(
+      local.base + '/web/factory/projects',
+      { headers: navigation, signal: AbortSignal.timeout(5000) },
+      response => {
+        response.resume();
+        resolve(response.statusCode!);
+      },
+    );
+    request.on('error', reject);
+    request.end();
+  });
+  assert.ok([401, 403].includes(denied));
   const auth = new URL(await githubRedirect(local.base, connectPath, {}));
   const state = auth.searchParams.get('state');
   assert.ok(state);

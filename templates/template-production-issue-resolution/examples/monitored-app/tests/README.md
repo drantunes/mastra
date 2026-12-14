@@ -1,6 +1,6 @@
 # Local functional proofs
 
-Run `npm run test:unit` and `npm run test:integration` from the app directory with Node 24 and installed dependencies. Integration tests need permission to bind loopback HTTP ports. They do not need external accounts, credentials, Factory or a remote database.
+Run `npm run test:unit` and `npm run test:integration` from the app directory with Node 24, Git on PATH and installed npm dependencies. Integration tests need permission to bind loopback HTTP ports. They do not need external accounts, credentials, Factory or a remote database.
 
 The three integration test names match the F5 acceptance proofs:
 

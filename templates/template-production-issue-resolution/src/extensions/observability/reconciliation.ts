@@ -141,6 +141,8 @@ export async function observeIssueActions(
 export class ReconciliationWorker extends MastraWorker {
   readonly name = 'observability-reconciliation';
   private running = false;
+  private stopping?: Promise<void>;
+  private restartRequested = false;
   private timer?: ReturnType<typeof setTimeout>;
   private inFlight?: Promise<void>;
   readonly store: IntakeStorage;
@@ -165,7 +167,13 @@ export class ReconciliationWorker extends MastraWorker {
   get isRunning() {
     return this.running;
   }
-  async start() {
+  async start(): Promise<void> {
+    if (this.stopping) {
+      this.restartRequested = true;
+      await this.stopping;
+      if (this.restartRequested) return this.start();
+      return;
+    }
     if (this.running) return;
     this.running = true;
     this.schedule();
@@ -181,7 +189,16 @@ export class ReconciliationWorker extends MastraWorker {
     }, 1000);
     this.timer.unref();
   }
-  async stop() {
+  stop(): Promise<void> {
+    this.restartRequested = false;
+    if (!this.stopping) {
+      this.stopping = this.stopCurrentRun().finally(() => {
+        this.stopping = undefined;
+      });
+    }
+    return this.stopping;
+  }
+  private async stopCurrentRun() {
     this.running = false;
     clearTimeout(this.timer);
     await this.inFlight;
@@ -193,11 +210,17 @@ export class ReconciliationWorker extends MastraWorker {
         if (row.data.status !== 'pending' || Math.max(row.data.due, row.data.leaseUntil) > Date.now()) continue;
         const decision = await disposition(this.store, row.data.decisionId);
         if (!decision) continue;
-        const accepted = await this.context.runtime?.workItems.getTransitionResultByIngress(
-          decision.orgId,
-          decision.factoryProjectId,
-          decision.ingressId,
-        );
+        let accepted;
+        try {
+          accepted = await this.context.runtime?.workItems.getTransitionResultByIngress(
+            decision.orgId,
+            decision.factoryProjectId,
+            decision.ingressId,
+          );
+        } catch {
+          // A failed lookup cannot authorize dispatch. Continue with unrelated ingresses.
+          continue;
+        }
         if (!accepted) continue;
         if (
           accepted.status !== 'accepted' ||
@@ -297,7 +320,7 @@ export class ReconciliationWorker extends MastraWorker {
               due,
               leaseUntil: 0,
               observed: action!.observed,
-              ...(clearWrite ? { writeStartedAt: undefined } : {}),
+              ...(clearWrite ? { writeStartedAt: undefined, writeBaselineIssueCount: undefined } : {}),
               history: [...current.history, { at: new Date().toISOString(), outcome: reason }],
             },
           },
@@ -305,15 +328,15 @@ export class ReconciliationWorker extends MastraWorker {
       });
     };
     // Only a durable accepted newer transition can supersede an older decision.
-    const superseded = async () => {
-      const all = await this.store.transaction(connection.id, ops =>
-        incidentIssueActions(ops, connection.id, action!.incidentId),
-      );
-      const original = await disposition(this.store, action!.decisionId);
+    const newerDisposition = async (ops: FactoryStorageOps, includeUnsettled = false) => {
+      const all = await incidentIssueActions(ops, connection.id, action!.incidentId);
+      const original = (await ops.findOne<Row<FinalDisposition>>(tables.dispositions, { id: action!.decisionId }))
+        ?.data;
       if (!original) return false;
       for (const row of all) {
         if (row.id === id) continue;
-        const newer = await disposition(this.store, row.data.decisionId);
+        const newer = (await ops.findOne<Row<FinalDisposition>>(tables.dispositions, { id: row.data.decisionId }))
+          ?.data;
         // Both decisions belong to this card; native accepted revision orders
         // decisions even when their timestamps are identical.
         if (!newer || newer.cardId !== original.cardId || newer.revision <= original.revision) continue;
@@ -322,13 +345,18 @@ export class ReconciliationWorker extends MastraWorker {
           newer.factoryProjectId,
           newer.ingressId,
         );
-        if (accepted?.status === 'accepted' && accepted.itemId === newer.cardId && accepted.revision === newer.revision)
-          return true;
+        if (
+          accepted?.status === 'accepted' &&
+          accepted.itemId === newer.cardId &&
+          accepted.revision === newer.revision &&
+          accepted.stage === (newer.disposition === 'resolved' ? 'resolved' : 'archived')
+        )
+          return 'accepted';
+        if (!accepted && includeUnsettled && row.data.status === 'pending') return 'unsettled';
       }
-      return false;
     };
     const current = async (provedIssueCount?: number) => {
-      if (await superseded()) {
+      if (await this.store.transaction(connection.id, ops => newerDisposition(ops))) {
         await save('retired', 'Superseding accepted decision');
         return false;
       }
@@ -389,6 +417,8 @@ export class ReconciliationWorker extends MastraWorker {
       return observedOrder(state) > 0 || (exactCount !== undefined && state.count > exactCount);
     };
     let writing = false;
+    const priorReservation = Boolean(action.writeStartedAt);
+    let dispatchStarted = false;
     try {
       action.observed = await adapter.readIssue(request());
       if (later(action.observed)) return save('retired', 'Provider has a later recurrence');
@@ -415,13 +445,17 @@ export class ReconciliationWorker extends MastraWorker {
         if (!latest || latest.token !== token || latest.status !== 'pending' || !latest.writeStartedAt) return false;
         const incident = (await ops.findOne<Row<Incident>>(tables.incidents, { id: latest.incidentId }))?.data;
         if (!actionCurrent(incident, latest)) return false;
+        const successor = await newerDisposition(ops, true);
+        if (successor) return successor;
+        dispatchStarted = true;
         writing = true;
         dispatch ??= adapter.updateIssue!(request(), { status: latest.requested, archivePolicy: policy.archivePolicy });
         await dispatch;
         writing = false;
         return true;
       });
-      if (!dispatched && !dispatch)
+      if (dispatched === 'accepted') return save('retired', 'Superseding accepted decision');
+      if (dispatched !== true && !dispatch)
         return save('pending', 'Provider dispatch deferred by connection or incident change', Date.now() + 1000, true);
       action.observed = await adapter.readIssue(request());
       if (later(action.observed)) return save('retired', 'Provider has a later recurrence');
@@ -439,7 +473,7 @@ export class ReconciliationWorker extends MastraWorker {
         error instanceof ProviderReadError && error.retryAt
           ? error.retryAt
           : Date.now() + Math.min(300000, 1000 * 2 ** Math.min(action.attempts, 8)),
-        throttledWrite,
+        (!priorReservation && !dispatchStarted) || throttledWrite,
       );
     }
   }

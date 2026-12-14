@@ -3,6 +3,23 @@ import { githubRepository } from '../../core/observability.ts';
 import type { Application } from '../../core/observability.ts';
 import { redact } from './contracts.ts';
 import { z } from 'zod';
+import { posix } from 'node:path';
+
+export function sameGitHubRepository(left: string | undefined, right: string) {
+  return left?.toLowerCase() === right.toLowerCase();
+}
+
+export class GitHubResponseError extends Error {
+  constructor(readonly status: number) {
+    super('Configured GitHub operation unavailable');
+  }
+}
+
+export function githubResourceNumber(url: unknown, repository: string, resource: 'pull' | 'issues') {
+  if (typeof url !== 'string') return;
+  const match = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(pull|issues)\/([1-9][0-9]*)$/.exec(url);
+  if (match?.[2] === resource && sameGitHubRepository(match[1], repository)) return match[3];
+}
 
 /** Resolves only a repository linked to this Factory project through its configured integration. */
 export async function repositoryAccess(
@@ -22,7 +39,10 @@ export async function repositoryAccess(
   const repositories = connections.flatMap(connection =>
     connection.repositories
       .filter(
-        link => link.repository?.slug === repository && (link.branch || link.repository.defaultBranch) === app.branch,
+        link =>
+          link.repository &&
+          sameGitHubRepository(link.repository.slug, repository) &&
+          (link.branch || link.repository.defaultBranch) === app.branch,
       )
       .map(link => link.repository!),
   );
@@ -32,7 +52,10 @@ export async function repositoryAccess(
   if (
     !access.authorization?.token ||
     access.authorization.scheme !== 'bearer' ||
-    access.cloneUrl !== `https://github.com/${repository}.git`
+    !sameGitHubRepository(
+      /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\.git$/.exec(access.cloneUrl ?? '')?.[1],
+      repository,
+    )
   )
     throw new Error('Repository credential scope mismatch');
   return access.authorization.token;
@@ -51,8 +74,8 @@ export async function githubRequest(token: string, path: string, method = 'GET',
     ...(body ? { body: JSON.stringify(body) } : {}),
   });
   if (!response.ok) {
-    await response.body?.cancel();
-    throw new Error('Configured GitHub operation unavailable');
+    await response.body?.cancel().catch(() => {});
+    throw new GitHubResponseError(response.status);
   }
   const reader = response.body?.getReader();
   if (!reader) throw new Error('GitHub response unavailable');
@@ -83,8 +106,10 @@ export function scopedRepositoryPath(app: Application, path: string) {
     /(?:^|\/)(?:node_modules|credentials|secrets)(?:\/|$)/i.test(path)
   )
     throw new Error('Repository path denied');
-  const root = app.path === '.' ? '' : app.path.replace(/^\.\//, '').replace(/\/$/, '');
-  if (root.split('/').includes('..') || root.startsWith('/')) throw new Error('Configured repository root invalid');
+  if (app.path.split('/').includes('..') || app.path.startsWith('/'))
+    throw new Error('Configured repository root invalid');
+  const normalized = posix.normalize(app.path).replace(/\/$/, '');
+  const root = normalized === '.' ? '' : normalized;
   return [root, path.split('/').filter(Boolean).join('/')].filter(Boolean).join('/');
 }
 export async function repositoryEvidence(
@@ -159,7 +184,12 @@ export async function repositoryEvidence(
     .parse(await githubRequest(token, api + '/git/blobs/' + blob));
   const bytes = Buffer.from(result.content, 'base64');
   if (bytes.length !== result.size) throw new Error('Repository evidence size mismatch');
-  const content = bytes.toString('utf8');
+  let content: string;
+  try {
+    content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw new Error('Repository file is not UTF-8 text');
+  }
   if (content.includes('\0')) throw new Error('Binary repository evidence unavailable');
   return {
     citation: `repository:${repository}:${result.sha}:${scoped}`,

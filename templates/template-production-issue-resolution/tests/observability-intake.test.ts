@@ -129,6 +129,7 @@ for (const backend of ['libsql', 'postgres'] as const)
         [fileURLToPath(new URL('../scripts/observability-diagnostics.mjs', import.meta.url)), address, 'incidents'],
         {
           encoding: 'utf8',
+          timeout: 10000,
         },
       );
       assert.equal(JSON.parse(capture.trim()).id, page.rows[0].id);

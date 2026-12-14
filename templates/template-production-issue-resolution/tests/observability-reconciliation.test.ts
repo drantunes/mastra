@@ -14,22 +14,91 @@ import {
 import { issue, json } from './helpers/sentry-server.ts';
 import { terminalRecurrence } from './helpers/terminal-recurrence.ts';
 import { ReconciliationWorker, type IssueAction } from '../src/extensions/observability/reconciliation.ts';
-import { tables } from '../src/extensions/observability/storage.ts';
+import { tables, type Incident } from '../src/extensions/observability/storage.ts';
 import { PollingWorker } from '../src/extensions/observability/polling.ts';
 import { providerRegistry } from '../src/extensions/observability/providers/index.ts';
 import { observabilityBoard } from '../src/configs/observability-board.ts';
 import type { FactoryStorage, FactoryStorageOps } from '@mastra/core/storage';
+
+test('Sentry commits environment-scoped pages when optional issue counts are throttled', async t => {
+  const wire = await investigationWire();
+  let runtime: Awaited<ReturnType<typeof investigationRuntime>>;
+  t.after(async () => {
+    try {
+      await runtime?.close();
+    } finally {
+      await wire.close();
+    }
+  });
+  runtime = await investigationRuntime({
+    reconciliation: true,
+    hybridSentry: true,
+    sentryEnvironments: ['production', 'staging'],
+  });
+  const connection = runtime.config.connections.find(connection => connection.provider === 'sentry')!;
+  const stats = runtime.integration.store;
+  const production = issue('production-only', { environment: undefined });
+  const staging = issue('staging-only', { environment: undefined });
+  const lists: string[] = [];
+  wire.handle(request => {
+    if (request.url.pathname.endsWith('/issues/')) {
+      const [environment, ...extra] = request.url.searchParams.getAll('environment');
+      assert.deepEqual(extra, []);
+      lists.push(environment);
+      return json(
+        request.response,
+        environment === 'production'
+          ? [production, issue('reprocessing', { status: 'reprocessing', environment: undefined })]
+          : [staging],
+      );
+    }
+    if (request.url.pathname.endsWith('/production-only/'))
+      return json(request.response, {}, { 'Retry-After': '1' }, 429);
+    return json(request.response, staging);
+  });
+  const poll = runtime.polling();
+  await poll.start();
+  try {
+    const deadline = Date.now() + 10000;
+    while ((await stats.pollSchedule(connection))?.pages !== 1) {
+      assert.ok(Date.now() < deadline, 'The throttled detail must not discard the production page');
+      await setTimeout(25);
+    }
+    const first = await stats.pollSchedule(connection);
+    assert.ok(first?.quotaRetryAt && first.quotaRetryAt > Date.now());
+    assert.deepEqual(lists, ['production']);
+    while ((await stats.pollSchedule(connection))?.pages !== 2) {
+      assert.ok(Date.now() < deadline, 'The staging page must resume after the shared throttle');
+      await setTimeout(25);
+    }
+    const { incidents } = await stats.snapshot(connection.id);
+    assert.deepEqual(
+      (incidents as { data: Incident }[]).map(({ data }) => [data.signal.incidentId, data.signal.environment]).sort(),
+      [
+        ['production-only', 'production'],
+        ['staging-only', 'staging'],
+      ],
+    );
+  } finally {
+    await poll.stop();
+  }
+});
 
 const backends = ['libsql', ...(process.env.F4_TEST_POSTGRES_URL ? ['postgres'] : [])] as ('libsql' | 'postgres')[];
 const require = createRequire(import.meta.url);
 type StoredIssueAction = { id: string; incident: string | null; data: IssueAction };
 async function fixture(backend: 'libsql' | 'postgres', t: any, hybridSentry = false) {
   const wire = await investigationWire();
-  const runtime = await investigationRuntime({ backend, reconciliation: true, hybridSentry });
+  let closeRuntime: (() => Promise<void>) | undefined;
   t.after(async () => {
-    await runtime.close();
-    await wire.close();
+    try {
+      await closeRuntime?.();
+    } finally {
+      await wire.close();
+    }
   });
+  const runtime = await investigationRuntime({ backend, reconciliation: true, hybridSentry });
+  closeRuntime = () => runtime.close();
   const receiver = await runtime.sentryReceiver();
   const issues = new Map<string, ReturnType<typeof issue>>();
   const mutations: string[] = [];
@@ -221,7 +290,7 @@ test('resolve_linked_issue_or_group', { timeout: 120000 }, async t => {
       const running = f.worker().tick();
       try {
         await Promise.race([reading, running.then(() => assert.fail('Worker finished before querying the issue'))]);
-        await f.worker().tick();
+        const competitor = f.worker().tick();
         const start = performance.now();
         const control = f.issues.get('similar-control')!;
         assert.equal(
@@ -234,6 +303,8 @@ test('resolve_linked_issue_or_group', { timeout: 120000 }, async t => {
           202,
         );
         assert.ok(performance.now() - start < 1000, 'A slow provider read must not hold the webhook receipt lock');
+        assert.equal(held?.response.destroyed, false, 'The first provider read must still be held');
+        await competitor;
       } finally {
         if (held) json(held.response, f.issues.get(first.id));
         await running;
@@ -242,7 +313,7 @@ test('resolve_linked_issue_or_group', { timeout: 120000 }, async t => {
       assert.equal(f.issues.get(first.id)!.status, 'resolved');
       assert.equal(f.issues.get(second.id)!.status, 'resolved');
       assert.equal(f.issues.get('similar-control')!.status, 'unresolved');
-      assert.deepEqual(new Set(f.mutations), new Set([first.id, second.id]));
+      assert.deepEqual([...f.mutations].sort(), [first.id, second.id].sort());
       assert.ok(
         (await f.actions()).every(action => action.status === 'confirmed' && action.observed?.status === 'resolved'),
       );
@@ -542,6 +613,7 @@ test('issue_action_reads_are_bounded_by_incident', { timeout: 120000 }, async t 
       );
       assert.deepEqual(actionReads(), [
         { where: { connection, runnable: true }, returned: 1 },
+        scopedRead(tracked.incidentId, 1),
         scopedRead(tracked.incidentId, 1),
         scopedRead(tracked.incidentId, 1),
       ]);

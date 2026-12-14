@@ -145,7 +145,15 @@ export function createFactoryStorage(
 ): LibSQLFactoryStorage | PgFactoryStorage {
   try {
     if ('connectionString' in configuration) {
-      return new PgFactoryStorage({ id: STORAGE_ID, connectionString: configuration.connectionString });
+      const storage = new PgFactoryStorage({ id: STORAGE_ID, connectionString: configuration.connectionString });
+      const timeout = new URL(configuration.connectionString).searchParams.getAll('connectionTimeoutMillis').at(-1);
+      const database = storage.authDatabase();
+      if (database.dialect === 'postgres' && timeout !== undefined) {
+        // pg-pool reads its own options when callers queue for a pooled client.
+        const pool = database.pool as { options: { connectionTimeoutMillis?: number } };
+        pool.options.connectionTimeoutMillis = Number(timeout);
+      }
+      return storage;
     }
     return new LibSQLFactoryStorage({ id: STORAGE_ID, url: configuration.url, authToken: configuration.authToken });
   } catch {

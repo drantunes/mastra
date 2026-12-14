@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 // Capture the bounded operator API as JSON (summary) or NDJSON (one collection).
+import { once } from 'node:events';
+
 const [address, collection] = process.argv.slice(2);
 if (!address) throw new Error('Usage: node scripts/observability-diagnostics.mjs <connection-url> [collection]');
 const base = new URL(address);
@@ -32,7 +34,9 @@ else {
     if (cursor) url.searchParams.set('cursor', cursor);
     const page = await read(url);
     if (!Array.isArray(page.rows) || page.rows.length > 100) throw new Error('Invalid diagnostic page');
-    for (const row of page.rows) process.stdout.write(JSON.stringify(row) + '\n');
+    for (const row of page.rows) {
+      if (!process.stdout.write(JSON.stringify(row) + '\n')) await once(process.stdout, 'drain');
+    }
     cursor = page.nextCursor;
     if (cursor && seen.has(cursor)) throw new Error('Repeated diagnostic cursor');
     if (cursor) seen.add(cursor);

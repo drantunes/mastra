@@ -46,6 +46,8 @@ Attach Turso, Neon or PostgreSQL and set the variables in the table. Keep `FACTO
 
 Platform deployment indicators, or `NODE_ENV=production` outside `mastra dev`, disable the local identity. Factory then configures its default Platform authentication and managed sandbox. Enroll model credentials in the signed-in Factory account's settings and authorize a source-control connection before repository operations. Hosted deployment and live model sessions require their own verification.
 
+A managed deployment runs the built server with `node .mastra/output/index.mjs` and the dependencies packaged by `npm run build`. The source project’s `npm start` uses the Mastra CLI and requires its development dependencies.
+
 ## Restart and recovery
 
 Restart with the same persistent database, encryption key and project configuration. Roll back application code together with its existing persistent database and key; do not generate a replacement key over encrypted credentials. Back up the database and key according to the chosen provider's procedure.

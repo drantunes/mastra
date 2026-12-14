@@ -37,6 +37,8 @@ Omit credentials and personal data from every field. Do not invent evidence, a c
 export class PretriageWorker extends MastraWorker {
   readonly name = 'observability-pretriage';
   private running = false;
+  private stopping?: Promise<void>;
+  private restartRequested = false;
   private timer?: ReturnType<typeof setTimeout>;
   private inFlight?: Promise<void>;
   private abort?: AbortController;
@@ -50,7 +52,13 @@ export class PretriageWorker extends MastraWorker {
   get isRunning() {
     return this.running;
   }
-  async start() {
+  async start(): Promise<void> {
+    if (this.stopping) {
+      this.restartRequested = true;
+      await this.stopping;
+      if (this.restartRequested) return this.start();
+      return;
+    }
     if (this.running) return;
     this.running = true;
     this.schedule(0);
@@ -79,27 +87,37 @@ export class PretriageWorker extends MastraWorker {
         async claimed => {
           const { task, incident } = claimed;
           if (!this.running) return this.store.releaseTask(connection, task);
-          this.abort = new AbortController();
-          const timeout = setTimeout(() => this.abort?.abort(), settings.timeoutMs);
+          const controller = new AbortController();
+          this.abort = controller;
+          const signal = controller.signal;
+          const timeout = setTimeout(() => controller.abort(), settings.timeoutMs);
+          let onAbort: () => void = () => {};
+          const aborted = new Promise<never>((_, reject) => {
+            onAbort = () => reject(signal.reason);
+            signal.addEventListener('abort', onAbort, { once: true });
+          });
           let decision;
           try {
-            const result = await this.agent.generate(
-              JSON.stringify({
-                facts: safeSignal(incident.signal),
-                application: incident.application,
-                occurrenceHistory: {
-                  count: incident.count,
-                  firstSeen: incident.firstSeen,
-                  lastSeen: incident.lastSeen,
+            const result = await Promise.race([
+              this.agent.generate(
+                JSON.stringify({
+                  facts: safeSignal(incident.signal),
+                  application: incident.application,
+                  occurrenceHistory: {
+                    count: incident.count,
+                    firstSeen: incident.firstSeen,
+                    lastSeen: incident.lastSeen,
+                  },
+                }),
+                {
+                  structuredOutput: { schema: decisionSchema },
+                  maxSteps: 1,
+                  modelSettings: { maxRetries: 0 },
+                  abortSignal: signal,
                 },
-              }),
-              {
-                structuredOutput: { schema: decisionSchema },
-                maxSteps: 1,
-                modelSettings: { maxRetries: 0 },
-                abortSignal: this.abort.signal,
-              },
-            );
+              ),
+              aborted,
+            ]);
             const parsed = decisionSchema.parse(result.object);
             decision = decisionSchema.parse({
               ...parsed,
@@ -111,7 +129,8 @@ export class PretriageWorker extends MastraWorker {
           } catch {
             // The task's durable retry policy handles invalid or unavailable model results.
           } finally {
-            if (this.abort.signal.aborted) decision = undefined;
+            signal.removeEventListener('abort', onAbort);
+            if (signal.aborted) decision = undefined;
             clearTimeout(timeout);
             this.abort = undefined;
           }
@@ -121,7 +140,16 @@ export class PretriageWorker extends MastraWorker {
       );
     }
   }
-  async stop() {
+  stop(): Promise<void> {
+    this.restartRequested = false;
+    if (!this.stopping) {
+      this.stopping = this.stopCurrentRun().finally(() => {
+        this.stopping = undefined;
+      });
+    }
+    return this.stopping;
+  }
+  private async stopCurrentRun() {
     this.running = false;
     clearTimeout(this.timer);
     this.abort?.abort();

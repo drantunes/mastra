@@ -56,6 +56,10 @@ Create a cohesive module under `src/extensions/observability/providers/`, implem
 
 Set `capabilities.evidence` and implement `readEvidence({ kind, incident, settings, signal })` to return `{ status, findings, uncertainty }`. The session supplies the bound normalized signal and read credential and assigns the citation. Use the abort signal for provider requests. The [fixture adapter and session test](../tests/observability-investigation.test.ts) exercise the contract end to end.
 
+## Sentry project slugs
+
+For a hybrid Sentry connection that authorizes numeric project IDs, set `sentryProjectSlugs` on the connection when metric webhooks carry project slugs. For example, `{"checkout":"42"}` maps alerts for `checkout` to project `42`. Use `checkout` as the application service when it matches the normalized alert and issue service.
+
 ## Polling adapters
 
 Declare `capabilities.polling: true` and implement `poll(request): Promise<PollPage>`. The request supplies trusted projects, environments, a fixed window, opaque cursor, page limit and abort signal. Return validated, redacted `signals` and an optional `nextCursor`. Never return raw payloads or let a provider link override server scope or credential destination. Distinguish denied, expired, throttled and unavailable reads with `ProviderReadError`; throttling may supply an absolute `retryAt` deadline. Honor cancellation.

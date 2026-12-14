@@ -90,15 +90,25 @@ Send `POST /webhooks/observability/<id>` using [Standard Webhooks](https://www.s
 
 As an organization administrator, use the following routes. Replace `…` with `/observability/connections/<id>`. Local writes require the [configured Origin](storage.md#local-operator-and-credentials).
 
-| Request                                | Purpose                                                                                                                |
-| -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `GET …`                                | Check connection health, polling progress, lag, retention gaps and retry deadlines.                                    |
-| `GET …/collections/incidents?limit=50` | Inspect decisions. Follow `nextCursor` for more results. Other collections include `receipts`, `tasks` and `handoffs`. |
-| `POST …/pause`                         | Keep receiving webhooks while holding polling, pre-triage and handoffs.                                                |
-| `POST …/resume`                        | Restore held work and evaluate arrivals received during the pause.                                                     |
-| `POST …/replay`                        | Retry exhausted tasks after correcting the underlying error.                                                           |
+| Request                                | Purpose                                                                             |
+| -------------------------------------- | ----------------------------------------------------------------------------------- |
+| `GET …`                                | Check connection health, polling progress, lag, retention gaps and retry deadlines. |
+| `GET …/collections/incidents?limit=50` | Inspect incident decisions. Use the same route for other collections.               |
+| `POST …/pause`                         | Keep receiving webhooks while holding polling, pre-triage and handoffs.             |
+| `POST …/resume`                        | Restore held work and evaluate arrivals received during the pause.                  |
+| `POST …/replay`                        | Retry exhausted tasks after correcting the underlying error.                        |
 
 A `forward` decision queues a Factory card. For `dismiss` or `await_evidence`, read the recorded reason. For `unmapped` or `routing_changed`, check the original project and service. For `reconciliation_required`, wait for an authoritative poll or a newer webhook. If a handoff stays pending, check the Factory project and [board](../src/configs/observability-board.ts).
+
+### Export diagnostics
+
+The connection summary lists available collections and shows `queueIndex.mode`. New connections start in `indexed` mode. For paginated reads, pass `nextCursor` as `cursor` on the next request to the same collection. Each page returns up to 100 records.
+
+To export all pages, run the following command from the template root. Omit `incidents` and the redirection to print the summary. For a hosted connection, use its API URL and set `OBSERVABILITY_ADMIN_COOKIE` in your shell.
+
+```sh
+node scripts/observability-diagnostics.mjs http://127.0.0.1:4111/observability/connections/sentry incidents > incidents.ndjson
+```
 
 ## Execution policies
 
@@ -121,10 +131,3 @@ If GitHub issue creation returns an uncertain result, inspect the repository for
 - **Multiple services**. Add one application per project and service pair. Add independent connections after the optional Sentry block. `OBSERVABILITY_CONFIG_PATH` replaces the TypeScript connection list with a JSON file.
 - **Filters**. Set `POLICY.SERVICES`, `POLICY.MINIMUM_COUNT`, `POLICY.MINIMUM_SAMPLES` or `POLICY.MINIMUM_REGRESSION_RATIO` to restrict intake. Missing required evidence holds the incident.
 - **Pre-triage**. Override `PRETRIAGE.MODEL` and `PRETRIAGE.FALLBACK_MODEL` or set `pretriage.fallbackModel` to `null` in TypeScript to use one model.
-- **Storage**. See [queue upgrades and diagnostics](queue-storage.md) for migration and export instructions.
-
-## Test locally
-
-Run `npm run test:unit` for configuration. Use an isolated `OBSERVABILITY_TEST_POSTGRES_URL` for `npm run test:intake` and `npm run test:polling`. Intake temporarily renames a table. Polling requires OpenSSL for its local HTTPS endpoint.
-
-Run `npm run test:investigation` and `npm run test:reconciliation` with `GOVERNANCE_TEST_POSTGRES_URL` to include PostgreSQL alongside LibSQL.

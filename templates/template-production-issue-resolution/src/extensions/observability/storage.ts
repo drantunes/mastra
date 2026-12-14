@@ -12,6 +12,7 @@ import {
   claimPageSize,
   indexColumns,
   indexTables,
+  initialQueueIndex,
   issueActionCheckpointComplete,
   issueActionIndexVersion,
   issueActionTable,
@@ -594,14 +595,7 @@ export class IntakeStorage {
           await ops.insertOne(tables.queueIndex, {
             id: connection.id,
             connection: connection.id,
-            data: {
-              mode: 'compatibility',
-              version: issueActionIndexVersion,
-              table: 0,
-              complete: false,
-              checked: 0,
-              repaired: 0,
-            },
+            data: await initialQueueIndex(ops, connection.id),
           });
         // The active configuration fences workers from an older replica. A
         // connection's provider/installation identity stays pinned across reloads.

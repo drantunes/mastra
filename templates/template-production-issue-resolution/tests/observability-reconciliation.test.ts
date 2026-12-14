@@ -825,7 +825,7 @@ test('issue_action_reads_are_bounded_by_incident', { timeout: 120000 }, async t 
       );
       const emptyConnections = f.runtime.config.connections
         .filter(candidate => candidate.id !== connection)
-        .map(candidate => ({ where: { connection: candidate.id }, returned: 0 }));
+        .map(candidate => ({ where: { connection: candidate.id, runnable: true }, returned: 0 }));
       assert.deepEqual(actionReads(), [
         ...emptyConnections,
         { where: { connection, runnable: true }, returned: 1 },

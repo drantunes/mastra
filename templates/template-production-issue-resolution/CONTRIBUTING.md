@@ -20,4 +20,4 @@ npm run typecheck
 npm run test:unit
 ```
 
-Use isolated databases for the [storage](docs/storage.md#storage-tests), [monitoring](docs/observability.md#test-locally) and [queue](docs/queue-storage.md#regression-evidence) suites. The [monitored app](examples/monitored-app/tests/README.md) has its own dependencies and tests.
+Use isolated databases for the [storage](docs/storage.md#storage-tests) and [monitoring tests](tests/README.md#local-checks). The [monitored app](examples/monitored-app/tests/README.md) has its own dependencies and tests.

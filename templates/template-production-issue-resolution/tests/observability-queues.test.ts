@@ -10,7 +10,7 @@ import type { FactoryStorageOps } from '@mastra/core/storage';
 import { connectionSchema } from '../src/core/observability.ts';
 import { createFactoryStorage } from '../src/core/storage.ts';
 import { IntakeStorage, tables, type Task } from '../src/extensions/observability/storage.ts';
-import { claimPageSize } from '../src/extensions/observability/queue-index.ts';
+import { claimPageSize, issueActionsIndexed } from '../src/extensions/observability/queue-index.ts';
 import { signal } from './helpers/intake-runtime.ts';
 
 const require = createRequire(import.meta.url);
@@ -101,6 +101,12 @@ for (const backend of ['libsql', 'postgres'] as const)
         const original = storage.withTransaction.bind(storage);
         storage.withTransaction = (fn, options) => original(ops => fn(observe(ops)), options);
       }
+      // A new connection must use bounded reads before any administrative migration.
+      assert.equal((await store.summary(connection.id)).queueIndex?.mode, 'indexed');
+      assert.ok(await issueActionsIndexed(factory.ops, connection.id));
+      await replica.claim(connection, 60000, 3);
+      assert.ok(reads.some(read => read.table === tables.tasks && read.limit === claimPageSize));
+
       const task = (id: string): Task => ({
         id,
         incidentId: 'historic',
@@ -332,9 +338,22 @@ for (const backend of ['libsql', 'postgres'] as const)
         'Invalidation must remove work from the indexed candidate set',
       );
       await store.queueMigration(connection.id, 'rollback');
+      await replica.init([connection]);
       assert.equal((await store.queueMigration(connection.id, 'status')).mode, 'compatibility');
       await assert.rejects(store.queueMigration(connection.id, 'activate'), /reconciliation/);
       assert.ok((await store.snapshot(connection.id)).tasks.length > 10000, 'Rollback retains authoritative JSON');
+
+      // A database predating queue checkpoints can have JSON-only card bindings.
+      const legacy = { ...connection, id: randomUUID() };
+      const legacyCardId = randomUUID();
+      await factory.ops.insertOne(tables.bindings, {
+        id: randomUUID(),
+        connection: legacy.id,
+        data: { cardId: legacyCardId },
+      });
+      await store.init([legacy]);
+      assert.equal((await store.summary(legacy.id)).queueIndex?.mode, 'compatibility');
+      assert.ok(await store.ownsCard(legacyCardId));
     },
   );
 

@@ -18,6 +18,17 @@ export type QueueIndex = {
   checked: number;
   repaired: number;
 };
+// Before checkpoints existed, writers stored only JSON. An empty connection
+// has nothing to backfill and can use every index immediately.
+export async function initialQueueIndex(ops: FactoryStorageOps, connection: string): Promise<QueueIndex> {
+  const counters = { version: issueActionIndexVersion, checked: 0, repaired: 0 } as const;
+  for (const table of indexTables) {
+    if (await ops.findOne(table, { connection }))
+      return { ...counters, mode: 'compatibility', table: 0, complete: false };
+  }
+  return { ...counters, mode: 'indexed', table: indexTables.length, complete: true };
+}
+
 export function queueReadersIndexed(state?: QueueIndex) {
   return (
     state?.mode === 'indexed' ||

@@ -15,6 +15,10 @@ import { setTimeout } from 'node:timers/promises';
 import { fixtureModel, runtime, until } from './helpers/intake-runtime.ts';
 import { issue, json, sentryServer, type ProviderRequest } from './helpers/sentry-server.ts';
 
+const postgresUrl = process.env.F3_TEST_POSTGRES_URL || process.env.F2_TEST_POSTGRES_URL;
+const missingPostgres =
+  !postgresUrl && 'Set F3_TEST_POSTGRES_URL or F2_TEST_POSTGRES_URL to an isolated PostgreSQL database';
+
 test('poll_and_webhook_reuse_one_terminal_recurrence', { timeout: 40000 }, async () => {
   // The native Factory fixture imports TypeScript parameter properties. Keep
   // transformation local to that fixture under the polling gate's strip-only Node.
@@ -148,7 +152,8 @@ for (const backend of ['libsql', 'postgres'] as const) {
     );
   });
 
-  test(`${backend} poll_recovery_fences_stale_workers`, { timeout: 120000 }, async t => {
+  const recoveryOptions = { timeout: 120000, skip: backend === 'postgres' && missingPostgres };
+  test(`${backend} poll_recovery_fences_stale_workers`, recoveryOptions, async t => {
     const provider = await sentryServer();
     t.after(() => provider.close());
     const model = await fixtureModel();
@@ -260,7 +265,7 @@ for (const backend of ['libsql', 'postgres'] as const) {
         ? { provider: 'local', url: `file:${join(root, 'polls.db')}` }
         : {
             provider: 'postgres',
-            connectionString: process.env.F3_TEST_POSTGRES_URL || process.env.F2_TEST_POSTGRES_URL!,
+            connectionString: postgresUrl!,
           },
     );
     t.after(() => factory.close());
@@ -441,15 +446,16 @@ test('daily polling covers missed hours and resumes the committed page with a ne
   assert.equal(await store.claimPoll(connection, 'worker', 'daily'), undefined);
 });
 
-for (const backend of ['libsql', 'postgres'] as const)
-  test(`${backend} policy_updates_preserve_compatible_polling_progress`, async t => {
+for (const backend of ['libsql', 'postgres'] as const) {
+  const skip = backend === 'postgres' && missingPostgres;
+  test(`${backend} policy_updates_preserve_compatible_polling_progress`, { skip }, async t => {
     const root = await mkdtemp(join(tmpdir(), 'scoped-poll-progress-'));
     const storageConfig =
       backend === 'libsql'
         ? { provider: 'local' as const, url: `file:${join(root, 'polls.db')}` }
         : {
             provider: 'postgres' as const,
-            connectionString: process.env.F3_TEST_POSTGRES_URL || process.env.F2_TEST_POSTGRES_URL!,
+            connectionString: postgresUrl!,
           };
     const original = new IntakeStorage(createFactoryStorage(storageConfig));
     const restarted = new IntakeStorage(createFactoryStorage(storageConfig));
@@ -618,3 +624,4 @@ for (const backend of ['libsql', 'postgres'] as const)
     assert.ok(minuteClaim);
     assert.equal(minuteClaim.state.watermark, completed.watermark);
   });
+}

@@ -184,6 +184,7 @@ export function terminalRecurrence(overlap: boolean, backend: 'libsql' | 'postgr
       assert.deepEqual((await card(terminal.id))?.stageHistory, terminal.stageHistory);
     }
 
+    let expectedCursor: string | undefined;
     async function page(
       index: number,
       snapshots: (typeof baseline)[],
@@ -191,16 +192,23 @@ export function terminalRecurrence(overlap: boolean, backend: 'libsql' | 'postgr
       waitForOverlap?: () => Promise<void>,
     ) {
       const request = await until(async () => requests[index], Boolean, 'The polling worker reaches the fixture page');
+      assert.deepEqual(
+        request.url.searchParams.getAll('cursor'),
+        expectedCursor ? [expectedCursor] : [],
+        'The poll request must use the cursor from the previous Link header',
+      );
       await waitForOverlap?.();
+      const nextCursor = more ? randomUUID() : undefined;
       json(
         request.response,
         snapshots,
-        more
+        nextCursor
           ? {
-              Link: `<https://de.sentry.io/api/0/organizations/checkout/issues/?cursor=next-${index}>; rel="next"; results="true"; cursor="next-${index}"`,
+              Link: `<https://de.sentry.io/api/0/organizations/checkout/issues/?cursor=${nextCursor}>; rel="next"; results="true"; cursor="${nextCursor}"`,
             }
           : {},
       );
+      expectedCursor = nextCursor;
       await until(
         () => store().pollSchedule(connection),
         schedule => (schedule?.pages ?? 0) >= index + 1,

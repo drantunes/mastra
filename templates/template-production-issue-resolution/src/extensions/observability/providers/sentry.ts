@@ -22,7 +22,7 @@ const issueSchema = z.object({
 const metricAlertSchema = z.object({
   id: short,
   title: z.string().min(1).max(2000),
-  projects: z.array(short).min(1).max(100),
+  projects: z.tuple([short]),
   date_created: z.iso.datetime({ offset: true }),
   date_detected: z.iso.datetime({ offset: true }).optional(),
   date_closed: z.iso.datetime({ offset: true }).nullable().optional(),
@@ -215,8 +215,6 @@ export const sentryProvider: ProviderAdapter = {
     let signal: Signal;
     if (resource === 'metric_alert' && metric) {
       // Native metric webhooks do not include sampled values or units. Preserve unknowns.
-      // Refuse multi-project alerts rather than attributing facts to an arbitrary repository.
-      if (metric.projects.length !== 1) throw new Error('Ambiguous metric project scope');
       const observedAt = metric.date_closed || metric.date_detected || metric.date_created;
       signal = signalSchema.parse({
         incidentId: metric.id,

@@ -95,6 +95,15 @@ test('review capture rejects broken causality, stale review and incomparable ben
         value.repair.approval.investigationId = 'other-report';
       },
     ],
+    'regression against the template revision': [
+      'Regression must fail on the application baseline revision',
+      value => {
+        const wrongBaseline = value.destinations.templateRevision;
+        value.repair.regression.before.revision = wrongBaseline;
+        value.performanceRepair.regression.before.revision = wrongBaseline;
+        value.benchmark.before.revision = wrongBaseline;
+      },
+    ],
     'stale tested revision': [
       'Verification must cover the passing revision',
       value => {
@@ -217,8 +226,14 @@ test('provider capture rejects cross-scope duplicates, core edits and source cha
     });
 });
 
-test('replay capture rejects reused occurrences and lost investigation history', async t => {
+test('replay capture rejects a mismatched baseline, reused occurrences and lost investigation history', async t => {
   const mutations: Record<string, Mutation> = {
+    'different regression baseline': [
+      'Replay must restore the regression baseline',
+      value => {
+        value.repair.regression.before.revision = value.destinations.templateRevision;
+      },
+    ],
     'same occurrence': [
       'Replay requires a distinct provider occurrence',
       value => {

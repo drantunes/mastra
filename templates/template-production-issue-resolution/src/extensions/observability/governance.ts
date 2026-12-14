@@ -767,7 +767,7 @@ export class ObservabilityGovernance {
             !final ||
             final.cardId !== card.id ||
             final.revision !== card.revision + 1 ||
-            final.actor !== JSON.stringify(request.actor) ||
+            !isDeepStrictEqual(JSON.parse(final.actor), request.actor) ||
             final.disposition !== (request.stage === 'resolved' ? 'resolved' : 'no_remediation') ||
             request.ingress.type !== (request.actor.type === 'human' ? 'human' : 'agent')
           )
@@ -1766,7 +1766,7 @@ export class ObservabilityGovernance {
               app.path,
               input.path,
               input.operation,
-              input.content || '',
+              Buffer.from(input.content ?? '', 'utf8').toString('base64'),
               String(input.offset ?? 0),
             ],
             false,
@@ -1937,8 +1937,7 @@ export class ObservabilityGovernance {
       });
       return await this.completeIssue(bound, issue);
     } catch (error) {
-      // GitHub explicitly reports that a repository with Issues disabled did not accept the POST.
-      const rejected = error instanceof GitHubResponseError && error.status === 410;
+      const rejected = error instanceof GitHubResponseError && (error.status === 410 || error.status === 422);
       const known = await this.store.updateInvestigation(
         bound.connection,
         bound.incident.id,
@@ -1953,7 +1952,8 @@ export class ObservabilityGovernance {
         },
       );
       if (known) return known;
-      if (rejected) throw new Error('GitHub Issues is disabled. Enable Issues on the mapped repository and retry.');
+      if (rejected)
+        throw new Error('GitHub rejected the issue request. Correct the issue input or repository settings and retry.');
       throw new Error('Issue creation result is ambiguous; reconcile before retrying.');
     }
   }

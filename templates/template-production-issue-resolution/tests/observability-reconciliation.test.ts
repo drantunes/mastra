@@ -87,7 +87,12 @@ test('Sentry commits environment-scoped pages when optional issue counts are thr
 const backends = ['libsql', ...(process.env.F4_TEST_POSTGRES_URL ? ['postgres'] : [])] as ('libsql' | 'postgres')[];
 const require = createRequire(import.meta.url);
 type StoredIssueAction = { id: string; incident: string | null; data: IssueAction };
-async function fixture(backend: 'libsql' | 'postgres', t: any, hybridSentry = false) {
+async function fixture(
+  backend: 'libsql' | 'postgres',
+  t: any,
+  hybridSentry = false,
+  transition?: NonNullable<Parameters<typeof investigationRuntime>[0]>['transition'],
+) {
   const wire = await investigationWire();
   let closeRuntime: (() => Promise<void>) | undefined;
   t.after(async () => {
@@ -97,7 +102,7 @@ async function fixture(backend: 'libsql' | 'postgres', t: any, hybridSentry = fa
       await wire.close();
     }
   });
-  const runtime = await investigationRuntime({ backend, reconciliation: true, hybridSentry });
+  const runtime = await investigationRuntime({ backend, reconciliation: true, hybridSentry, transition });
   closeRuntime = () => runtime.close();
   const receiver = await runtime.sentryReceiver();
   const issues = new Map<string, ReturnType<typeof issue>>();
@@ -190,12 +195,12 @@ async function fixture(backend: 'libsql' | 'postgres', t: any, hybridSentry = fa
       bound,
     };
   }
-  async function resolve(group: Awaited<ReturnType<typeof deliver>>[]) {
+  async function prepareResolution(group: Awaited<ReturnType<typeof deliver>>[]) {
     const source = group[0]!;
     assert.equal((await runtime.move(source.cardId, 'closed')).status, 'accepted');
     const card = await runtime.ctx.runtime!.workItems.get({ orgId: 'local', id: source.cardId });
     assert.ok(card);
-    const input = {
+    return {
       orgId: 'local',
       factoryProjectId: runtime.project.id,
       workItemId: card.id,
@@ -206,8 +211,10 @@ async function fixture(backend: 'libsql' | 'postgres', t: any, hybridSentry = fa
       rationale: 'A person reviewed the shared repair and confirmed recovery for these exact linked issues.',
       members: group.map(({ incidentId, cardId, version }) => ({ incidentId, cardId, version })),
     };
+  }
+  async function resolve(group: Awaited<ReturnType<typeof deliver>>[]) {
+    const input = await prepareResolution(group);
     assert.equal((await runtime.integration.governance.requestDisposition(input)).status, 'accepted');
-    return input;
   }
   async function actions() {
     const snapshot = await runtime.integration.store.snapshot(receiver.connection.id);
@@ -222,6 +229,7 @@ async function fixture(backend: 'libsql' | 'postgres', t: any, hybridSentry = fa
     worker,
     deliver,
     investigate,
+    prepareResolution,
     resolve,
     actions,
     fault(fn: typeof fault) {
@@ -233,13 +241,33 @@ async function fixture(backend: 'libsql' | 'postgres', t: any, hybridSentry = fa
 test('resolve_linked_issue_or_group', { timeout: 120000 }, async t => {
   for (const backend of backends)
     await t.test(backend, async subtest => {
-      const f = await fixture(backend, subtest);
+      let interruptedIngress: string | undefined;
+      const f = await fixture(backend, subtest, false, async (request, native) => {
+        if (request.ingress.identity === interruptedIngress) throw new Error('Interrupted before Factory commit');
+        return native();
+      });
       const first = await f.deliver('repair-first');
       const second = await f.deliver('repair-second');
       await f.deliver('similar-control');
-      const input = await f.resolve([first, second]);
-      assert.equal((await f.runtime.integration.governance.requestDisposition(input)).status, 'accepted');
-      const actionsBeforeReplay = await f.actions();
+      const input = await f.prepareResolution([first, second]);
+      interruptedIngress = input.ingressId;
+      await assert.rejects(
+        f.runtime.integration.governance.requestDisposition(input),
+        /Interrupted before Factory commit/,
+      );
+      interruptedIngress = undefined;
+      assert.equal(
+        (
+          await f.runtime.move(
+            first.cardId,
+            'resolved',
+            { type: 'human', id: 'another-person' },
+            undefined,
+            input.ingressId,
+          )
+        ).status,
+        'rejected',
+      );
       assert.equal(
         (
           await f.runtime.integration.governance.requestDisposition({
@@ -251,8 +279,10 @@ test('resolve_linked_issue_or_group', { timeout: 120000 }, async t => {
           })
         ).status,
         'accepted',
-        'The same membership and actor are independent of array and object key order',
+        'The same membership and actor resume an interrupted move despite changes in array and object key order',
       );
+      const actionsBeforeReplay = await f.actions();
+      assert.equal((await f.runtime.integration.governance.requestDisposition(input)).status, 'accepted');
       assert.deepEqual(await f.actions(), actionsBeforeReplay, 'Semantic replays preserve the original target actions');
       await assert.rejects(
         f.runtime.integration.governance.requestDisposition({ ...input, members: [input.members[0]!] }),

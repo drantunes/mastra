@@ -36,12 +36,16 @@ const require = createRequire(import.meta.url);
 const backends = ['libsql', ...(process.env.F4_TEST_POSTGRES_URL ? ['postgres'] : [])] as ('libsql' | 'postgres')[];
 type Runtime = Awaited<ReturnType<typeof investigationRuntime>>;
 type Bound = Awaited<ReturnType<Runtime['bind']>>;
-async function report(bound: Bound, classification = 'confirmed_defect') {
+async function report(
+  bound: Bound,
+  classification = 'confirmed_defect',
+  findings = 'Valid quantities are rejected by the checkout comparison. Proposed regression: quantity one succeeds.',
+) {
   const summary = await bound.call('observability_evidence', { kind: 'summary' });
   const repository = await bound.call('observability_repository', { path: 'checkout.cjs' });
   return bound.call('observability_record_investigation', {
     classification,
-    findings: 'Valid quantities are rejected by the checkout comparison. Proposed regression: quantity one succeeds.',
+    findings,
     uncertainty: 'The mapped branch may differ from the production release.',
     citations: [summary.citation, repository.citation],
   });
@@ -717,7 +721,8 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
         },
       });
       subtest.after(() => runtime.close());
-      const direct = await runtime.deliver('custom-board-recovery', 'direct');
+      const summary = 'Checkout logged Observability approval recovery status: while processing a payment';
+      const direct = await runtime.deliver('custom-board-recovery', 'direct', { summary });
       await awaitApproval(runtime, direct.card.id);
       const waiting = await currentCard(runtime, direct.card.id);
       const move = holdApproval(runtime, waiting, 'local', ingress);
@@ -746,7 +751,12 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
           | undefined;
         assert.equal(recoveryStatus?.status, 'blocked');
         assert.match(String(recoveryStatus?.reason), /superseded/i);
-        assert.match(recovered.description || '', /Observability approval recovery status: BLOCKED/);
+        const [description, note] = (recovered.description || '').split(
+          '\n\nObservability approval recovery status: BLOCKED\n',
+        );
+        assert.equal(description, waiting.description);
+        assert.equal(JSON.parse(description!).summary, summary);
+        assert.match(note || '', /superseded/i);
         assert.match(recovered.description || '', /superseded/i);
         const board = toBoardSource(runtime.ctx.runtime!.boards).load({
           orgId: 'local',
@@ -1320,7 +1330,10 @@ test('evidence_tools_enforce_binding_and_retention', { timeout: 120000 }, async 
   t.after(() => wire.close());
   const runtime = await investigationRuntime();
   t.after(() => runtime.close());
+  const end = new Date().toISOString();
+  const start = new Date(Date.parse(end) - 15 * 60_000).toISOString();
   const incident = await runtime.deliver('checkout-evidence', 'sentry', {
+    observedAt: end,
     release: 'release-1',
     references: [
       { kind: 'issue', id: 'issue-1' },
@@ -1332,6 +1345,7 @@ test('evidence_tools_enforce_binding_and_retention', { timeout: 120000 }, async 
   let status = 200;
   let unrelated = false;
   let oversized = false;
+  let issueEvents: unknown[] = [];
   wire.handle(request => {
     assert.equal(request.authorization, 'Bearer fixture-scoped-token');
     assert.equal(request.url.hostname, 'de.sentry.io');
@@ -1368,6 +1382,7 @@ test('evidence_tools_enforce_binding_and_retention', { timeout: 120000 }, async 
         title: 'Checkout error',
         count: 10,
       });
+    if (request.url.pathname.endsWith('/issues/issue-1/events/')) return json(request.response, issueEvents);
     return json(request.response, []);
   });
   const observed = (await runtime.integration.store.incident(incident.incidentId))!;
@@ -1401,6 +1416,31 @@ test('evidence_tools_enforce_binding_and_retention', { timeout: 120000 }, async 
   assert.equal((await bound.call('observability_evidence', { kind: 'issue' })).status, 'denied');
   unrelated = false;
   assert.equal((await bound.call('observability_evidence', { kind: 'events' })).status, 'empty');
+  const production = { projectID: 'checkout', environment: 'production' };
+  issueEvents = [
+    { ...production, id: 'too-old', dateCreated: new Date(Date.parse(start) - 1).toISOString() },
+    { ...production, id: 'start-boundary', dateCreated: start },
+    {
+      projectID: 'checkout',
+      tags: [{ key: 'environment', value: 'production' }],
+      id: 'end-boundary',
+      dateCreated: end,
+    },
+    { ...production, id: 'too-new', dateCreated: new Date(Date.parse(end) + 1).toISOString() },
+    { ...production, id: 'missing-time' },
+    { ...production, id: 'invalid-time', dateCreated: 'invalid' },
+    { ...production, projectID: 'inventory', id: 'other-project', dateCreated: end },
+    { ...production, environment: 'staging', id: 'other-environment', dateCreated: end },
+  ];
+  const events = await bound.call('observability_evidence', { kind: 'events' });
+  const request = wire.requests.at(-1)!;
+  assert.equal(request.url.searchParams.get('start'), start);
+  assert.equal(request.url.searchParams.get('end'), end);
+  assert.equal(events.status, 'available');
+  assert.deepEqual(
+    events.findings.filter((finding: string) => finding.startsWith('id: ')),
+    ['id: start-boundary', 'id: end-boundary'],
+  );
   oversized = true;
   assert.equal((await bound.call('observability_evidence', { kind: 'issue' })).status, 'unavailable');
   oversized = false;
@@ -1458,13 +1498,14 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   let ambiguous = true;
   let visible = false;
   let issuePosts = 0;
+  let issueNumber = 16;
   let publishedHead = '';
   let comparisonBase = '';
   let comparisons = 0;
   let publishedBranch = '';
   let publishedOpen = true;
   let pullRequests = 0;
-  let issuesDisabled = false;
+  let issueRejection: number | undefined;
   wire.handle(request => {
     if (isRepositoryObject(request.url.pathname)) return repositoryResponse(request);
     if (request.url.pathname.startsWith('/repos/example/checkout/compare/')) {
@@ -1507,8 +1548,8 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
     assert.equal(request.url.pathname, '/repos/example/checkout/issues');
     if (request.method === 'POST') {
       issuePosts++;
-      if (issuesDisabled) return json(request.response, {}, {}, 410);
-      const number = issuePosts === 1 ? 17 : 18;
+      if (issueRejection) return json(request.response, {}, {}, issueRejection);
+      const number = ++issueNumber;
       issue = { number, html_url: `https://github.com/Example/Checkout/issues/${number}`, body: request.body.body };
       if (ambiguous) {
         request.response.destroy();
@@ -1540,14 +1581,24 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   assert.equal((await recovered.call('observability_file_issue', {})).number, 17);
   assert.equal(issuePosts, 1);
   assert.equal((await runtime.move(issueMode.card.id, 'closed')).status, 'accepted');
-  const disabled = await runtime.deliver('issues-disabled', 'issue-driven');
-  const disabledBound = await runtime.bind(disabled.card);
-  await report(disabledBound);
-  issuesDisabled = true;
-  await assert.rejects(disabledBound.call('observability_file_issue', {}), /GitHub Issues is disabled/);
-  issuesDisabled = false;
-  assert.equal((await disabledBound.call('observability_file_issue', {})).number, 18);
-  assert.equal(issuePosts, 3);
+  for (const [status, number] of [
+    [422, 18],
+    [410, 19],
+  ] as const) {
+    const refused = await runtime.deliver(`issue-rejected-${status}`, 'issue-driven');
+    const bound = await runtime.bind(refused.card);
+    await report(bound);
+    issueRejection = status;
+    await assert.rejects(bound.call('observability_file_issue', {}), /GitHub rejected the issue request/);
+    assert.equal((await runtime.integration.store.investigation(refused.incidentId))?.issue?.status, 'rejected');
+    issueRejection = undefined;
+    const correctedFindings = 'The checkout rejects quantity one. Verify that the quantity-one regression passes.';
+    await report(bound, 'confirmed_defect', correctedFindings);
+    const beforeRetry: number = issuePosts;
+    assert.equal((await bound.call('observability_file_issue', {})).number, number);
+    assert.equal(issuePosts, beforeRetry + 1);
+    assert.match(issue.body, /Verify that the quantity-one regression passes/);
+  }
   const direct = await runtime.deliver('direct-defect', 'direct', { release: 'a'.repeat(40) });
   const investigator = await runtime.bind(direct.card);
   const listing = await investigator.call('observability_repository', { path: '' });
@@ -1658,6 +1709,12 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
     execution,
   );
   assert.match(JSON.stringify(oversized), /64000 UTF-8 bytes/);
+  const fixturePath = 'argument-round-trip.txt';
+  for (const content of ['Checkout\u0000ação\r\n', '']) {
+    await builder.call('observability_checkout', { operation: 'write', path: fixturePath, content }, execution);
+    assert.equal(await readFile(join(checkout, fixturePath), 'utf8'), content);
+  }
+  await unlink(join(checkout, fixturePath));
   const sensitive = await readPages('sensitive.cjs');
   assert.equal(sensitive.redacted, true);
   assert.equal(sensitive.text, padding + 'const [redacted]');
@@ -1963,7 +2020,7 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
     await readFile(join(checkout, 'checkout.cjs'), 'utf8'),
     oldSource.replace('quantity > 1', 'quantity >= 1'),
   );
-  assert.equal(issuePosts, 3);
+  assert.equal(issuePosts, 5);
   assert.ok(
     (await runtime.integration.store.investigation(direct.incidentId))!.changeRequest,
     'Direct remediation must complete native verified review/publication through local provider fixtures',
@@ -3061,8 +3118,8 @@ test('sentry_metric_evidence_matches_the_alert_population', { timeout: 120000 },
         original_alert_rule_id: null,
         snooze: false,
       };
-      const openAlert = async (id: string, rule: Record<string, unknown>, environment?: string) => {
-        const receipt = await receiver.send(
+      const sendAlert = (id: string, rule: Record<string, unknown>, environment?: string, projects = ['checkout']) =>
+        receiver.send(
           {
             installation: { uuid: 'installation' },
             action: 'critical',
@@ -3071,7 +3128,7 @@ test('sentry_metric_evidence_matches_the_alert_population', { timeout: 120000 },
               metric_alert: {
                 id,
                 title: 'Checkout metric exceeded its threshold',
-                projects: ['checkout'],
+                projects,
                 environment,
                 date_created: time(1),
                 date_detected: end,
@@ -3100,6 +3157,15 @@ test('sentry_metric_evidence_matches_the_alert_population', { timeout: 120000 },
           id,
           'metric_alert',
         );
+      for (const [label, projects] of [
+        ['no-project', []],
+        ['multiple-projects', ['checkout', 'inventory']],
+      ] as const) {
+        const rejected = await sendAlert(label, errorRule, undefined, [...projects]);
+        assert.equal(rejected.status, 400, label);
+      }
+      const openAlert = async (id: string, rule: Record<string, unknown>, environment?: string) => {
+        const receipt = await sendAlert(id, rule, environment);
         assert.equal(receipt.status, 202);
         assert.equal((await runtime.forward(receiver.connection)).incidentId, receipt.body.incidentId);
         await runtime.worker().tick();

@@ -277,17 +277,16 @@ export class HandoffWorker extends MastraWorker {
           intentId: intent.transitionId,
         };
         const previous = card.metadata?.observabilityApprovalRecovery as typeof recoveryReason | undefined;
-        const notePrefix = 'Observability approval recovery status:';
+        const noteSeparator = '\n\nObservability approval recovery status: BLOCKED\n';
         const description = card.description || '';
-        const baseDescription = description.includes(notePrefix)
-          ? description.slice(0, description.indexOf(notePrefix)).trimEnd()
-          : description.trimEnd();
-        const blockedDescription = `${baseDescription}\n\n${notePrefix} BLOCKED\n${recoveryReason.reason}\nApproval version ${intent.version}; current incident version ${incident?.version ?? 'unavailable'}.`;
+        const noteStart = description.lastIndexOf(noteSeparator);
+        const baseDescription = noteStart === -1 ? description : description.slice(0, noteStart);
+        const blockedDescription = `${baseDescription}${noteSeparator}${recoveryReason.reason}\nApproval version ${intent.version}; current incident version ${incident?.version ?? 'unavailable'}.`;
         if (
           previous?.status !== recoveryReason.status ||
           previous?.intentId !== recoveryReason.intentId ||
           previous?.incidentVersion !== recoveryReason.incidentVersion ||
-          !description.includes(notePrefix)
+          description !== blockedDescription
         ) {
           const updated = await runtime.workItems.update({
             orgId: binding.application.orgId,

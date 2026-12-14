@@ -232,6 +232,15 @@ function selected(value: unknown, kind: EvidenceKind): string[] {
   }
   return findings.slice(0, 30);
 }
+
+function incidentWindow({ signal, lastSeen }: IncidentEvidenceRequest['incident']) {
+  const end = signal.metric?.windowEnd || lastSeen;
+  const start = new Date(
+    Math.max(Date.parse(signal.metric?.windowStart || end) - (signal.metric ? 0 : 900000), Date.parse(end) - 86400000),
+  ).toISOString();
+  return { start, end };
+}
+
 export async function readSentryEvidence({
   kind,
   incident,
@@ -261,6 +270,7 @@ export async function readSentryEvidence({
       project: incident.signal.project,
       environment: incident.signal.environment,
       per_page: '10',
+      ...(kind === 'events' ? incidentWindow(incident) : {}),
     });
   } else if (kind === 'release' || kind === 'deploys') {
     if (!release) return result('empty', 'No release reference was retained.');
@@ -269,19 +279,11 @@ export async function readSentryEvidence({
     if ((kind === 'trace' || kind === 'logs') && !trace)
       return result('empty', 'No trace reference was retained; broad searches are disallowed.');
     path = `${scope}/events/`;
-    const end = incident.signal.metric?.windowEnd || incident.lastSeen;
-    const start = new Date(
-      Math.max(
-        Date.parse(incident.signal.metric?.windowStart || end) - (incident.signal.metric ? 0 : 900000),
-        Date.parse(end) - 86400000,
-      ),
-    ).toISOString();
     query = new URLSearchParams({
       project: incident.signal.project,
       environment: incident.signal.environment,
       dataset: kind === 'logs' ? 'logs' : 'spans',
-      start,
-      end,
+      ...incidentWindow(incident),
       per_page: '10',
       query: `environment:${quote(incident.signal.environment)}${trace ? ` trace:${quote(trace)}` : ''}${release ? ` release:${quote(release)}` : ''}`,
     });
@@ -338,17 +340,24 @@ export async function readSentryEvidence({
       if (environment !== incident.signal.environment)
         return result('denied', 'Event environment did not match the retained incident.');
     }
-    if (kind === 'events')
+    if (kind === 'events' && query) {
+      const start = Date.parse(query.get('start')!);
+      const end = Date.parse(query.get('end')!);
       response.value = (Array.isArray(response.value) ? response.value : []).filter(row => {
         const value = object(row);
         const environment =
           value.environment ||
           (Array.isArray(value.tags) ? value.tags.find((tag: any) => tag.key === 'environment')?.value : undefined);
+        const timestamp = value.dateCreated ?? value.timestamp;
+        const at = typeof timestamp === 'string' ? Date.parse(timestamp) : NaN;
         return (
           (!value.projectID || String(value.projectID) === incident.signal.project) &&
-          environment === incident.signal.environment
+          environment === incident.signal.environment &&
+          at >= start &&
+          at <= end
         );
       });
+    }
     if (kind === 'logs' || kind === 'trace') {
       const rows = Array.isArray(data.data) ? data.data : [];
       // Require a matching trace identity even if a provider ignores its query.

@@ -308,6 +308,11 @@ export function verifyReview(capture: Capture) {
     'Repair approval must identify the investigated report',
   );
   assert.ok(Date.parse(repair.approval.approvedAt) >= Date.parse(error.observedAt), 'Approval must follow the signal');
+  assert.equal(
+    repair.regression.before.revision,
+    capture.destinations.appBaselineRevision,
+    'Regression must fail on the application baseline revision',
+  );
   assert.notEqual(repair.regression.before.revision, repair.regression.after.revision);
   const revision = repair.regression.after.revision;
   assert.equal(repair.verification.revision, revision, 'Verification must cover the passing revision');
@@ -466,6 +471,11 @@ export function verifyReplay(capture: Capture) {
   const replay = capture.replay;
   assert.equal(replay.signalId, error.id);
   assert.equal(replay.restoredFromRevision, capture.destinations.appBaselineRevision);
+  assert.equal(
+    replay.restoredFromRevision,
+    capture.repair.regression.before.revision,
+    'Replay must restore the regression baseline',
+  );
   assert.equal(replay.repairedRevision, capture.repair.regression.after.revision);
   assert.notEqual(replay.replayRevision, replay.repairedRevision, 'Replay must restore the faulty revision');
   assert.equal(replay.faultRegion.path, 'src/scenarios/error.mjs', 'Replay must identify the original faulty source');

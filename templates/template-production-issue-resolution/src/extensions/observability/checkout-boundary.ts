@@ -83,13 +83,13 @@ const pageSource = `function page(source, offsetArg) {
 
 export const checkoutFileScript = `${validation}
 ${pageSource}
-const [root, app, file, operation, content, offsetArg] = process.argv.slice(1);
+const [root, app, file, operation, encodedContent, offsetArg] = process.argv.slice(1);
 const checked = validate(fs, path, root, app, [file]);
 const target = checked.files[0];
 if (operation === 'write') {
   fs.mkdirSync(path.dirname(target), { recursive: true });
   validate(fs, path, root, app, [file]);
-  fs.writeFileSync(target, content, { flag: 'w' });
+  fs.writeFileSync(target, Buffer.from(encodedContent, 'base64'), { flag: 'w' });
 } else {
   const stat = fs.statSync(target);
   if (!stat.isFile() || stat.size > ${checkoutFileLimit}) throw new Error('File unavailable');

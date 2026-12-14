@@ -2,7 +2,9 @@
 
 ## Backend selection
 
-Setup and the CLI load `.env` relative to the project root. Injected environment variables take precedence over file values. The default local database is `mastra.db` in that root. `MASTRA_STORAGE_URL` can select another persistent `file:` URL.
+Setup and the CLI resolve `.env` relative to the project root. Injected environment variables take precedence over file values. Mastra reloads changes to `.env` during development. To skip dotenv loading for `dev`, `build` or `start`, set `MASTRA_SKIP_DOTENV=1` or `MASTRA_SKIP_DOTENV=true` in the calling environment.
+
+The default local database is `mastra.db` in the project root. `MASTRA_STORAGE_URL` can select another persistent `file:` URL.
 
 | `DATABASE_PROVIDER` | Required connection variables            | Factory driver         |
 | ------------------- | ---------------------------------------- | ---------------------- |

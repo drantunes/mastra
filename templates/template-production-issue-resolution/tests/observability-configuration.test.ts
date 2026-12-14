@@ -385,6 +385,10 @@ test('native loadEnvFile supports dotted keys, injected precedence and fresh bla
       .join('\n'),
   );
   assert.deepEqual((await readConnections())[0].environments, ['staging']);
+  for (const skip of ['1', 'true']) {
+    assert.deepEqual(await readConnections({ MASTRA_SKIP_DOTENV: skip }), []);
+  }
+  assert.deepEqual((await readConnections({ MASTRA_SKIP_DOTENV: '0' }))[0].environments, ['staging']);
   assert.deepEqual(await readConnections({ 'POLICY.ENVIRONMENTS': 'production,staging' }), [
     {
       projects: ['001234567890'],

@@ -113,13 +113,14 @@ test('repeated and concurrent setup repairs scaffold keys while preserving all e
   await mkdir(join(root, 'scripts'));
   await cp(new URL('../scripts/setup.mjs', import.meta.url), join(root, 'scripts/setup.mjs'));
   await cp(new URL('../.env.example', import.meta.url), join(root, '.env.example'));
-  for (const existing of [
-    undefined,
-    'OPENAI_API_KEY=keep-existing\nFACTORY_CREDENTIAL_ENCRYPTION_KEY=\nCUSTOM=preserved\n',
-    'CUSTOM=preserved\n',
-  ]) {
+  for (const [existing, mode] of [
+    [undefined, undefined],
+    ['OPENAI_API_KEY=keep-existing\nFACTORY_CREDENTIAL_ENCRYPTION_KEY=\nCUSTOM=preserved\n', 0o644],
+    // A read-only scaffold becomes writable by its owner only after setup restricts access.
+    ['CUSTOM=preserved\n', 0o444],
+  ] as const) {
     await rm(join(root, '.env'), { force: true });
-    if (existing !== undefined) await writeFile(join(root, '.env'), existing);
+    if (existing !== undefined) await writeFile(join(root, '.env'), existing, { mode });
     const setups = await Promise.allSettled([node(['scripts/setup.mjs'], root), node(['scripts/setup.mjs'], root)]);
     for (const setup of setups) if (setup.status === 'rejected') throw setup.reason;
     const first = await readFile(join(root, '.env'), 'utf8');

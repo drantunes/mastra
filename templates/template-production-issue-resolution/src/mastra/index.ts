@@ -10,7 +10,7 @@ import {
 import { registerObservabilityBoard } from '../configs/observability-board.ts';
 import { observabilityConfiguration } from '../configs/observability.ts';
 import { configuredGithub } from '../configs/source-control.ts';
-import { loadProjectEnvironment } from '../core/environment.ts';
+import { loadProjectEnvironment, prepareFactory } from '../core/environment.ts';
 import { loadObservabilityConfiguration } from '../core/observability.ts';
 import { createFactoryStorage, selectStorageConfiguration } from '../core/storage.ts';
 import { ObservabilityIntegration, receiverPath } from '../extensions/observability/integration.ts';
@@ -38,7 +38,7 @@ export const factory = new MastraFactory({
   skills: [observabilityInvestigation],
   boardEngine: observability.boardEngine,
 });
-const prepared = await factory.prepare();
+const prepared = await prepareFactory(factory);
 await registerObservabilityBoard(
   factory,
   scope,

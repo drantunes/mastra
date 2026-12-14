@@ -2,12 +2,12 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout } from 'node:timers/promises';
 import { test } from 'node:test';
 import type { ChildProcess } from 'node:child_process';
@@ -321,6 +321,59 @@ test('canceling startup stops the child and waits for shutdown', { timeout: 1000
     await rm(root, { recursive: true, force: true });
   }
 });
+
+for (const skip of [undefined, '1']) {
+  const scenario = skip ? 'ignores .env with MASTRA_SKIP_DOTENV' : 'changes databases on .env reload';
+  test(`Factory dev ${scenario}`, { timeout: 60_000 }, async t => {
+    const root = await mkdtemp(join(tmpdir(), 'factory-dev-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const template = fileURLToPath(new URL('../', import.meta.url));
+    for (const path of ['package.json', 'tsconfig.json', 'scripts/cli.mjs', 'src']) {
+      await cp(join(template, path), join(root, path), {
+        recursive: true,
+        filter: source => source !== join(template, 'src/mastra/public/factory'),
+      });
+    }
+    await symlink(join(template, 'node_modules'), join(root, 'node_modules'), 'junction');
+    const selectDatabase = (name: string) =>
+      writeFile(join(root, '.env'), `MASTRA_STORAGE_URL=${pathToFileURL(join(root, name))}\n`);
+    await selectDatabase('first.db');
+    const port = await freePort();
+    const child = spawn(executable, ['scripts/cli.mjs', 'dev'], {
+      cwd: root,
+      env: environment(root, port, { MASTRA_SKIP_DOTENV: skip }),
+    });
+    childClosures.set(child, once(child, 'close'));
+    let output = '';
+    child.stdout.on('data', chunk => (output += chunk));
+    child.stderr.on('data', chunk => (output += chunk));
+    async function waitForServer(starts: number) {
+      while (!t.signal.aborted) {
+        assert.equal(child.exitCode, null, output);
+        if (output.split('[production-issues] Factory ready').length > starts) {
+          const health = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1000) }).catch(
+            () => undefined,
+          );
+          await health?.body?.cancel();
+          if (health?.ok) return;
+        }
+        await setTimeout(100, undefined, { signal: t.signal });
+      }
+      t.signal.throwIfAborted();
+    }
+    try {
+      await waitForServer(1);
+      assert.equal((await readdir(root)).includes('first.db'), !skip);
+      if (!skip) {
+        await selectDatabase('second.db');
+        await waitForServer(2);
+        assert.ok((await readdir(root)).includes('second.db'), 'The reloaded server still uses the first database');
+      }
+    } finally {
+      await stop(child);
+    }
+  });
+}
 
 test('local_factory_project_survives_restart', { timeout: 120_000 }, async t => {
   await restartJourney(t, 'local', {});

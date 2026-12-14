@@ -10,7 +10,7 @@ import { HandoffWorker } from '../../src/extensions/observability/workers/handof
 import type { Snapshot } from '../helpers/intake-runtime.ts';
 import { until } from '../helpers/intake-runtime.ts';
 import { backends } from '../helpers/investigation-backends.ts';
-import { investigationRuntime } from '../helpers/investigation-runtime.ts';
+import { investigationFixture, investigationRuntime } from '../helpers/investigation-runtime.ts';
 import { investigationModel, investigationWire } from '../helpers/investigation-wire.ts';
 import { issue, json } from '../helpers/sentry-server.ts';
 
@@ -217,4 +217,24 @@ test('handoff_restart_creates_one_investigation', { timeout: 120000 }, async t =
       assert.ok(calls.some((call: any) => call.function.name === 'observability_record_investigation'));
       assert.equal(wire.requests.filter(request => request.url.hostname === 'api.github.com').length, 0);
     });
+});
+
+test('a failed native card write preserves the storage error without a revision race', async t => {
+  const { runtime } = await investigationFixture(t);
+  const { connection, incidentId } = await runtime.deliver('card-write');
+  const store = runtime.integration.store;
+  const before = (await store.incident(incidentId))!;
+  await store.receive(connection, connection.provider, randomUUID(), { ...before.signal, occurrenceId: 'another' });
+  const claim = await store.claimHandoff(connection);
+  assert.ok(claim);
+  const { createClient } = require('@libsql/client');
+  const client = createClient({ url: 'file:' + join(runtime.root, 'factory.db') });
+  try {
+    await client.execute(
+      "CREATE TRIGGER deny_card_write BEFORE UPDATE ON factory_board_items BEGIN SELECT RAISE(ABORT, 'fixture write refused'); END",
+    );
+    await assert.rejects(runtime.worker().deliver(connection, claim), /fixture write refused/);
+  } finally {
+    client.close();
+  }
 });

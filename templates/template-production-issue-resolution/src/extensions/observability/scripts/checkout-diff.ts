@@ -10,16 +10,14 @@ import { validateCheckoutPaths } from '../checkout-boundary.ts';
 
 const maxBuffer = 1024 * 1024;
 const options: SpawnSyncOptionsWithStringEncoding = { encoding: 'utf8', maxBuffer, stdio: ['ignore', 'pipe', 'pipe'] };
+function unavailable(reason: string): never {
+  process.stdout.write(JSON.stringify({ unavailable: reason }));
+  process.exit(0);
+}
 function git(args: string[], expectedStatus = 0) {
   const result = spawnSync('git', args, options);
-  if (result.status !== expectedStatus) {
-    process.stdout.write(
-      JSON.stringify({
-        unavailable: (result.error as NodeJS.ErrnoException | undefined)?.code === 'ENOBUFS' ? 'size' : 'patch',
-      }),
-    );
-    process.exit(0);
-  }
+  if (result.error) unavailable((result.error as NodeJS.ErrnoException).code === 'ENOBUFS' ? 'size' : 'launch');
+  if (result.status !== expectedStatus) unavailable('patch');
   return result.stdout;
 }
 const [app, base, head, file, offset, operation, expectedContentId = ''] = process.argv.slice(2);
@@ -52,9 +50,13 @@ for (const pattern of [
 ]) {
   args.push(':(top,exclude,glob,icase)' + pattern);
 }
-if (base && spawnSync('git', ['merge-base', '--is-ancestor', base, head]).status !== 0) {
-  process.stdout.write(JSON.stringify({ unavailable: 'history' }));
-  process.exit(0);
+if (base) {
+  const probe = spawnSync('git', ['merge-base', '--is-ancestor', base, head], options);
+  if (probe.error) unavailable('launch');
+  if (probe.status === 1) unavailable('history');
+  // A shallow review clone may lack the pinned comparison commit altogether.
+  if (probe.status !== 0)
+    unavailable(git(['rev-parse', '--is-shallow-repository']).trim() === 'true' ? 'history' : 'patch');
 }
 
 let diff = git(args);

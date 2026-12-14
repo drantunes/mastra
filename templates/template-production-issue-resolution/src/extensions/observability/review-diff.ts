@@ -157,7 +157,11 @@ export async function publishedPatch(
     if (selected && !(current && inside(file.filename)) && !(previous && inside(file.previous_filename))) continue;
     const crossesBoundary = file.previous_filename && (!current || !previous);
     if (operation === 'changes') {
-      parts.push((crossesBoundary ? (current ? 'added' : 'removed') : file.status) + '\t' + name);
+      const includeNew = current && (!selected || inside(file.filename));
+      const includeOld = previous && (!selected || inside(file.previous_filename));
+      const oneSide = file.previous_filename && includeNew !== includeOld;
+      const status = oneSide ? (includeNew ? 'added' : 'removed') : file.status;
+      parts.push(status + '\t' + (includeNew ? file.filename : file.previous_filename));
       continue;
     }
     if (crossesBoundary || typeof file.patch !== 'string')

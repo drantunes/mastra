@@ -104,6 +104,7 @@ export const reconciliationSchema = z
 /** Binds a provider installation to its authorized projects and checks each application mapping. */
 export const connectionSchema = z
   .object({
+    configurationRevision: z.number().int().nonnegative().optional(),
     id: identifier.regex(/^[A-Za-z0-9_-]+$/),
     orgId: identifier,
     provider: identifier,

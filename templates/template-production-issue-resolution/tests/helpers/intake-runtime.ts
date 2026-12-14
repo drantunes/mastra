@@ -267,6 +267,7 @@ async function startRuntime(
   };
   const config = {
     connections: ids.map(id => ({
+      configurationRevision: 1,
       id: `${namespace}-${id}`,
       orgId: 'local',
       provider: id.startsWith('sentry') ? 'sentry' : 'generic',
@@ -542,10 +543,9 @@ async function startRuntime(
     stop: primary.stop,
     start: primary.start,
     async configure(id: string, changes: Record<string, unknown>) {
-      Object.assign(
-        config.connections.find(connection => connection.id === `${namespace}-${id}`)!,
-        changes,
-      );
+      const connection = config.connections.find(connection => connection.id === namespace + '-' + id)!;
+      connection.configurationRevision++;
+      Object.assign(connection, changes);
       await writeFile(path, JSON.stringify(config));
     },
     async configurePretriage(changes: Partial<typeof config.pretriage>) {

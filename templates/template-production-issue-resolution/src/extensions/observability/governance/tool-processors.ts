@@ -4,6 +4,7 @@ import type { ToolExecutionContext } from '@mastra/core/tools';
 import { getFactoryAuthOrgId, getFactoryAuthUserFromContext } from '@mastra/factory/auth';
 import { findSessionRunBinding } from '@mastra/factory/rules/binding-context';
 import type { Bound } from '../../../core/contracts/governance-contracts.ts';
+import { reviewVerdictOutputSchema, scopedSkillSchemas } from '../../../core/contracts/tool-input-contracts.ts';
 import { githubRepository } from '../../../helpers/github-repository.ts';
 import type { ObservabilityGovernance } from '../governance.ts';
 import { preserveInputHistoryOrder } from '../thread-history.ts';
@@ -81,17 +82,20 @@ export function createToolProcessors(governance: ObservabilityGovernance): {
             tools[name] = tool.execute
               ? {
                   ...tool,
+                  ...(name === 'skill' || name === 'skill_read' ? { inputSchema: scopedSkillSchemas[name] } : {}),
+                  ...(name === 'factory_record_review_verdict' ? { outputSchema: reviewVerdictOutputSchema } : {}),
                   execute: async (input: any, execution: ToolExecutionContext) => {
                     const current = await governance.bound(execution.requestContext);
                     if (!(await governance.allowed(current, name)))
                       throw new Error('Observability tool no longer authorized');
-                    if (
-                      (name === 'skill' || name === 'skill_read') &&
-                      !['observability-investigation', 'factory-triage', 'factory-build', 'factory-review'].includes(
-                        String(input.name || input.skill || input.skillName || ''),
-                      )
-                    )
-                      throw new Error('Skill outside observability policy');
+                    if (name === 'skill' || name === 'skill_read') {
+                      const parsed = scopedSkillSchemas[name].parse(input);
+                      const selected = parsed.name ?? parsed.skill ?? parsed.skillName;
+                      return tool.execute!(
+                        { ...parsed, [name === 'skill' ? 'name' : 'skillName']: selected },
+                        execution,
+                      );
+                    }
                     if (name === 'factory_record_review_verdict')
                       return recordReviewVerdict(governance, current, input, execution, () =>
                         tool.execute!(input, execution),

@@ -55,6 +55,8 @@ export function createCheckoutTool(governance: ObservabilityGovernance, resolve:
           );
           if (!patch.unavailable) return patch;
           if (patch.unavailable === 'changed') throw new Error('Scoped patch changed; restart at offset zero');
+          if (patch.unavailable === 'launch')
+            throw new Error('Git could not start. Check the sandbox Git installation and PATH.');
           if (patch.unavailable === 'history')
             return publishedPatch(
               app,

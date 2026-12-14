@@ -1,6 +1,7 @@
 import type { FactoryStorage } from '@mastra/core/storage';
 import type { Card, FactoryBoardEngine, IntegrationContext } from '@mastra/factory';
 import { toBoardSource } from '@mastra/factory/boards/project-boards';
+import { WorkItemUpdateConflictError } from '@mastra/factory/storage/domains/work-items/base';
 import type { Handoff } from '../../../core/contracts/intake-storage-contracts.ts';
 import type { Connection, ObservabilityConfiguration } from '../../../core/contracts/observability-config-contracts.ts';
 import { isFactoryProjectId } from '../../../helpers/factory-project.ts';
@@ -173,11 +174,12 @@ export class HandoffWorker extends ScheduledWorker {
           item = updated.item;
           break;
         }
-      } catch {
-        /* Re-read revision races; leave exhausted contention pending. */
+      } catch (error) {
+        if (!(error instanceof WorkItemUpdateConflictError) || error.reason !== 'revision') throw error;
       }
       const current = await runtime.workItems.get({ orgId: app.orgId, id: item.id });
-      if (!current || attempt === 7) throw new Error('Native card revision contention');
+      if (!current) throw new Error('Native card unavailable');
+      if (attempt === 7) throw new Error('Native card revision contention');
       item = current;
     }
     await this.store.bindCard(connection, claim.incidentId, item.id, app);

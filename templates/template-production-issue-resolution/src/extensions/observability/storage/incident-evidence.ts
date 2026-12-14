@@ -14,6 +14,25 @@ export function eventEvidence(signal: Signal) {
   return { project, service, environment, release, observedAt, references };
 }
 
+export function occurrenceApplies(signal: Signal, event: NonNullable<Incident['latestOccurrence']>) {
+  return (
+    event.project === signal.project &&
+    event.service === signal.service &&
+    event.environment === signal.environment &&
+    event.release === signal.release
+  );
+}
+
+// Keep the full stable facts on the incident for fingerprinting and authorization.
+// Only the bounded card projection needs to trade older references for the latest event.
+export function handoffReferences({ signal, latestOccurrence }: Incident) {
+  if (!latestOccurrence || !occurrenceApplies(signal, latestOccurrence)) return signal.references;
+  const stable = signal.references.filter(reference => !occurrenceReference(reference));
+  const available = 20 - latestOccurrence.references.length;
+  if (stable.length > available) stable.sort((a, b) => Number(b.kind === 'issue') - Number(a.kind === 'issue'));
+  return [...stable.slice(0, available), ...latestOccurrence.references];
+}
+
 export function facts(signal: Signal): string {
   // Occurrence counters/timestamps change without requiring the same symptom to be classified again.
   return identity(

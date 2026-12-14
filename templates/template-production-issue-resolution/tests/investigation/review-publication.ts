@@ -1,8 +1,11 @@
+import type { FactoryAuthUser } from '@mastra/factory/auth';
+import { Hono } from 'hono';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { copyFile, mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { findPublishedChange } from '../../src/extensions/observability/governance/published-change.ts';
 import { awaitApproval, type Bound, currentCard, latch } from '../helpers/approval-scenario.ts';
 import { createCheckout, executionAt, gitAt } from '../helpers/checkout-fixture.ts';
 import { until } from '../helpers/intake-runtime.ts';
@@ -35,6 +38,8 @@ test('native_publication_requires_a_current_reviewer_verification', { timeout: 1
   let pullRequests = 0;
   let historyReads = 0;
   let expectedPost: 'deny' | 'lose-response' | undefined;
+  let historyVisible = true;
+  let replacement = false;
   let ambiguousReadback = false;
   let prState: 'open' | 'closed' = 'open';
   const url = 'https://github.com/example/checkout/pull/23';
@@ -73,7 +78,16 @@ test('native_publication_requires_a_current_reviewer_verification', { timeout: 1
       historyReads++;
       return json(
         request.response,
-        pullRequests === 0 ? [] : ambiguousReadback ? [pullRequest(), pullRequest()] : [pullRequest()],
+        pullRequests === 0 || !historyVisible
+          ? []
+          : replacement
+            ? [
+                { ...pullRequest(), state: 'closed', html_url: 'https://github.com/example/checkout/pull/22' },
+                pullRequest(),
+              ]
+            : ambiguousReadback
+              ? [pullRequest(), pullRequest()]
+              : [pullRequest()],
       );
     }
     assert.equal(request.url.pathname, '/repos/example/checkout/pulls/23');
@@ -188,6 +202,8 @@ test('native_publication_requires_a_current_reviewer_verification', { timeout: 1
   assert.equal(buildingEvidence?.bindingId, builder.binding.id);
   assert.equal((await reviewer.call('observability_verify', {}, execution)).commit, head);
   assert.equal((await approve()).verdict, 'approve');
+  const verdictSchema = reviewer.tools.factory_record_review_verdict.outputSchema;
+  assert.equal(verdictSchema.safeParse({ verdict: 'approve', reviewedHeadSha: head, reviewedAt: 42 }).success, false);
   const firstReceipt = (await stored())!.reviewVerification;
   assert.equal(firstReceipt?.bindingId, reviewer.binding.id);
   await assert.rejects(reviewer.call('observability_verify', {}, failedExecution), /did not pass/);
@@ -302,7 +318,38 @@ test('native_publication_requires_a_current_reviewer_verification', { timeout: 1
   await assert.rejects(publish(), /Configured GitHub operation unavailable/);
   assert.equal(providerPosts, 1);
   assert.equal(pullRequests, 0);
-  assert.ok((await stored())!.reviewPublication);
+  const failed = (await stored())!.reviewPublication!;
+  assert.ok(failed);
+  await assert.rejects(publish(), /No matching PR yet/);
+  assert.equal((await stored())!.reviewPublication?.token, failed.token);
+  const clearance = { incidentId: incident.incidentId, version: receipt.version, token: failed.token };
+  const api = new Hono<{ Variables: { factoryAuthUser: FactoryAuthUser } }>();
+  let role = 'member';
+  api.use(async (c, next) => {
+    if (role)
+      c.set('factoryAuthUser', { id: 'operator', organizationId: 'local', organizationRoles: { local: [role] } });
+    await next();
+  });
+  const route = runtime.integration.routes(runtime.ctx).find(route => route.path.endsWith('/publications/clear'))!;
+  assert.ok('handler' in route);
+  api.post(route.path, route.handler as never);
+  const clear = async (input: unknown) =>
+    (
+      await api.request(route.path.replace(':connectionId', incident.connection.id), {
+        method: 'POST',
+        body: JSON.stringify(input),
+        headers: { 'Content-Type': 'application/json' },
+      })
+    ).status;
+  assert.equal(await clear(clearance), 403);
+  role = '';
+  assert.equal(await clear(clearance), 403);
+  role = 'admin';
+  assert.equal(await clear(clearance), 400);
+  const confirmed = { ...clearance, confirmation: 'provider-confirmed-no-write' };
+  assert.equal(await clear(confirmed), 200);
+  assert.equal((await stored())!.publicationClearance?.operator, 'operator');
+  assert.equal(await clear(confirmed), 409);
   const deniedFindings = 'Keep the review open for another coverage check.';
   assert.equal(
     (
@@ -322,7 +369,7 @@ test('native_publication_requires_a_current_reviewer_verification', { timeout: 1
   );
   assert.equal((await card()).metadata?.selfReviewFindings, deniedFindings);
   assert.equal((await stored())!.reviewPublication, undefined);
-  assert.equal(historyReads, 1);
+  assert.equal(historyReads, 2);
   await assert.rejects(reviewer.call('observability_verify', {}, failedExecution), /did not pass/);
   await rejectsUnverified();
   assert.equal(providerPosts, 1);
@@ -359,6 +406,21 @@ test('native_publication_requires_a_current_reviewer_verification', { timeout: 1
   assert.equal((await stored())!.changeRequest, undefined);
   assert.equal(pullRequests, 1);
   assert.equal(providerPosts, 2);
+  // The write becomes visible only after an initially empty lookup.
+  historyVisible = false;
+  await assert.rejects(publish(), /No matching PR yet/);
+  assert.equal(providerPosts, 2);
+  assert.ok((await stored())!.reviewPublication);
+  historyVisible = true;
+  assert.equal(await clear({ ...confirmed, token: (await stored())!.reviewPublication!.token }), 409);
+  replacement = true;
+  const matched = await findPublishedChange(
+    runtime.integration.governance,
+    { incident: (await runtime.integration.store.incident(incident.incidentId))! },
+    { repository: 'example/checkout', branch, base: 'main', commit: head },
+  );
+  assert.deepEqual(matched, { url, open: true });
+  replacement = false;
   prState = 'closed';
   ambiguousReadback = true;
   await assert.rejects(publish(), /Change request history is ambiguous/);

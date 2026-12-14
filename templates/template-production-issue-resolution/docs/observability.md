@@ -122,12 +122,30 @@ Choose `APPLICATION.REMEDIATION` for the mapped application. External dependency
 
 For `direct`, define `verificationCommands` on the application in [observability.ts](../src/configs/observability.ts). For example, a Python worker could use `verificationCommands: [{ command: 'python', args: ['-m', 'pytest'] }]`. Install the required tools in the sandbox. Commands run in the mapped directory of a self-contained Git checkout. Symlink paths and external Git metadata are rejected.
 
-If GitHub issue creation returns an uncertain result, inspect the repository for the stored intent marker before resuming. The worker checks up to 500 issues, including closed issues. Preserve the intent to prevent duplicates.
+### Recover a GitHub write
+
+For issue filing, set `OBSERVABILITY_GITHUB_BOT_ID` to the numeric GitHub **user ID** of the integration bot. A dedicated app can use `GITHUB_APP_SLUG` instead. The numeric ID takes precedence. After an uncertain write, recovery checks up to 500 issues, including closed issues. Only an issue from that bot with the exact stored marker on the first line can complete the intent. If provenance is missing or ambiguous, verify the author and marker with the repository administrator before retrying. Preserve the intent to prevent duplicates.
+
+For a pull request, retry verification once the provider has processed the request. A matching PR completes reconciliation. An empty search leaves the reservation in place because a delayed creation may still succeed.
+
+Only after independently confirming that GitHub did not create a PR and the original request has stopped, an organization administrator can clear the expired reservation. Read `GET …/collections/investigations` and send `POST …/publications/clear` with the current report's `incidentId`, `version`, `reviewPublication.token` and the explicit confirmation below.
+
+```json
+{
+  "incidentId": "<incident ID>",
+  "version": 1,
+  "token": "<reservation UUID>",
+  "confirmation": "provider-confirmed-no-write"
+}
+```
+
+The server rechecks GitHub and records the operator and time in `publicationClearance`. A 409 response leaves the reservation unchanged. Check for a live lease, a newer version, a matching PR or an unavailable provider before retrying.
 
 ## Advanced configuration
 
 [Connection settings](../src/configs/observability.ts) override dotted environment settings, then [schema defaults](../src/core/contracts/observability-config-contracts.ts) apply. Blank values keep defaults. Lists accept comma-separated values or JSON arrays. Use `[]` to clear a list.
 
+- **Connection revisions**. A new or legacy connection starts at revision zero. Before changing a persisted connection, increment `configurationRevision` on the connection or set the shared `CONNECTION.CONFIGURATION_REVISION` to a higher integer. Deploy the same settings and revision to all replicas. Use a new, higher revision even for a rollback. A replica with an older revision or conflicting settings at the same revision cannot replace the active configuration. Inspect `GET …/collections/guards` for the current revision.
 - **Multiple services**. Add one application per project and service pair. Add independent connections after the optional Sentry block. `OBSERVABILITY_CONFIG_PATH` replaces the TypeScript connection list with a JSON file.
 - **Filters**. Set `POLICY.SERVICES`, `POLICY.MINIMUM_COUNT`, `POLICY.MINIMUM_SAMPLES` or `POLICY.MINIMUM_REGRESSION_RATIO` to restrict intake. Missing required evidence holds the incident.
 - **Pre-triage**. Override `PRETRIAGE.MODEL` and `PRETRIAGE.FALLBACK_MODEL` or set `pretriage.fallbackModel` to `null` in TypeScript to use one model.

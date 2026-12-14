@@ -46,6 +46,8 @@ export async function fileIssue(governance: ObservabilityGovernance, bound: Boun
   if (!authorizedReport) {
     // A lost response or restart might have created the issue. Positive
     // reconciliation is safe; absence in this bounded listing cannot prove no write.
+    const slug = governance.env.GITHUB_APP_SLUG?.trim();
+    const botId = governance.env.OBSERVABILITY_GITHUB_BOT_ID?.trim();
     let match: { number: number; html_url: string } | undefined;
     for (let page = 1; page <= 5; page++) {
       const issues = await githubRequest(
@@ -55,6 +57,16 @@ export async function fileIssue(governance: ObservabilityGovernance, bound: Boun
       if (!Array.isArray(issues)) throw new Error('Issue reconciliation unavailable');
       for (const issue of issues) {
         if (issue.pull_request || typeof issue.body !== 'string' || !issue.body.includes(marker)) continue;
+        // A marker can be quoted in any issue. Trust only the configured App's bot.
+        const trusted =
+          issue.user?.type === 'Bot' &&
+          (botId
+            ? /^[1-9]\d*$/.test(botId) && String(issue.user.id) === botId
+            : slug &&
+              typeof issue.user.login === 'string' &&
+              issue.user.login.toLowerCase() === slug.toLowerCase() + '[bot]');
+        if (!trusted || issue.body.split(/\r?\n/, 1)[0] !== marker)
+          throw new Error('Issue provenance uncertain; operator reconciliation required');
         if (match) throw new Error('Ambiguous duplicate issue references need operator reconciliation');
         match = issue;
       }

@@ -13,7 +13,7 @@ export async function readBounded(request: Request): Promise<Buffer> {
       if (done) break;
       size += value.byteLength;
       if (size > BODY_LIMIT) {
-        await reader.cancel();
+        void reader.cancel().catch(() => {});
         throw new BodyLimitError();
       }
       chunks.push(value);

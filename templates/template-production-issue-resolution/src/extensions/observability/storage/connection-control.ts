@@ -26,7 +26,6 @@ export async function pause(store: IntakeStorage, connection: Connection, paused
       else {
         await reevaluateIncident(ops, connection, guard, incident);
         await scheduleTriage(ops, connection, guard, incident, 'resume');
-        delete incident.triageHeldByPause;
         const handoff = (await ops.findOne<Row<Handoff>>(tables.handoffs, { id: incident.id }))?.data;
         if (handoff?.status === 'pause_held' && handoff.version === incident.decision?.version)
           await ops.updateMany(tables.handoffs, { id: incident.id }, { data: { ...handoff, status: 'pending' } });

@@ -73,6 +73,7 @@ export type Guard = {
   installation: string;
   provider: string;
   configuration: string;
+  configurationRevision?: number;
   paused: boolean;
   budgetStart: number;
   used: number;

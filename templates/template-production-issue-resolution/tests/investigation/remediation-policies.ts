@@ -73,7 +73,12 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
       issuePosts++;
       if (issueRejection) return json(request.response, {}, {}, issueRejection);
       const number = ++issueNumber;
-      issue = { number, html_url: `https://github.com/Example/Checkout/issues/${number}`, body: request.body.body };
+      issue = {
+        user: { type: 'Bot', login: 'fixture[bot]' },
+        number,
+        html_url: `https://github.com/Example/Checkout/issues/${number}`,
+        body: request.body.body,
+      };
       if (ambiguous) {
         request.response.destroy();
         return;
@@ -134,6 +139,21 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   await assert.rejects(recovered.call('observability_file_issue', {}), /Ambiguous duplicate issue references/);
   assert.equal(issuePosts, 1);
   duplicateOnSecondPage = false;
+  issue.user.login = 'unrelated[bot]';
+  await assert.rejects(recovered.call('observability_file_issue', {}), /provenance/);
+  issue.user.login = 'fixture[bot]';
+  issue.user.type = 'User';
+  await assert.rejects(recovered.call('observability_file_issue', {}), /provenance/);
+  issue.user.type = 'Bot';
+  const body = issue.body;
+  issue.body = 'Quoted: ' + body;
+  await assert.rejects(recovered.call('observability_file_issue', {}), /provenance/);
+  assert.equal((await runtime.integration.store.investigation(issueMode.incidentId))?.issue?.status, 'ambiguous');
+  issue.body = body;
+  runtime.integration.governance.env.OBSERVABILITY_GITHUB_BOT_ID = '42';
+  issue.user.id = 41;
+  await assert.rejects(recovered.call('observability_file_issue', {}), /provenance/);
+  issue.user.id = 42;
   assert.equal((await recovered.call('observability_file_issue', {})).number, 17);
   assert.equal((await recovered.call('observability_file_issue', {})).number, 17);
   assert.equal(issuePosts, 1);

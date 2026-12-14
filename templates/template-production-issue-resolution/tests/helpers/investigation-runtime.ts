@@ -99,6 +99,7 @@ async function startInvestigationRuntime(
   startupCleanup.push(() => storage.close());
   const env = {
     OPENAI_API_KEY: 'fixture-only',
+    GITHUB_APP_SLUG: 'fixture',
     SIGNING_0: `whsec_${Buffer.alloc(32, 1).toString('base64')}`,
     SIGNING_1: `whsec_${Buffer.alloc(32, 2).toString('base64')}`,
     SIGNING_2: `whsec_${Buffer.alloc(32, 3).toString('base64')}`,

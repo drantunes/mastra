@@ -359,8 +359,17 @@ for (const backend of ['libsql', 'postgres'] as const) {
     await store.init([peer, other]);
     const quotaClaim = await store.claimPoll(peer, 'quota-owner', quota);
     assert.ok(quotaClaim);
+    t.mock.timers.tick(1050);
+    const quotaSuccessor = await store.claimPoll(peer, 'successor', quota);
+    assert.ok(quotaSuccessor);
     const sharedDeadline = Date.now() + 5000;
     await store.failPoll(quotaClaim, 'throttled', sharedDeadline);
+    assert.equal((await store.pollSchedule(peer, quota))!.owner, 'successor');
+    assert.equal(await store.claimPoll(other, 'same-caller', quota), undefined);
+    await store.failPoll(quotaSuccessor, 'throttled', sharedDeadline - 1000);
+    assert.equal((await store.pollSchedule(peer, quota))!.quotaRetryAt, sharedDeadline);
+    assert.equal(await store.completePoll(quotaClaim, [], undefined, undefined, sharedDeadline + 1000), false);
+    assert.equal((await store.pollSchedule(peer, quota))!.quotaRetryAt, sharedDeadline + 1000);
     assert.equal(
       await store.claimPoll(other, 'same-caller', quota),
       undefined,
@@ -533,7 +542,11 @@ for (const backend of ['libsql', 'postgres'] as const) {
     const retryAt = now + 60000;
     await original.failPoll(throttled, 'throttled', retryAt);
 
-    const edited = { ...connection, policy: { ...connection.policy, budget: 2 } };
+    const edited = { ...connection, configurationRevision: 1, policy: { ...connection.policy, budget: 2 } };
+    await restarted.init([edited]);
+    await assert.rejects(original.init([connection]), /Stale or conflicting/);
+    await assert.rejects(original.init([{ ...connection, configurationRevision: 1 }]), /Stale or conflicting/);
+    assert.ok(await restarted.connectionActive(edited));
     await restarted.init([edited]);
     const resumed = (await restarted.pollSchedule(edited, quota))!;
     assert.equal(resumed.watermark, watermark, 'A triage-only edit must preserve the daily watermark');
@@ -551,7 +564,7 @@ for (const backend of ['libsql', 'postgres'] as const) {
     now = retryAt;
     const old = await original.claimPoll(edited, 'old-owner', quota);
     assert.ok(old);
-    const current = { ...edited, policy: { ...edited.policy, cooldownMs: 2000 } };
+    const current = { ...edited, configurationRevision: 2, policy: { ...edited.policy, cooldownMs: 2000 } };
     await restarted.init([current]);
     const successor = await restarted.claimPoll(current, 'new-owner', quota);
     assert.ok(successor, 'A valid new configuration may claim immediately from the previous owner');
@@ -561,7 +574,7 @@ for (const backend of ['libsql', 'postgres'] as const) {
     await original.releasePoll(old);
     assert.equal((await restarted.pollSchedule(current))!.owner, 'new-owner');
 
-    const resized = { ...current, polling: { ...current.polling!, pageSize: 2 } };
+    let resized = { ...current, configurationRevision: 3, polling: { ...current.polling!, pageSize: 2 } };
     await restarted.init([resized]);
     const restartedPage = await restarted.claimPoll(resized, 'resized-owner', quota);
     assert.ok(restartedPage);
@@ -581,7 +594,7 @@ for (const backend of ['libsql', 'postgres'] as const) {
     const initialScope = await restarted.claimPoll(resized, 'initial-scope', quota);
     assert.ok(initialScope);
     assert.equal(await restarted.completePoll(initialScope, [], 'initial-next'), true);
-    const otherScope = { ...resized, policy: { ...resized.policy, environments: ['staging'] } };
+    let otherScope = { ...resized, configurationRevision: 4, policy: { ...resized.policy, environments: ['staging'] } };
     await restarted.init([otherScope]);
     const independent = await restarted.claimPoll(otherScope, 'other-scope', quota);
     assert.ok(independent);
@@ -591,6 +604,7 @@ for (const backend of ['libsql', 'postgres'] as const) {
     assert.notEqual(independent.state.windowStart, initialScope.state.windowStart);
     assert.equal(await restarted.completePoll(independent, [], 'other-next'), true);
 
+    resized = { ...resized, configurationRevision: 5 };
     await restarted.init([resized]);
     const returning = await restarted.claimPoll(resized, 'returning-owner', quota);
     assert.ok(returning);
@@ -598,6 +612,7 @@ for (const backend of ['libsql', 'postgres'] as const) {
     assert.equal(returning.state.windowStart, initialScope.state.windowStart);
     assert.equal(returning.state.windowEnd, initialScope.state.windowEnd);
     assert.equal(returning.state.cursor, 'initial-next');
+    otherScope = { ...otherScope, configurationRevision: 6 };
     await restarted.init([otherScope]);
     const otherReturning = await restarted.claimPoll(otherScope, 'other-returning', quota);
     assert.ok(otherReturning);
@@ -626,7 +641,7 @@ for (const backend of ['libsql', 'postgres'] as const) {
     await writeLegacy();
     await restarted.init([legacy]);
     assert.equal((await restarted.pollSchedule(legacy))!.cursor, 'legacy-next', 'Matching legacy guard proves scope');
-    const legacyEdited = { ...legacy, policy: edited.policy };
+    const legacyEdited = { ...legacy, configurationRevision: 1, policy: edited.policy };
     await restarted.init([legacyEdited]);
     assert.equal(
       (await restarted.pollSchedule(legacyEdited))!.cursor,
@@ -634,7 +649,7 @@ for (const backend of ['libsql', 'postgres'] as const) {
       'Backfilled legacy scope is durable',
     );
     await writeLegacy();
-    const unknownLegacy = { ...legacyEdited, policy: current.policy };
+    const unknownLegacy = { ...legacyEdited, configurationRevision: 2, policy: current.policy };
     await restarted.init([unknownLegacy]);
     assert.equal(
       (await restarted.pollSchedule(unknownLegacy))!.watermark,
@@ -650,7 +665,7 @@ for (const backend of ['libsql', 'postgres'] as const) {
     const completed = (await original.pollSchedule(daily))!;
     assert.equal(completed.nextDue, now + daily.polling!.interval);
 
-    const minute = { ...daily, polling: { ...daily.polling!, interval: 60000 } };
+    const minute = { ...daily, configurationRevision: 1, polling: { ...daily.polling!, interval: 60000 } };
     await restarted.init([minute]);
     const rescheduled = (await restarted.pollSchedule(minute))!;
     assert.equal(rescheduled.watermark, completed.watermark);

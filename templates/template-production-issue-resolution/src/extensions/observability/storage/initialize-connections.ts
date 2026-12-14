@@ -48,6 +48,7 @@ export async function initializeConnections(store: IntakeStorage, connections: C
             installation: connection.installation,
             provider: connection.provider,
             configuration: configurationIdentity(connection),
+            configurationRevision: connection.configurationRevision ?? 0,
             paused: false,
             budgetStart: 0,
             used: 0,
@@ -63,6 +64,18 @@ export async function initializeConnections(store: IntakeStorage, connections: C
     if (guard?.data.orgId !== connection.orgId)
       throw new Error('Connection organization cannot change while durable records exist. Use a new connection ID.');
     await store.transaction(connection.id, async (ops, guard) => {
+      const configuration = configurationIdentity(connection);
+      const revision = connection.configurationRevision ?? 0;
+      const activeRevision = guard.configurationRevision ?? 0;
+      if (revision < activeRevision || (revision === activeRevision && guard.configuration !== configuration))
+        throw new Error(
+          'Stale or conflicting connection configuration for ' +
+            connection.id +
+            '. Active revision ' +
+            activeRevision +
+            '. Use a higher configurationRevision or CONNECTION.CONFIGURATION_REVISION for a new configuration.',
+        );
+      guard.configurationRevision = revision;
       if (!(await ops.findOne(tables.queueIndex, { id: connection.id })))
         await ops.insertOne(tables.queueIndex, {
           id: connection.id,
@@ -71,7 +84,6 @@ export async function initializeConnections(store: IntakeStorage, connections: C
         });
       // The active configuration fences workers from an older replica. A
       // connection's provider/installation identity stays pinned across reloads.
-      const configuration = configurationIdentity(connection);
       await initializePoll(ops, connection, createdGuard || guard.configuration !== configuration);
       guard.configuration = configuration;
       await ops.updateMany(tables.guards, { id: connection.id }, { data: guard });

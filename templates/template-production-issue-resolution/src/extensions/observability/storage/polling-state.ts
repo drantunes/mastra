@@ -184,7 +184,10 @@ export async function completePoll(
   );
   return store.transaction(connection.id, async (ops, guard) => {
     const state = await currentPoll(ops, guard, claim);
-    if (!state) return false;
+    if (!state) {
+      if (quotaRetryAt !== undefined) await deferPollQuota(ops, claim.quota, quotaRetryAt);
+      return false;
+    }
     if (nextCursor && nextCursor === state.cursor) throw new Error('Invalid bounded page');
     for (const { signal, terminalEntry } of observations) {
       await receiveInTransaction(
@@ -249,7 +252,11 @@ export async function failPoll(
 ): Promise<void> {
   await store.transaction(claim.connection.id, async (ops, guard) => {
     const state = await currentPoll(ops, guard, claim);
-    if (!state) return;
+    if (!state) {
+      // The quota belongs to the original caller, even after a lease takeover.
+      if (health === 'throttled' && retryAt !== undefined) await deferPollQuota(ops, claim.quota, retryAt);
+      return;
+    }
     state.attempts++;
     const backoff = Math.min(1000 * 2 ** Math.min(state.attempts - 1, 12), 3600000);
     state.retryAt = retryAt ?? Date.now() + Math.ceil(backoff / 2 + (Math.random() * backoff) / 2);

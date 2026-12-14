@@ -467,6 +467,19 @@ test('generic intake maps its explicit service when the shared Sentry service di
   const intake = new IntakeStorage(storage);
   await intake.init([configured, inherited]);
   const accepted = await intake.receive(configured, 'generic', 'configured-delivery', signal);
+  const { redact } = await import('../src/helpers/redact-sensitive-text.ts');
+  assert.equal(redact('Basic validation failed. Bearer fixture'), 'Basic validation failed. [redacted]');
+  assert.equal(redact('request failed: Basic dXNlcjpwYXNz'), 'request failed: [redacted]');
+  for (const [id, summary] of [
+    ['one', 'symptom {"authToken":"fixture","suffix":"hidden"}'],
+    ['two', 'symptom Basic ZHVtbXk6ZHVtbXk='],
+  ]) {
+    const row = await intake.receive(configured, 'generic', id, { ...signal, incidentId: id, summary });
+    assert.equal(
+      (await intake.incident(row.incidentId))?.signal.summary,
+      id === 'one' ? 'symptom {[redacted]' : 'symptom [redacted]',
+    );
+  }
   const unmapped = await intake.receive(inherited, 'generic', 'inherited-delivery', signal);
   const incident = await intake.incident(accepted.incidentId);
   assert.equal(incident?.eligibility, 'eligible');
@@ -479,4 +492,87 @@ test('generic intake maps its explicit service when the shared Sentry service di
   assert.equal(incident?.application?.factoryProjectId, essential.FACTORY_PROJECT_ID);
   assert.equal((await intake.incident(unmapped.incidentId))?.eligibility, 'unmapped');
   assert.equal(application.service, 'scheduler');
+});
+
+test('only effective defaults are parsed and diagnostics identify safe settings', async () => {
+  const input = observabilityConfiguration(essential);
+  const connection = input.connections![0];
+  connection.mode = 'webhook';
+  connection.policy = { budget: 0 };
+  const env = {
+    ...essential,
+    'CONNECTION.MODE': 'invalid',
+    'POLICY.BUDGET': 'malformed',
+    'CONNECTION.CONFIGURATION_REVISION': '4',
+  };
+  const [loaded] = (await load(env, input)).connections;
+  assert.equal(loaded.mode, 'webhook');
+  assert.equal(loaded.policy.budget, 0);
+  assert.equal(loaded.configurationRevision, 4);
+  delete connection.mode;
+  await assert.rejects(load(env, input), /connections\.0\.mode/);
+  await assert.rejects(load({ ...essential, SENTRY_CLIENT_SECRET: '' }), /credential SENTRY_CLIENT_SECRET/);
+  await assert.rejects(
+    load({ ...essential, OBSERVABILITY_CONFIG_PATH: 'missing-secret-fixture.json' }),
+    /parse OBSERVABILITY_CONFIG_PATH/,
+  );
+});
+
+test('oversized streams keep their size error even if cancellation fails or stalls', async () => {
+  const { BodyLimitError, readBounded } = await import('../src/helpers/bounded-request.ts');
+  for (const cancel of [() => Promise.reject(new Error('cancel failed')), () => new Promise<void>(() => {})]) {
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(1024 * 1024 + 1));
+      },
+      cancel,
+    });
+    const request = new Request('https://example.invalid', { method: 'POST', body, duplex: 'half' } as RequestInit);
+    await assert.rejects(readBounded(request), BodyLimitError);
+    assert.equal(request.body?.locked, false);
+  }
+});
+
+test('dot-prefixed GitHub mappings round trip while path segments remain invalid', async () => {
+  const { githubRepository } = await import('../src/helpers/github-repository.ts');
+  const { sameApplication } = await import('../src/helpers/observability-identity.ts');
+  const app = (await load(essential)).connections[0].applications[0];
+  assert.equal(
+    sameApplication(
+      { ...app, repository: 'example/.github' },
+      { ...app, repository: 'https://github.com/example/.github' },
+    ),
+    true,
+  );
+  for (const slug of ['example/.', 'example/..', 'https://other.invalid/example/.github'])
+    assert.throws(() => githubRepository(slug));
+});
+
+test('disposition input rejects duplicate incident IDs even with different cards', async () => {
+  const { dispositionBodySchema } = await import('../src/core/contracts/observability-api-contracts.ts');
+  const member = { incidentId: 'first', cardId: 'one', version: 1 };
+  const input = {
+    factoryProjectId: 'project',
+    workItemId: 'one',
+    ingressId: 'move',
+    expectedRevision: 1,
+    disposition: 'resolved',
+    rationale: 'fixed',
+  };
+  const valid = (incidentId: string) =>
+    dispositionBodySchema.safeParse({ ...input, members: [member, { ...member, incidentId, cardId: 'two' }] }).success;
+  assert.equal(valid('first'), false);
+  assert.equal(valid('second'), true);
+});
+
+test('skill schemas accept supported aliases without conflicting or out-of-scope names', async () => {
+  const { scopedSkillSchemas } = await import('../src/core/contracts/tool-input-contracts.ts');
+  for (const schema of Object.values(scopedSkillSchemas)) {
+    for (const key of ['name', 'skill', 'skillName']) {
+      assert.ok(schema.safeParse({ [key]: 'factory-triage', path: 'file' }).success);
+      assert.equal(schema.safeParse({ [key]: 'other', path: 'file' }).success, false);
+    }
+    assert.equal(schema.safeParse({ name: 'factory-build', skillName: 'factory-review', path: 'file' }).success, false);
+    assert.equal(schema.safeParse({ path: 'file' }).success, false);
+  }
 });

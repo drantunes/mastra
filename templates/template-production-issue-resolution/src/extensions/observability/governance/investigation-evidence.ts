@@ -34,7 +34,7 @@ export async function recordEvidence(
   status: string,
   requestContext?: RequestContext,
 ) {
-  await governance.store.updateInvestigation(
+  return governance.store.updateInvestigation(
     bound.connection,
     bound.incident.id,
     bound.incident.version,
@@ -83,7 +83,7 @@ export async function recordEvidence(
             ].slice(-40),
           },
         },
-        result: undefined,
+        result: current,
       };
     },
   );

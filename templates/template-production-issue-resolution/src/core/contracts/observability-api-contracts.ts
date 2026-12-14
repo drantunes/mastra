@@ -19,7 +19,11 @@ export const dispositionSchema = z.object({
         .strict(),
     )
     .min(1)
-    .max(100),
+    .max(100)
+    .refine(
+      members => new Set(members.map(member => member.incidentId)).size === members.length,
+      'Duplicate group member',
+    ),
 });
 
 // The server supplies the organization after authenticating the caller.
@@ -36,3 +40,10 @@ export const migrationInputSchema = z
   })
   .strict();
 export const operatorSchema = z.object({ id: z.string().min(1) });
+
+export const publicationClearanceSchema = z.strictObject({
+  incidentId: z.string().min(1).max(200),
+  version: z.number().int().nonnegative(),
+  token: z.uuid(),
+  confirmation: z.literal('provider-confirmed-no-write'),
+});

@@ -347,6 +347,13 @@ test('metric periods and delayed reads preserve the current investigation', { ti
     );
     assert.equal(reads, 2);
   }
+  for (const rows of [[{ 'count()': 1 }, { 'count()': 2 }], [{ 'count()': 1, project: 'foreign' }]]) {
+    let reads = 0;
+    wire.handle(request => json(request.response, { data: reads++ === 0 ? rows : [{ 'count()': 3 }] }));
+    const metric = await session.call('observability_evidence', { kind: 'metrics' });
+    assert.doesNotMatch(metric.uncertainty, /Comparable aggregates/);
+    assert.deepEqual(metric.findings, ['baseline window count(): 3']);
+  }
   const held = new Promise<WireRequest>(resolve => wire.handle(request => resolve(request)));
   const delayed = session.call('observability_evidence', { kind: 'issue' });
   const providerRequest = await Promise.race([

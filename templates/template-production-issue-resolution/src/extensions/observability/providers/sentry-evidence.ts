@@ -81,6 +81,12 @@ const errorCountQueries = {
   'default-and-error': '(event.type:default OR event.type:error) AND (level:error)',
 };
 
+function hasNextPage(link?: string | null) {
+  return link
+    ?.split(/,(?=\s*<)/)
+    .some(link => /;\s*rel="next"(?:\s*;|\s*$)/.test(link) && /;\s*results="true"(?:\s*;|\s*$)/.test(link));
+}
+
 async function readMetricPeriod(url: URL, token: string, signal: AbortSignal, field: string): Promise<MetricPeriod> {
   let response;
   try {
@@ -92,9 +98,7 @@ async function readMetricPeriod(url: URL, token: string, signal: AbortSignal, fi
     const status = readStatus(response.status);
     return { status, limitation: `provider returned ${status}` };
   }
-  const nextPage = response.link
-    ?.split(/,(?=\s*<)/)
-    .some(link => /;\s*rel="next"(?:\s*;|\s*$)/.test(link) && /;\s*results="true"(?:\s*;|\s*$)/.test(link));
+  const nextPage = hasNextPage(response.link);
   if (nextPage)
     return { status: 'empty', limitation: 'provider returned more than one row for the selected aggregate' };
   const rows = object(response.value).data;
@@ -178,18 +182,19 @@ async function readSentryAlertMetrics({
   };
 }
 
-function metricValues(value: unknown) {
-  const rows = object(value).data;
-  if (!Array.isArray(rows)) return [];
-  return rows.slice(0, 10).flatMap(row =>
-    ['count()', 'p95(span.duration)'].flatMap(field => {
-      const measure = object(row)[field];
-      return (typeof measure === 'number' || (typeof measure === 'string' && measure.trim())) &&
-        Number.isFinite(Number(measure))
-        ? [{ field, value: Number(measure) }]
-        : [];
-    }),
-  );
+function metricValues(response: Awaited<ReturnType<typeof readJson>>) {
+  const rows = object(response.value).data;
+  if (!Array.isArray(rows) || rows.length !== 1 || hasNextPage(response.link)) return [];
+  const row = object(rows[0]);
+  const fields = ['count()', 'p95(span.duration)'];
+  if (Object.keys(row).some(key => !fields.includes(key))) return [];
+  return fields.flatMap(field => {
+    const measure = row[field];
+    return (typeof measure === 'number' || (typeof measure === 'string' && measure.trim())) &&
+      Number.isFinite(Number(measure))
+      ? [{ field, value: Number(measure) }]
+      : [];
+  });
 }
 
 const deployTimestamp = z.iso.datetime({ offset: true });
@@ -343,11 +348,7 @@ export async function readSentryEvidence({
         const url = new URL(`${path}deploys/`, settings.origin);
         url.searchParams.set('project', incident.signal.project);
         response = await readJson(url, settings.token, signal);
-        if (response.status !== 200)
-          return result(
-            response.status === 403 ? 'denied' : response.status === 404 ? 'expired' : 'unavailable',
-            'Deploy evidence unavailable.',
-          );
+        if (response.status !== 200) return result(readStatus(response.status), 'Deploy evidence unavailable.');
         response.value = (Array.isArray(response.value) ? response.value : []).filter(
           row => object(row).environment === incident.signal.environment,
         );
@@ -391,7 +392,7 @@ export async function readSentryEvidence({
       baseline.set('end', new Date(start).toISOString());
       const url = new URL(path, settings.origin);
       url.search = baseline.toString();
-      const current = metricValues(response.value);
+      const current = metricValues(response);
       const findings = current.map(item => 'current window ' + item.field + ': ' + item.value);
       let prior;
       try {
@@ -401,7 +402,7 @@ export async function readSentryEvidence({
       }
       if (prior.status !== 200)
         return result(readStatus(prior.status), 'Baseline read failed. No measured comparison.', findings);
-      const previous = metricValues(prior.value);
+      const previous = metricValues(prior);
       findings.push(...previous.map(item => 'baseline window ' + item.field + ': ' + item.value));
       const matching = [
         ...new Set(current.filter(item => previous.some(other => other.field === item.field)).map(item => item.field)),

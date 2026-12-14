@@ -9,6 +9,7 @@ import {
   migrationActionSchema,
   migrationInputSchema,
   operatorSchema,
+  publicationClearanceSchema,
 } from '../../core/contracts/observability-api-contracts.ts';
 import type { ObservabilityConfiguration } from '../../core/contracts/observability-config-contracts.ts';
 import type { ProviderAdapter } from '../../core/contracts/provider-contracts.ts';
@@ -16,6 +17,7 @@ import { sentryOrigins } from '../../core/contracts/sentry-contracts.ts';
 import { BodyLimitError, readBounded } from '../../helpers/bounded-request.ts';
 import { safeSignal } from '../../helpers/safe-signal.ts';
 import { ObservabilityGovernance } from './governance.ts';
+import { clearFailedPublication } from './governance/review-publication.ts';
 import { terminalCardEntry } from './handoff-routing.ts';
 import { createPretriageAgent } from './pretriage-agent.ts';
 import { providerRegistry } from './providers/index.ts';
@@ -275,6 +277,33 @@ export class ObservabilityIntegration implements FactoryIntegration {
           } catch (error) {
             if (error instanceof QueueMigrationConflict) return c.json({ error: error.message }, 409);
             return c.json({ error: 'Storage unavailable' }, 503);
+          }
+        },
+      }),
+      registerApiRoute('/observability/connections/:connectionId/publications/clear', {
+        method: 'POST',
+        requiresAuth: true,
+        handler: async c => {
+          const connection = connections.get(c.req.param('connectionId'));
+          if (!connection) return c.json({ error: 'Unknown connection' }, 404);
+          const user = operatorSchema.safeParse(await ctx.auth.ensureUser(c as never));
+          if (!user.success || !(await ctx.auth.isOrganizationAdmin(c as never, connection.orgId)))
+            return c.json({ error: 'Forbidden' }, 403);
+          let input;
+          try {
+            input = publicationClearanceSchema.parse(JSON.parse((await readBounded(c.req.raw)).toString('utf8')));
+          } catch (error) {
+            if (error instanceof BodyLimitError) return c.json({ error: 'Request body too large' }, 413);
+            return c.json({ error: 'Invalid publication clearance' }, 400);
+          }
+          try {
+            await clearFailedPublication(this.governance, connection, input, user.data.id);
+            return c.json({ cleared: true });
+          } catch {
+            return c.json(
+              { error: 'Cannot clear reservation. Recheck the incident, reservation and provider history.' },
+              409,
+            );
           }
         },
       }),

@@ -96,11 +96,18 @@ export async function scheduleTriage(
   incident: Incident,
   source: 'intake' | 'resume' | 'replay' = 'intake',
 ) {
-  if (guard.paused || incident.eligibility !== 'eligible' || incident.decision?.version === incident.version) return;
+  if (guard.paused) return;
+  if (incident.decision?.version === incident.version) {
+    delete incident.triageHeldByPause;
+    return;
+  }
+  if (incident.eligibility !== 'eligible') return;
   const id = identity(incident.id, String(incident.version));
   const existing = (await ops.findOne<Row<Task>>(tables.tasks, { id }))?.data;
   const now = Date.now();
   if (existing) {
+    if (['pending', 'running', 'pause_held'].includes(existing.status) || source === 'replay')
+      delete incident.triageHeldByPause;
     if (source === 'resume' && existing.status === 'pause_held')
       await ops.updateMany(tables.tasks, { id }, { data: { ...existing, status: 'pending' } });
     if (source === 'replay' && (existing.status === 'exhausted' || existing.status === 'obsolete')) {
@@ -135,6 +142,7 @@ export async function scheduleTriage(
     leaseUntil: 0,
   };
   await ops.insertOne(tables.tasks, { id, connection: connection.id, incident: incident.id, data: task });
+  delete incident.triageHeldByPause;
   guard.used++;
   incident.lastScheduledAt = now;
   await ops.updateMany(tables.guards, { id: connection.id }, { data: guard });

@@ -16,6 +16,8 @@ import { observeIssueActions } from '../issue-reconciliation.ts';
 import type { IntakeStorage } from '../storage.ts';
 import {
   eventEvidence,
+  handoffReferences,
+  occurrenceApplies,
   facts,
   isLaterSentryOccurrence,
   occurrenceReference,
@@ -197,11 +199,7 @@ export async function receiveInTransaction(
   // Keep the newest applicable occurrence ahead of late observations from
   // other scopes. If the current release has no event, retain its predecessor
   // as historical evidence without exposing it to current stack lookups.
-  const applicable = (event: NonNullable<typeof priorEvidence>) =>
-    event.project === incident.signal.project &&
-    event.service === incident.signal.service &&
-    event.environment === incident.signal.environment &&
-    event.release === incident.signal.release;
+  const applicable = (event: NonNullable<typeof priorEvidence>) => occurrenceApplies(incident.signal, event);
   const candidates = [priorEvidence, !ambiguous ? receivedEvidence : undefined]
     .filter((event): event is NonNullable<typeof priorEvidence> => Boolean(event))
     .reverse()
@@ -237,6 +235,7 @@ export async function receiveInTransaction(
   await scheduleTriage(ops, connection, guard, incident);
   const pendingHandoff = await ops.findOne<Row<Handoff>>(tables.handoffs, { id: incidentId });
   if (pendingHandoff && pendingHandoff.data.version === incident.version) {
+    const references = handoffReferences(incident);
     await ops.updateMany(
       tables.handoffs,
       { id: incidentId },
@@ -244,9 +243,9 @@ export async function receiveInTransaction(
         data: {
           ...pendingHandoff.data,
           count: incident.count,
-          references: incident.signal.references,
+          references,
           ...(pendingHandoff.data.count !== incident.count ||
-          JSON.stringify(pendingHandoff.data.references) !== JSON.stringify(incident.signal.references)
+          JSON.stringify(pendingHandoff.data.references) !== JSON.stringify(references)
             ? { status: guard.paused ? 'pause_held' : 'pending' }
             : {}),
         },

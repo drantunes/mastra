@@ -28,7 +28,11 @@ function matchesChangeScope(pr: PullRequestRecord, scope: ChangeScope) {
   return pr.head.sha === scope.commit && matchesChangeBranch(pr, scope);
 }
 
-export async function findPublishedChange(governance: ObservabilityGovernance, bound: Bound, scope: ChangeScope) {
+export async function findPublishedChange(
+  governance: ObservabilityGovernance,
+  bound: Pick<Bound, 'incident'>,
+  scope: ChangeScope,
+) {
   const app = bound.incident.application!;
   const { repository, branch, base } = scope;
   const pageSize = 10;
@@ -39,7 +43,8 @@ export async function findPublishedChange(governance: ObservabilityGovernance, b
     per_page: String(pageSize),
   });
   const access = await repositoryAccess(governance.context!, governance.github, app);
-  let url: string | undefined;
+  let open: string | undefined;
+  const closed: string[] = [];
   for (let page = 1; page <= 10; page++) {
     query.set('page', String(page));
     const response = await githubRequest(access, '/repos/' + repository + '/pulls?' + query);
@@ -47,11 +52,17 @@ export async function findPublishedChange(governance: ObservabilityGovernance, b
     if (!history.success || history.data.length > pageSize) throw new Error('Change request history unavailable');
     for (const pr of history.data) {
       if (!matchesChangeScope(pr, scope)) continue;
-      if (url) throw new Error('Change request history is ambiguous');
-      url = pr.html_url;
+      if (pr.state === 'closed' || pr.merged) closed.push(pr.html_url);
+      else {
+        if (open) throw new Error('Change request history is ambiguous');
+        open = pr.html_url;
+      }
     }
-    if (history.data.length < pageSize)
+    if (history.data.length < pageSize) {
+      if (!open && closed.length > 1) throw new Error('Change request history is ambiguous');
+      const url = open ?? closed[0];
       return url ? await readPublishedChange(governance, bound, scope, url) : undefined;
+    }
   }
   throw new Error('Change request history exceeds the recovery limit');
 }

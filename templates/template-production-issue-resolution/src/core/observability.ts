@@ -22,26 +22,26 @@ const environmentGroups = {
   POLLING: pollingSchema,
   PRETRIAGE: pretriageSchema,
 };
-function overrides(env: NodeJS.ProcessEnv) {
-  return Object.fromEntries(
-    Object.entries(environmentGroups).map(([group, schema]) => [
-      group,
-      Object.fromEntries(
-        Object.entries(schema.shape)
-          .filter(([, field]) => !(field instanceof z.ZodObject))
-          .flatMap(([name, field]) => {
-            // Nested groups have their own prefix; arrays of objects remain explicit code.
-            if (['applications', 'policy', 'polling', 'reconciliation', 'verificationCommands'].includes(name))
-              return [];
-            const raw = env[environmentKey(group, name)]?.trim();
-            if (!raw) return [];
-            const value = environmentValue(group, name, raw);
-            z.parse(field, value);
-            return [[name, value]];
-          }),
-      ),
-    ]),
-  );
+class ConfigurationError extends Error {}
+
+function withDefaults(env: NodeJS.ProcessEnv, group: keyof typeof environmentGroups, input: unknown = {}) {
+  const settings = defined(input);
+  for (const name of Object.keys(environmentGroups[group].shape)) {
+    if (
+      Object.hasOwn(settings, name) ||
+      ['applications', 'policy', 'polling', 'reconciliation', 'verificationCommands'].includes(name)
+    )
+      continue;
+    const key = environmentKey(group, name);
+    const raw = env[key]?.trim();
+    if (!raw) continue;
+    try {
+      settings[name] = environmentValue(group, name, raw);
+    } catch {
+      throw new ConfigurationError(key);
+    }
+  }
+  return settings;
 }
 
 function defined(value: unknown): Record<string, unknown> {
@@ -60,48 +60,70 @@ export async function loadObservabilityConfiguration(
   try {
     // Legacy JSON is an explicit opt-in. Normal operation uses the editable TS config.
     const filename = env.OBSERVABILITY_CONFIG_PATH?.trim();
-    const source: ObservabilityConfigurationInput = filename
-      ? JSON.parse(await readFile(resolve(env.MASTRA_PROJECT_ROOT || process.cwd(), filename), 'utf8'))
-      : configured;
-    const defaults = overrides(env);
+    let source = configured;
+    if (filename) {
+      try {
+        source = JSON.parse(await readFile(resolve(env.MASTRA_PROJECT_ROOT || process.cwd(), filename), 'utf8'));
+      } catch {
+        throw new ConfigurationError('Cannot read or parse OBSERVABILITY_CONFIG_PATH');
+      }
+    }
     const config = configurationSchema.parse({
       ...defined(source),
-      pretriage: { ...defaults.PRETRIAGE, ...defined(source.pretriage === undefined ? {} : source.pretriage) },
+      pretriage: withDefaults(env, 'PRETRIAGE', source.pretriage),
       connections: (source.connections === undefined ? [] : source.connections).map(input => {
-        const connection = { ...defaults.CONNECTION, ...defined(input) };
-        const mode = connectionSchema.shape.mode.parse(connection.mode);
+        const connection = withDefaults(env, 'CONNECTION', input);
         return {
           ...connection,
-          policy: { ...defaults.POLICY, ...defined(input.policy === undefined ? {} : input.policy) },
-          applications: input.applications.map(application => ({ ...defaults.APPLICATION, ...defined(application) })),
-          ...(input.polling || mode !== 'webhook'
-            ? { polling: { ...defaults.POLLING, ...defined(input.polling === undefined ? {} : input.polling) } }
+          policy: withDefaults(env, 'POLICY', input.policy),
+          applications: input.applications.map(application => withDefaults(env, 'APPLICATION', application)),
+          ...(input.polling || connection.mode === 'poll' || connection.mode === 'both'
+            ? { polling: withDefaults(env, 'POLLING', input.polling) }
             : {}),
         };
       }),
     });
     const usedKeys = new Set<string>();
-    for (const connection of config.connections) {
+    for (const [index, connection] of config.connections.entries()) {
       if (!connection.enabled) continue;
-      if (connection.mode !== 'webhook' && !env[connection.polling!.tokenEnv]?.trim()) throw new Error();
+      const invalidCredential = (name: string) =>
+        new ConfigurationError('connections.' + index + ' credential ' + name);
+      if (connection.mode !== 'webhook' && !env[connection.polling!.tokenEnv]?.trim())
+        throw invalidCredential(connection.polling!.tokenEnv);
       if (
         connection.mode !== 'poll' &&
         (!env[connection.secretEnv] || Buffer.byteLength(env[connection.secretEnv]!) < 16)
       )
-        throw new Error();
+        throw invalidCredential(connection.secretEnv);
       if (connection.provider === 'generic' && connection.mode !== 'poll') {
         const secret = env[connection.secretEnv]!;
-        if (!/^whsec_[A-Za-z0-9+/]+={0,2}$/.test(secret)) throw new Error();
+        if (!/^whsec_[A-Za-z0-9+/]+={0,2}$/.test(secret)) throw invalidCredential(connection.secretEnv);
         const bytes = Buffer.from(secret.slice(6), 'base64');
-        if (bytes.length < 32 || bytes.toString('base64') !== secret.slice(6)) throw new Error();
-        if (usedKeys.has(bytes.toString('hex'))) throw new Error();
+        if (bytes.length < 32 || bytes.toString('base64') !== secret.slice(6))
+          throw invalidCredential(connection.secretEnv);
+        if (usedKeys.has(bytes.toString('hex'))) throw invalidCredential(connection.secretEnv);
         usedKeys.add(bytes.toString('hex'));
       }
     }
     return config;
-  } catch {
+  } catch (error) {
+    // Report only schema-owned paths, never arbitrary keys in provider maps or parser messages.
+    const fields = new Set([
+      'connections',
+      'pretriage',
+      ...Object.values(environmentGroups).flatMap(schema => Object.keys(schema.shape)),
+    ]);
+    const path =
+      error instanceof z.ZodError
+        ? error.issues[0]?.path
+            .filter(part => typeof part === 'number' || (typeof part === 'string' && fields.has(part)))
+            .join('.')
+        : undefined;
+    const detail = error instanceof ConfigurationError ? error.message : path;
     throw new Error(
-      'Invalid observability configuration. Check connection settings, environment overrides, credentials and application mappings.',
+      'Invalid observability configuration. Check ' +
+        (detail || 'connection settings, environment overrides, credentials and application mappings') +
+        '.',
     );
   }
 }

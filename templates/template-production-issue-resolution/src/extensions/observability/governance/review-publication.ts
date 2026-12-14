@@ -1,7 +1,10 @@
 import type { RequestContext } from '@mastra/core/request-context';
 import type { ToolExecutionContext } from '@mastra/core/tools';
 import { randomUUID } from 'node:crypto';
-import type { Bound, NativeVerdictResult, ReviewLease } from '../../../core/contracts/governance-contracts.ts';
+import type { Bound, ReviewLease } from '../../../core/contracts/governance-contracts.ts';
+import type { Connection } from '../../../core/contracts/observability-config-contracts.ts';
+import { reviewVerdictOutputSchema } from '../../../core/contracts/tool-input-contracts.ts';
+import { githubRepository } from '../../../helpers/github-repository.ts';
 import type { ObservabilityGovernance } from '../governance.ts';
 import { verifyHead } from './commit-verification.ts';
 import { currentReportFor, recheckReviewBinding } from './investigation-evidence.ts';
@@ -48,13 +51,13 @@ export async function recordReviewVerdict(
   bound: Bound,
   input: { verdict: 'approve' | 'request changes'; reviewedHeadSha: string },
   execution: ToolExecutionContext,
-  record: () => Promise<NativeVerdictResult>,
+  record: () => Promise<unknown>,
 ) {
   const { verdict } = input;
-  const head = input.reviewedHeadSha?.toLowerCase();
+  const head = input.reviewedHeadSha.toLowerCase();
   const approving = verdict === 'approve';
   const previous = await currentReportFor(governance, bound);
-  if (!head || previous.verification?.commit !== head) throw new Error('Review must cover the verified commit');
+  if (previous.verification?.commit !== head) throw new Error('Review must cover the verified commit');
   if (verdictInProgress(previous)) throw new Error(verdictPending);
   if (previous.reviewPublication) {
     if (approving) throw new Error(publicationPending + '. Run verification to reconcile the previous publication.');
@@ -98,12 +101,11 @@ export async function recordReviewVerdict(
   const heartbeat = renewReviewLease(governance, reviewer, 'reviewVerdict', token);
   let completed = false;
   try {
-    const result = await record();
+    const result = reviewVerdictOutputSchema.parse(await record());
     const latest = await recheckReviewBinding(governance, reviewer, execution.requestContext);
     if (
       result?.verdict !== verdict ||
       result.reviewedHeadSha !== head ||
-      typeof result.reviewedAt !== 'string' ||
       latest.card.metadata?.selfReviewVerdict !== verdict ||
       latest.card.metadata.selfReviewedHeadSha !== head ||
       latest.card.metadata.selfReviewedAt !== result.reviewedAt
@@ -285,6 +287,11 @@ export async function reconcilePendingPublication(
     (existing &&
       (await readPublishedChange(governance, bound, scope, existing.url, existing.commit !== scope.commit))) ||
     (await findPublishedChange(governance, bound, scope));
+  if (!confirmed)
+    throw new Error(
+      publicationPending +
+        '. No matching PR yet. Retry reconciliation or have an administrator confirm that the provider did not create it.',
+    );
   const reviewer = await recheckReviewBinding(governance, bound, requestContext);
   await governance.store.updateInvestigation(
     reviewer.connection,
@@ -304,12 +311,54 @@ export async function reconcilePendingPublication(
         value: {
           ...current,
           reviewPublication: undefined,
-          changeRequest: confirmed
-            ? { url: confirmed.url, commit: scope.commit, ...(confirmed.open ? {} : { closed: true }) }
-            : current.changeRequest,
+          changeRequest: { url: confirmed.url, commit: scope.commit, ...(confirmed.open ? {} : { closed: true }) },
         },
         result: undefined,
       };
     },
   );
+}
+
+// An empty history cannot settle a write. Only an administrator who has
+// independently confirmed non-creation may clear this specific expired token.
+export async function clearFailedPublication(
+  governance: ObservabilityGovernance,
+  connection: Connection,
+  input: { incidentId: string; version: number; token: string },
+  operator: string,
+) {
+  const { incidentId, version, token } = input;
+  const incident = await governance.store.incident(incidentId);
+  if (
+    !incident?.application ||
+    incident.connection !== connection.id ||
+    incident.version !== version ||
+    !(await governance.store.connectionActive(connection))
+  )
+    throw new Error(publicationPending);
+  const report = await governance.store.investigation(incidentId);
+  const pending = report?.reviewPublication;
+  if (!pending || report.version !== version || pending.token !== token || pending.leaseUntil > Date.now())
+    throw new Error(publicationPending);
+  const { branch, base, commit } = pending;
+  const repository = githubRepository(incident.application.repository);
+  if (await findPublishedChange(governance, { incident }, { branch, base, commit, repository }))
+    throw new Error(publicationPending);
+  await governance.store.updateInvestigation(connection, incidentId, version, current => {
+    if (
+      !current ||
+      current.version !== version ||
+      current.reviewPublication?.token !== token ||
+      current.reviewPublication.leaseUntil > Date.now()
+    )
+      throw new Error(publicationPending);
+    return {
+      value: {
+        ...current,
+        reviewPublication: undefined,
+        publicationClearance: { token, operator, at: new Date().toISOString() },
+      },
+      result: undefined,
+    };
+  });
 }

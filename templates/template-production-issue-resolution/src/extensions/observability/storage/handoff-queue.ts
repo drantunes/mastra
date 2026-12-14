@@ -4,6 +4,7 @@ import type { Guard, Handoff, Incident, Row } from '../../../core/contracts/inta
 import type { Connection } from '../../../core/contracts/observability-config-contracts.ts';
 import { configurationIdentity } from '../../../helpers/observability-identity.ts';
 import type { IntakeStorage } from '../storage.ts';
+import { handoffReferences } from './incident-evidence.ts';
 import { reevaluateIncident } from './incident-scheduling.ts';
 import { candidates } from './queue-migration.ts';
 
@@ -48,7 +49,7 @@ export async function claimHandoff(
       }
       handoff.application = incident.application;
       handoff.count = incident.count;
-      handoff.references = incident.signal.references;
+      handoff.references = handoffReferences(incident);
       handoff.token = randomUUID();
       handoff.leaseUntil = Date.now() + leaseMs;
       handoff.status = 'running';

@@ -107,8 +107,6 @@ export async function recordDisposition(governance: ObservabilityGovernance, inp
         throw new Error('One authoritative open issue reference required per member');
       members.push({ member, incident: target.incident, issueId: references[0]!.id });
     }
-    if (new Set(members.map(target => target.member.incidentId)).size !== members.length)
-      throw new Error('Duplicate group member');
     return governance.store.transaction(bound.connection.id, async (ops, guard) => {
       if (guard.paused || guard.configuration !== configurationIdentity(bound.connection))
         throw new Error('Connection configuration changed');

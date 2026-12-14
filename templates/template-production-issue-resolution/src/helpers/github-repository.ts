@@ -25,7 +25,7 @@ export function githubRepository(value: string): string {
       .replace(/\.git$/, '');
   }
   if (
-    !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$/.test(slug) ||
+    !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99}$/.test(slug) ||
     slug.split('/').some(part => part === '.' || part === '..') ||
     slug.endsWith('.git')
   )

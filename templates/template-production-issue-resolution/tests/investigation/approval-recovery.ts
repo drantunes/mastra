@@ -53,6 +53,14 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
           if (gate) return gate.pause(native);
           if (request.stage === recoveryStage && ++recoveryAttempts === 1)
             throw new Error('Factory temporarily unavailable during approval recovery');
+          if (request.stage === recoveryStage && recoveryAttempts === 2)
+            return {
+              status: 'rejected',
+              code: 'approval_required',
+              reason: 'Fixture policy changed',
+              itemId: request.workItemId,
+              transitionId: randomUUID(),
+            };
           return native();
         },
       });
@@ -147,6 +155,13 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
           5000,
         );
         assert.deepEqual((await card()).stages, ['building'], 'The failed native move must leave the retry pending');
+        await worker.tick();
+        assert.equal(recoveryAttempts, 1, 'A failed move should back off before retrying');
+        const deferred = await runtime.storage.ops.findMany(tables.buildIntents, {
+          connection: receiver.connection.id,
+          incident: incidentId,
+        });
+        assert.ok(deferred.some(row => Number(row.recoveryNextAt) > Date.now()));
         assert.equal((await receiver.send(unmapped)).body.duplicate, true);
         const recovered = await until(
           async () => {
@@ -157,15 +172,22 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
           'Retry must recover the original card to the visible resting phase',
           10000,
         );
-        assert.ok(recoveryAttempts >= 2);
+        assert.ok(recoveryAttempts >= 3);
         assert.deepEqual(recovered.stages, [recoveryStage]);
         assert.ok(recovered.stageHistory.find(entry => entry.stage === 'building')?.exitedAt);
         assert.equal(recovered.stageHistory.filter(entry => entry.stage === recoveryStage).length, 1);
         const audit = await runtime.storage.getDomain<AuditStorage>('audit').list({
           orgId: 'local',
           factoryProjectId: runtime.project.id,
-          actions: ['factory.work_item.stage_moved'],
+          actions: ['factory.work_item.stage_moved', 'factory.work_item.needs_attention'],
         });
+        assert.ok(
+          audit.events.some(
+            event =>
+              event.action === 'factory.work_item.needs_attention' &&
+              String(event.metadata?.detail).includes('approval_required'),
+          ),
+        );
         const recovery = audit.events.find(
           event =>
             event.targets.some(target => target.type === 'work_item' && target.id === cardId) &&

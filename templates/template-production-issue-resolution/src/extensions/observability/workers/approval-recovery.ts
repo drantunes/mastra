@@ -26,13 +26,14 @@ export class ApprovalRecovery {
     attempts: number,
     nextAt: number,
     cardId: string,
+    rejection?: string,
   ) {
     if (!this.runtime) return;
     const card = await this.runtime.workItems.getForProject(application.orgId, application.factoryProjectId, cardId);
     if (card?.stages.length !== 1 || card.stages[0] !== 'building') return;
     const audit = this.factoryStorage?.getDomain<AuditStorage>('audit');
     await audit?.recordOnce({
-      idempotencyKey: identity('approval-recovery-pending', intent.transitionId),
+      idempotencyKey: identity('approval-recovery-pending', intent.transitionId, rejection ?? 'pending'),
       orgId: application.orgId,
       factoryProjectId: application.factoryProjectId,
       actorId: 'observability',
@@ -41,7 +42,11 @@ export class ApprovalRecovery {
       targets: [{ type: 'work_item', id: card.id }],
       metadata: {
         reason: 'observability_approval_recovery_pending',
-        detail: 'Factory has not returned a native approval result. Recovery checks will retry automatically.',
+        detail: rejection
+          ? 'Factory rejected the supersession move (' +
+            rejection +
+            '). Check board rules and the current card. Recovery will retry.'
+          : 'Factory has not returned a native approval result. Recovery checks will retry automatically.',
         intentId: intent.transitionId,
         approvalVersion: intent.version,
         incidentVersion,
@@ -71,7 +76,7 @@ export class ApprovalRecovery {
           );
         continue;
       }
-      const deferRecovery = async (retryBy?: number) => {
+      const deferRecovery = async (retryBy?: number, rejection?: string) => {
         const retry = await this.store.deferBuildIntentRecovery(connection, incidentId, intent.transitionId, retryBy);
         if (retry)
           await this.showPendingApprovalRecovery(
@@ -81,6 +86,7 @@ export class ApprovalRecovery {
             retry.attempts,
             retry.nextAt,
             intent.cardId,
+            rejection,
           );
       };
       const { orgId, factoryProjectId } = binding.application;
@@ -216,8 +222,9 @@ export class ApprovalRecovery {
         await this.store.setBuildIntentTransitionPending(connection, incidentId, intent.transitionId, false);
         continue;
       }
+      let result;
       try {
-        const result = await engine.requestMove({
+        result = await engine.requestMove({
           orgId: binding.application.orgId,
           factoryProjectId: binding.application.factoryProjectId,
           workItemId: card.id,
@@ -228,12 +235,13 @@ export class ApprovalRecovery {
           ingress: { type: 'rule', identity: ingressId },
           cause: 'Superseded approval is no longer current',
         });
-        if (result.status === 'accepted')
-          await this.store.setBuildIntentTransitionPending(connection, incidentId, intent.transitionId, false);
       } catch {
-        // A transient native Factory failure leaves the durable approval intent
-        // eligible for the next worker tick.
+        await deferRecovery();
+        continue;
       }
+      if (result.status === 'accepted')
+        await this.store.setBuildIntentTransitionPending(connection, incidentId, intent.transitionId, false);
+      else await deferRecovery(undefined, result.code || result.status);
     }
   }
 }

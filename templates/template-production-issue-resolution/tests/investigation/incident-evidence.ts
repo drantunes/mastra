@@ -21,6 +21,7 @@ test('evidence_tools_enforce_binding_and_retention', { timeout: 120000 }, async 
     ],
   });
   const bound = await runtime.bind(incident.card);
+  let deployStatus = 200;
   let status = 200;
   let unrelated = false;
   let oversized = false;
@@ -32,6 +33,8 @@ test('evidence_tools_enforce_binding_and_retention', { timeout: 120000 }, async 
     if (oversized) return json(request.response, { title: 'x'.repeat(270000) });
     if (request.url.pathname.endsWith('/releases/release-1/'))
       return json(request.response, { projects: [{ id: 'checkout' }], dateStarted: start });
+    if (request.url.pathname.endsWith('/deploys/') && deployStatus !== 200)
+      return json(request.response, {}, {}, deployStatus);
     if (request.url.pathname.endsWith('/deploys/'))
       return json(request.response, [
         { environment: 'production', dateStarted: start, dateFinished: end, url: 'https://deployment.invalid/' },
@@ -75,6 +78,16 @@ test('evidence_tools_enforce_binding_and_retention', { timeout: 120000 }, async 
   assert.ok(deploys.findings.includes('dateStarted: ' + start));
   assert.ok(deploys.findings.includes('dateFinished: ' + end));
   assert.doesNotMatch(JSON.stringify(deploys.findings), /invalid|url:|provider-link/);
+  for (const [code, expected] of [
+    [401, 'denied'],
+    [403, 'denied'],
+    [404, 'expired'],
+    [410, 'expired'],
+  ] as const) {
+    deployStatus = code;
+    assert.equal((await bound.call('observability_evidence', { kind: 'deploys' })).status, expected);
+  }
+  deployStatus = 200;
   const release = await bound.call('observability_evidence', { kind: 'release' });
   assert.doesNotMatch(JSON.stringify(release.findings), /dateStarted/);
   const observed = (await runtime.integration.store.incident(incident.incidentId))!;
@@ -171,6 +184,18 @@ test('evidence_tools_enforce_binding_and_retention', { timeout: 120000 }, async 
   const saved = await runtime.integration.store.investigation(generic.incidentId);
   assert.doesNotMatch(JSON.stringify(saved), /never-retain/);
   assert.match(saved!.uncertainty, /No release/);
+  // A post-commit read would lose the response on a transient outage.
+  const read = t.mock.method(runtime.integration.store, 'investigation', async () => {
+    throw new Error('Read unavailable');
+  });
+  try {
+    const enriched = await genericBound.call('observability_evidence', { kind: 'summary' });
+    assert.equal(enriched.citation, summary.citation);
+    assert.equal(enriched.investigation.findings, saved!.findings);
+    assert.equal(read.mock.callCount(), 0);
+  } finally {
+    read.mock.restore();
+  }
   assert.equal(saved!.capabilityStatuses?.[summary.citation], 'available');
   await runtime.ctx.runtime!.workItems.revokeRunBinding({
     orgId: 'local',
@@ -257,6 +282,14 @@ test('non_actionable_signals_close_without_changes', { timeout: 120000 }, async 
       for (const request of modelRequests.slice(before)) {
         const offered = request.tools.map((tool: any) => tool.function.name);
         assert.ok(offered.includes('factory_report_outcome'));
+        const skill = request.tools.find((tool: any) => tool.function.name === 'skill')?.function;
+        if (skill)
+          assert.deepEqual(skill.parameters.properties.name.enum, [
+            'observability-investigation',
+            'factory-triage',
+            'factory-build',
+            'factory-review',
+          ]);
         assert.deepEqual(
           offered.filter((name: string) => !reportTools.has(name)),
           [],

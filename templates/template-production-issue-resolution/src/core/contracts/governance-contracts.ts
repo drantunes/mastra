@@ -14,7 +14,6 @@ export type Bound = {
 };
 export type ChangeScope = { repository: string; branch: string; base: string; commit: string };
 export type ReviewLease = 'reviewVerdict' | 'reviewPublication';
-export type NativeVerdictResult = { verdict?: unknown; reviewedHeadSha?: unknown; reviewedAt?: unknown };
 export type ResolveToolBinding = (execution: ToolExecutionContext | undefined, name: string) => Promise<Bound>;
 export type DispositionInput = z.infer<typeof dispositionSchema> & {
   actor: Parameters<FactoryBoardEngine['requestMove']>[0]['actor'];

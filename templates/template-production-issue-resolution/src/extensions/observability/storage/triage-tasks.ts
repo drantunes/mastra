@@ -5,6 +5,7 @@ import type { Connection } from '../../../core/contracts/observability-config-co
 import type { Decision } from '../../../core/contracts/signal-contracts.ts';
 import { configurationIdentity } from '../../../helpers/observability-identity.ts';
 import type { IntakeStorage } from '../storage.ts';
+import { handoffReferences } from './incident-evidence.ts';
 import { reevaluateIncident } from './incident-scheduling.ts';
 import { candidates } from './queue-migration.ts';
 
@@ -88,7 +89,8 @@ export async function finish(
         ...incident.history,
         { version: task.version, disposition: brief.disposition, reason: brief.reason },
       ].slice(-50);
-      if (brief.disposition === 'forward')
+      if (brief.disposition === 'forward') {
+        const previous = (await ops.findOne<Row<Handoff>>(tables.handoffs, { id: incident.id }))?.data;
         await ops.upsertOne(tables.handoffs, ['id'], {
           id: incident.id,
           connection: connection.id,
@@ -105,14 +107,12 @@ export async function finish(
               incidentId: incident.signal.incidentId,
             },
             count: incident.count,
-            references: incident.signal.references,
-            workItemId: (await ops.findOne<Row<Handoff>>(tables.handoffs, { id: incident.id }))?.data.workItemId,
-            investigationStarted:
-              (await ops.findOne<Row<Handoff>>(tables.handoffs, { id: incident.id }))?.data.version === task.version
-                ? (await ops.findOne<Row<Handoff>>(tables.handoffs, { id: incident.id }))?.data.investigationStarted
-                : false,
+            references: handoffReferences(incident),
+            workItemId: previous?.workItemId,
+            investigationStarted: previous?.version === task.version ? previous.investigationStarted : false,
           },
         });
+      }
       await ops.updateMany(tables.incidents, { id: incident.id }, { data: incident });
     }
     current.leaseUntil = 0;

@@ -21,6 +21,7 @@ const booleanFields = new Set([
 
 // Convert numeric settings before validation, keeping numeric project IDs as strings.
 const numberFields = new Set([
+  'CONNECTION.configurationRevision',
   'POLICY.minimumCount',
   'POLICY.minimumSamples',
   'POLICY.minimumRegressionRatio',

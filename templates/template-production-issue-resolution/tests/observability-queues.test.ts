@@ -86,9 +86,15 @@ for (const backend of ['libsql', 'postgres'] as const)
       const replica = new IntakeStorage(replicaFactory);
       await replica.init([]);
       const reads: { table: string; returned: number; limit?: number; where: unknown }[] = [];
+      let handoffReads = 0;
       const observe = (ops: FactoryStorageOps): FactoryStorageOps =>
         new Proxy(ops, {
           get(target, key) {
+            if (key === 'findOne')
+              return (table: string, where: Parameters<FactoryStorageOps['findOne']>[1]) => {
+                if (table === tables.handoffs) handoffReads++;
+                return target.findOne(table, where);
+              };
             if (key === 'findMany')
               return async (table: string, where: any, options: any) => {
                 const rows = await target.findMany(table, where, options);
@@ -250,6 +256,7 @@ for (const backend of ['libsql', 'postgres'] as const)
         owner!.data.token,
         'An expired owner cannot finish a replacement claim',
       );
+      handoffReads = 0;
       await store.finish(connection, owner!.data, {
         disposition: 'forward',
         reason: 'Investigate checkout failure',
@@ -258,6 +265,7 @@ for (const backend of ['libsql', 'postgres'] as const)
         impact: 'Checkout fails',
         supportingFacts: ['Provider observed the failure'],
       });
+      assert.equal(handoffReads, 1);
       const handoffs = await Promise.all([store.claimHandoff(connection), replica.claimHandoff(connection)]);
       assert.equal(handoffs.filter(Boolean).length, 1);
       await store.finishHandoff(connection, handoffs.find(Boolean)!, {
@@ -307,6 +315,8 @@ for (const backend of ['libsql', 'postgres'] as const)
         const client = new (require('pg').Client)({ connectionString: postgres });
         await client.connect();
         try {
+          // Refresh estimates for the 10,000 rows just added under a new connection ID.
+          await client.query(`ANALYZE ${tables.tasks}`);
           // Tiny binding collections may legitimately prefer a sequential scan;
           // disabling it here verifies the available index path on both schemas.
           await client.query('SET enable_seqscan = off');
@@ -450,3 +460,123 @@ for (const backend of ['libsql', 'postgres'] as const) {
     },
   );
 }
+
+for (const backend of ['libsql', 'postgres'] as const)
+  test(
+    backend + ' resume after budget reset preserves deferred work and forwards late traces',
+    { skip: backend === 'postgres' && !postgres },
+    async t => {
+      const root = await mkdtemp(join(tmpdir(), 'queue-pause-'));
+      const factory = createFactoryStorage(
+        backend === 'libsql'
+          ? { provider: 'local', url: 'file:' + join(root, 'queue.db') }
+          : { provider: 'postgres', connectionString: postgres! },
+      );
+      t.after(async () => {
+        try {
+          await factory.close();
+        } finally {
+          await rm(root, { recursive: true, force: true });
+        }
+      });
+      const store = new IntakeStorage(factory);
+      const connection = connectionSchema.parse({
+        id: randomUUID(),
+        orgId: 'local',
+        provider: 'generic',
+        installation: 'install',
+        secretEnv: 'KEY',
+        projects: ['checkout'],
+        policy: { budget: 1, budgetWindowMs: 1000, cooldownMs: 2000 },
+        applications: [
+          {
+            project: 'checkout',
+            service: 'checkout',
+            orgId: 'local',
+            userId: 'local',
+            factoryProjectId: 'p',
+            repository: 'example/checkout',
+            branch: 'main',
+            language: 'TS',
+            applicationType: 'web',
+          },
+        ],
+      });
+      await store.init([connection]);
+      let now = Date.now();
+      t.mock.method(Date, 'now', () => now);
+      await store.receive(connection, 'generic', 'first', signal('first'));
+      const first = await store.claim(connection, 60000, 3);
+      assert.ok(first);
+      await store.finish(connection, first.task, {
+        disposition: 'dismiss',
+        category: 'exception',
+        reason: 'expected',
+        symptom: 'expected',
+        impact: 'none',
+        supportingFacts: ['fact'],
+      });
+      await store.pause(connection, true);
+      const full = signal('deferred', {
+        countMode: 'snapshot',
+        references: [
+          ...Array.from({ length: 19 }, (_, i) => ({ kind: 'release' as const, id: 'r' + i })),
+          { kind: 'issue', id: 'deferred' },
+        ],
+      });
+      const { incidentId } = await store.receive(connection, 'generic', 'second', full);
+      await store.pause(connection, false);
+      assert.equal((await store.incident(incidentId))?.triageHeldByPause, true);
+      assert.equal(await store.claim(connection, 60000, 3), undefined);
+      now += 1001;
+      await store.pause(connection, true);
+      await store.pause(connection, false);
+      const claim = await store.claim(connection, 60000, 3);
+      assert.equal(claim?.incident.id, incidentId);
+      assert.equal(claim!.incident.triageHeldByPause, undefined);
+      const late = async (id: string, age: number) =>
+        store.receive(
+          connection,
+          'generic',
+          id,
+          signal('deferred', {
+            occurrenceId: id,
+            observedAt: new Date(Date.parse(full.observedAt) - age).toISOString(),
+            references: [{ kind: 'trace', id }],
+          }),
+        );
+      await late('initial-trace', 2000);
+      await store.finish(connection, claim!.task, {
+        disposition: 'forward',
+        category: 'exception',
+        reason: 'error',
+        symptom: 'error',
+        impact: 'checkout',
+        supportingFacts: ['fact'],
+      });
+      assert.ok((await store.handoff(incidentId))?.references.some(ref => ref.id === 'initial-trace'));
+      await late('later-trace', 1000);
+      const handoff = await store.claimHandoff(connection);
+      assert.equal(handoff?.references.length, 20);
+      assert.ok(handoff?.references.some(ref => ref.id === 'later-trace'));
+      assert.ok(handoff?.references.some(ref => ref.kind === 'issue'));
+      assert.ok(!handoff?.references.some(ref => ref.id === 'initial-trace'));
+
+      now += 1001;
+      await store.pause(connection, true);
+      await store.receive(connection, 'generic', 'changed', {
+        ...full,
+        occurrenceId: 'changed',
+        summary: 'New evidence',
+        observedAt: new Date(now).toISOString(),
+      });
+      await store.pause(connection, false);
+      const cooling = await store.incident(incidentId);
+      assert.equal(cooling?.eligibility, 'cooldown');
+      assert.equal(cooling?.triageHeldByPause, true);
+      now += 1001;
+      await store.pause(connection, true);
+      await store.pause(connection, false);
+      assert.equal((await store.claim(connection, 60000, 3))?.incident.id, incidentId);
+    },
+  );

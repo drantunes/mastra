@@ -20,11 +20,16 @@ export function createEvidenceTool(governance: ObservabilityGovernance, resolve:
         kind,
         governance.env,
       );
-      await recordEvidence(governance, bound, evidence.citation, evidence.status, execution?.requestContext);
-      const report = kind === 'summary' ? await governance.store.investigation(bound.incident.id) : undefined;
+      const report = await recordEvidence(
+        governance,
+        bound,
+        evidence.citation,
+        evidence.status,
+        execution?.requestContext,
+      );
       return {
         ...evidence,
-        ...(report?.version === bound.incident.version && report.findings
+        ...(kind === 'summary' && report?.version === bound.incident.version && report.findings
           ? {
               investigation: {
                 classification: report.classification,

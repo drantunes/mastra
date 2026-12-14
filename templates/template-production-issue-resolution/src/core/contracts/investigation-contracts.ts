@@ -55,6 +55,7 @@ export type Investigation = z.infer<typeof reportSchema> & {
     commit: string;
     verificationAttemptId?: string;
   };
+  publicationClearance?: { token: string; operator: string; at: string };
   reviewPublication?: {
     token: string;
     leaseUntil: number;

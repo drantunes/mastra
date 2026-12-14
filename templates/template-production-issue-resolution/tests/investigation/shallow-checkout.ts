@@ -182,3 +182,48 @@ test(
     assert.equal(pullRequests, 1);
   },
 );
+
+test('published changes apply the selector independently to both rename paths', async t => {
+  const { wire, runtime } = await investigationFixture(t);
+  const { connection } = await runtime.deliver('rename', 'direct');
+  const app = { ...connection.applications[0], path: 'app' };
+  const base = 'a'.repeat(40),
+    head = 'b'.repeat(40);
+  wire.handle(request =>
+    json(request.response, {
+      base_commit: { sha: base },
+      merge_base_commit: { sha: base },
+      files: [{ status: 'renamed', filename: 'app/new.ts', previous_filename: 'app/old.ts' }],
+    }),
+  );
+  const { publishedPatch } = await import('../../src/extensions/observability/review-diff.ts');
+  const changes = async (path: string) =>
+    (await publishedPatch(app, base, head, async () => 'fixture', 'changes', path, 0)).diff;
+  assert.equal(await changes('old.ts'), 'removed\tapp/old.ts');
+  assert.equal(await changes('new.ts'), 'added\tapp/new.ts');
+  assert.equal(await changes(''), 'renamed\tapp/new.ts');
+});
+
+test('an unavailable Git executable is distinct from missing history', async t => {
+  const { execFileSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const cwd = await mkdtemp(join(tmpdir(), 'git-launch-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  await mkdir(join(cwd, '.git'));
+  const script = fileURLToPath(
+    new URL(
+      '../../src/mastra/public/observability-scripts/extensions/observability/scripts/checkout-diff.js',
+      import.meta.url,
+    ),
+  );
+  for (const base of ['a'.repeat(40), '']) {
+    const output = execFileSync(process.execPath, [script, '.', base, 'b'.repeat(40), 'file.ts', '0', 'changes'], {
+      cwd,
+      env: { PATH: cwd },
+      encoding: 'utf8',
+    });
+    assert.deepEqual(JSON.parse(output), { unavailable: 'launch' });
+  }
+});

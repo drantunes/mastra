@@ -8,6 +8,10 @@ Turn monitoring alerts into investigations in Mastra Factory. Mastra groups rela
 
 A single bug can trigger dozens of monitoring alerts. Grouping them into one incident gives the team one place to review the evidence, track a fix and revisit earlier findings if the error returns.
 
+## Demo
+
+<video controls width="640" height="360" src="https://res.cloudinary.com/mastra-assets/video/upload/v1797368531/Mastra_Factory_Sentry_spsrsm.mp4"></video>
+
 ## Prerequisites
 
 - **[OpenAI API key](https://platform.openai.com/api-keys)**. Set `OPENAI_API_KEY` for pre-triage and enroll the key in Factory under **Settings → Providers** for investigations.

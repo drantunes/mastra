@@ -19,11 +19,13 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   let ambiguous = true;
   let visible = false;
   let duplicateOnSecondPage = false;
+  let mixedIssueMatches = false;
   let issuePosts = 0;
   let issueNumber = 16;
   let publishedHead = '';
   let comparisonBase = '';
   let comparisons = 0;
+  let comparisonUnavailable = false;
   let publishedBranch = '';
   let publishedOpen = true;
   let pullRequests = 0;
@@ -34,6 +36,7 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
     if (request.url.pathname.startsWith('/repos/example/checkout/compare/')) {
       comparisons++;
       assert.equal(request.url.pathname, '/repos/example/checkout/compare/' + comparisonBase + '...' + publishedHead);
+      if (comparisonUnavailable) return json(request.response, {}, {}, 404);
       return json(request.response, {
         base_commit: { sha: comparisonBase },
         merge_base_commit: { sha: comparisonBase },
@@ -94,6 +97,13 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
           : [duplicate],
       );
     }
+    if (visible && issue && mixedIssueMatches) {
+      return json(request.response, [
+        { ...issue, user: { type: 'User', login: 'operator' } },
+        { ...issue, body: 'Copied from a different issue:\n' + issue.body },
+        issue,
+      ]);
+    }
     json(request.response, visible && issue ? [issue] : []);
   });
   const reportOnly = await runtime.deliver('report-only-defect');
@@ -140,21 +150,23 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   assert.equal(issuePosts, 1);
   duplicateOnSecondPage = false;
   issue.user.login = 'unrelated[bot]';
-  await assert.rejects(recovered.call('observability_file_issue', {}), /provenance/);
+  await assert.rejects(recovered.call('observability_file_issue', {}), /creation is ambiguous/);
   issue.user.login = 'fixture[bot]';
   issue.user.type = 'User';
-  await assert.rejects(recovered.call('observability_file_issue', {}), /provenance/);
+  await assert.rejects(recovered.call('observability_file_issue', {}), /creation is ambiguous/);
   issue.user.type = 'Bot';
   const body = issue.body;
   issue.body = 'Quoted: ' + body;
-  await assert.rejects(recovered.call('observability_file_issue', {}), /provenance/);
+  await assert.rejects(recovered.call('observability_file_issue', {}), /creation is ambiguous/);
   assert.equal((await runtime.integration.store.investigation(issueMode.incidentId))?.issue?.status, 'ambiguous');
   issue.body = body;
   runtime.integration.governance.env.OBSERVABILITY_GITHUB_BOT_ID = '42';
   issue.user.id = 41;
-  await assert.rejects(recovered.call('observability_file_issue', {}), /provenance/);
+  await assert.rejects(recovered.call('observability_file_issue', {}), /creation is ambiguous/);
   issue.user.id = 42;
+  mixedIssueMatches = true;
   assert.equal((await recovered.call('observability_file_issue', {})).number, 17);
+  mixedIssueMatches = false;
   assert.equal((await recovered.call('observability_file_issue', {})).number, 17);
   assert.equal(issuePosts, 1);
   assert.equal((await runtime.move(issueMode.card.id, 'closed')).status, 'accepted');
@@ -162,6 +174,8 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
     [422, 18],
     [410, 19],
     [403, 20],
+    [400, 21],
+    [404, 22],
   ] as const) {
     const refused = await runtime.deliver(`issue-rejected-${status}`, 'issue-driven');
     const bound = await runtime.bind(refused.card);
@@ -424,6 +438,22 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   } finally {
     sandbox.executeCommand = executeCommand;
   }
+  sandbox.executeCommand = async (...args) => {
+    if (args[0] === 'git' && args[1]?.[1] === 'merge-base')
+      return { exitCode: 0, stdout: olderRelease, stderr: '', success: true, executionTimeMs: 0 };
+    if (args[0] === 'git' && args[1]?.[2] === '--is-shallow-repository')
+      return { exitCode: 1, stdout: '', stderr: '', timedOut: true, success: false, executionTimeMs: 0 };
+    return executeCommand(...args);
+  };
+  try {
+    assert.equal((await reviewer.call('observability_verify', {}, execution)).commit, verified.commit);
+    assert.equal(comparisons, 2, 'A timed-out shallow probe must defer to the published comparison');
+    comparisonUnavailable = true;
+    await assert.rejects(reviewer.call('observability_verify', {}, execution), /git rev-parse --is-shallow-repository/);
+  } finally {
+    comparisonUnavailable = false;
+    sandbox.executeCommand = executeCommand;
+  }
   // An advanced remote ref and a shallow boundary must not change which two commits the reviewer compares.
   git('update-ref', 'refs/remotes/origin/main', verified.commit);
   await writeFile(join(checkout, '.git/shallow'), verified.commit + '\n');
@@ -432,7 +462,7 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   assert.match(shallowList.diff, /checkout\.cjs/);
   assert.match(shallowPatch.diff, /\+new/);
   assert.doesNotMatch(shallowList.diff + shallowPatch.diff, /credentials|secrets|node_modules|protected-value/i);
-  assert.equal(comparisons, 3);
+  assert.equal(comparisons, 5);
   await unlink(join(checkout, '.git/shallow'));
   assert.equal((await reviewer.call('observability_verify', {}, execution)).commit, verified.commit);
   assert.equal(

@@ -10,6 +10,18 @@ import type { IntakeStorage } from '../storage.ts';
 
 const approvalDispatchTimeoutMs = 5 * 60_000;
 
+function blockedNote(recovery: { reason: string; approvalVersion: number; incidentVersion?: number }) {
+  return (
+    '\n\nObservability approval recovery status: BLOCKED\n' +
+    recovery.reason +
+    '\nApproval version ' +
+    recovery.approvalVersion +
+    '; current incident version ' +
+    (recovery.incidentVersion ?? 'unavailable') +
+    '.'
+  );
+}
+
 /** Reconcile interrupted human approvals against Factory's durable transition receipts. */
 export class ApprovalRecovery {
   constructor(
@@ -186,11 +198,14 @@ export class ApprovalRecovery {
           intentId: intent.transitionId,
         };
         const previous = card.metadata?.observabilityApprovalRecovery as typeof recoveryReason | undefined;
-        const noteSeparator = '\n\nObservability approval recovery status: BLOCKED\n';
         const description = card.description || '';
-        const noteStart = description.lastIndexOf(noteSeparator);
-        const baseDescription = noteStart === -1 ? description : description.slice(0, noteStart);
-        const blockedDescription = `${baseDescription}${noteSeparator}${recoveryReason.reason}\nApproval version ${intent.version}; current incident version ${incident?.version ?? 'unavailable'}.`;
+        const previousNote = previous?.status === 'blocked' ? blockedNote(previous) : '';
+        const noteStart = previousNote ? description.indexOf(previousNote) : -1;
+        const nextNote = blockedNote(recoveryReason);
+        const blockedDescription =
+          noteStart === -1
+            ? description + nextNote
+            : description.slice(0, noteStart) + nextNote + description.slice(noteStart + previousNote.length);
         if (
           previous?.status !== recoveryReason.status ||
           previous?.intentId !== recoveryReason.intentId ||

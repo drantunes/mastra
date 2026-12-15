@@ -49,6 +49,21 @@ test('storage selection preserves explicit precedence and complete managed alter
   assert.throws(() => selectStorageConfiguration({ ...turso, ...postgres }), /Both Turso and PostgreSQL/);
 });
 
+test('an explicit PostgreSQL statement budget also sets the default client timeout', () => {
+  for (const [options, expected] of [
+    ['', '30000'],
+    ['?statement_timeout=120000', '120000'],
+    ['?statement_timeout=1000&statement_timeout=120000', '120000'],
+    ['?statement_timeout=120000&query_timeout=45000', '45000'],
+    ['?statement_timeout=120000&query_timeout=0', null],
+    ['?statement_timeout=0', null],
+  ] as const) {
+    const configuration = selectStorageConfiguration({ DATABASE_URL: postgres.DATABASE_URL + options });
+    assert.ok(configuration.provider === 'postgres');
+    assert.equal(new URL(configuration.connectionString).searchParams.get('query_timeout'), expected);
+  }
+});
+
 test('managed and invalid connection settings fail before a database opens without disclosing values', () => {
   const cases: NodeJS.ProcessEnv[] = [
     { MASTRA_ENVIRONMENT_ID: 'deployment' },

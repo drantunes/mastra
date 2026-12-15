@@ -14,7 +14,7 @@ import {
 import type { ObservabilityConfiguration } from '../../core/contracts/observability-config-contracts.ts';
 import type { ProviderAdapter } from '../../core/contracts/provider-contracts.ts';
 import { sentryOrigins } from '../../core/contracts/sentry-contracts.ts';
-import { BodyLimitError, readBounded } from '../../helpers/bounded-request.ts';
+import { BodyLimitError, BodyTimeoutError, readBounded } from '../../helpers/bounded-request.ts';
 import { safeSignal } from '../../helpers/safe-signal.ts';
 import { ObservabilityGovernance } from './governance.ts';
 import { clearFailedPublication } from './governance/review-publication.ts';
@@ -158,10 +158,9 @@ export class ObservabilityIntegration implements FactoryIntegration {
           try {
             bytes = await readBounded(c.req.raw);
           } catch (error) {
-            return c.json(
-              { error: error instanceof BodyLimitError ? 'Payload too large' : 'Invalid body' },
-              error instanceof BodyLimitError ? 413 : 400,
-            );
+            if (error instanceof BodyLimitError) return c.json({ error: 'Payload too large' }, 413);
+            if (error instanceof BodyTimeoutError) return c.json({ error: 'Request body read timed out' }, 408);
+            return c.json({ error: 'Invalid body' }, 400);
           }
           let delivery: string;
           try {

@@ -268,20 +268,7 @@ export const sentryProvider: ProviderAdapter = {
       signal: request.signal,
     });
     if (!response.ok) await response.body?.cancel().catch(() => {});
-    if (response.status === 429) {
-      const retry = response.headers.get('retry-after');
-      const deadline =
-        retry && /^\d+(?:\.\d+)?$/.test(retry) ? Date.now() + Number(retry) * 1000 : Date.parse(retry || '');
-      const reset = Number(response.headers.get('x-sentry-rate-limit-reset')) * 1000;
-      throw new ProviderReadError(
-        'throttled',
-        Math.max(
-          Date.now() + 1000,
-          Number.isFinite(deadline) ? deadline : Date.now() + 60000,
-          Number.isFinite(reset) ? reset : 0,
-        ),
-      );
-    }
+    if (response.status === 429) throw new ProviderReadError('throttled', retryDeadline(response.headers));
     if ([400, 410].includes(response.status) && providerCursor) throw new ProviderReadError('expired');
     if ([401, 403].includes(response.status)) throw new ProviderReadError('denied');
     if (!response.ok) throw new ProviderReadError('unavailable');
@@ -404,6 +391,16 @@ async function readSentryIssue(request: IssueRequest): Promise<IssueState> {
   };
 }
 
+function retryDeadline(headers: Headers) {
+  const now = Date.now();
+  const raw = headers.get('retry-after') || '';
+  const retry = /^\d+(?:\.\d+)?$/.test(raw) ? now + Number(raw) * 1000 : Date.parse(raw);
+  const rawReset = headers.get('x-sentry-rate-limit-reset') || '';
+  const reset = /^\d+(?:\.\d+)?$/.test(rawReset) ? Number(rawReset) * 1000 : NaN;
+  const deadlines = [retry, reset].filter(deadline => Number.isFinite(deadline) && deadline > 0);
+  return deadlines.length ? Math.max(now + 1000, ...deadlines) : now + 60000;
+}
+
 async function issueRequest(url: URL, request: IssueRequest, init: RequestInit = {}) {
   if (
     !isSentryOrigin(request.origin) ||
@@ -423,14 +420,7 @@ async function issueRequest(url: URL, request: IssueRequest, init: RequestInit =
     signal: request.signal,
   });
   if (!response.ok) await response.body?.cancel().catch(() => {});
-  if (response.status === 429) {
-    const raw = response.headers.get('retry-after') || '';
-    const until = /^\d+(?:\.\d+)?$/.test(raw) ? Date.now() + Number(raw) * 1000 : Date.parse(raw);
-    throw new ProviderReadError(
-      'throttled',
-      Math.max(Date.now() + 1000, Number.isFinite(until) ? until : Date.now() + 60000),
-    );
-  }
+  if (response.status === 429) throw new ProviderReadError('throttled', retryDeadline(response.headers));
   if ([401, 403, 404].includes(response.status)) throw new ProviderReadError('denied');
   if (!response.ok) throw new ProviderReadError('unavailable');
   return response;

@@ -201,7 +201,7 @@ test('published changes apply the selector independently to both rename paths', 
     (await publishedPatch(app, base, head, async () => 'fixture', 'changes', path, 0)).diff;
   assert.equal(await changes('old.ts'), 'removed\tapp/old.ts');
   assert.equal(await changes('new.ts'), 'added\tapp/new.ts');
-  assert.equal(await changes(''), 'renamed\tapp/new.ts');
+  assert.equal(await changes(''), 'added\tapp/new.ts\nremoved\tapp/old.ts');
 });
 
 test('an unavailable Git executable is distinct from missing history', async t => {

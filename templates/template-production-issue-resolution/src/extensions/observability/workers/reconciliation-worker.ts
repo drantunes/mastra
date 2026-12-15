@@ -87,7 +87,7 @@ export class ReconciliationWorker extends ScheduledWorker {
           );
           return true;
         });
-        if (claimed) await this.reconcile(connection, row.id, token);
+        if (claimed) await this.reconcile(connection, row.id, token, signal);
       }
     }
   }
@@ -138,7 +138,7 @@ export class ReconciliationWorker extends ScheduledWorker {
     }
   }
 
-  private async reconcile(connection: Connection, id: string, token: string) {
+  private async reconcile(connection: Connection, id: string, token: string, signal?: AbortSignal) {
     let action = (await this.store.storage.ops.findOne<Row<IssueAction>>(tables.issueActions, { id }))?.data;
     if (!action || action.token !== token || action.status !== 'pending') return;
     const policy = connection.reconciliation;
@@ -300,6 +300,7 @@ export class ReconciliationWorker extends ScheduledWorker {
           if (later(action!.observed)) return 'recurrence';
           if (matches(action!.observed)) return 'confirmed';
           if (action!.observed.status !== 'open') return 'changed';
+          if (signal?.aborted) return false;
           dispatchStarted = true;
           writing = true;
           dispatch = adapter.updateIssue!(request(), { status: latest.requested, archivePolicy: policy.archivePolicy });

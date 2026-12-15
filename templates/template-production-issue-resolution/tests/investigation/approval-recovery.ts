@@ -386,7 +386,7 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
         const recovered = await currentCard(runtime, direct.card.id);
         assert.deepEqual(recovered.stages, ['building']);
         const recoveryStatus = recovered.metadata?.observabilityApprovalRecovery as
-          | { status?: string; reason?: string }
+          | { status?: string; reason?: string; intentId?: string }
           | undefined;
         assert.equal(recoveryStatus?.status, 'blocked');
         assert.match(String(recoveryStatus?.reason), /superseded/i);
@@ -397,6 +397,29 @@ test('superseded_build_move_recovers_visible_state', { timeout: 120000 }, async 
         assert.equal(JSON.parse(description!).summary, summary);
         assert.match(note || '', /superseded/i);
         assert.match(recovered.description || '', /superseded/i);
+        const store = runtime.integration.store;
+        assert.ok(recoveryStatus?.intentId);
+        // Resume the intent as if the worker stopped after writing the note but before clearing it.
+        assert.ok(
+          await store.setBuildIntentTransitionPending(
+            direct.connection,
+            direct.incidentId,
+            recoveryStatus.intentId,
+            true,
+          ),
+        );
+        const editedDescription = recovered.description + '\n\nOperator follow-up: waiting for checkout rollout.';
+        assert.ok(
+          await runtime.ctx.runtime!.workItems.update({
+            orgId: 'local',
+            id: recovered.id,
+            userId: 'local',
+            expectedRevision: recovered.revision,
+            patch: { description: editedDescription },
+          }),
+        );
+        await runtime.worker().tick();
+        assert.equal((await currentCard(runtime, recovered.id)).description, editedDescription);
         const board = toBoardSource(runtime.ctx.runtime!.boards).load({
           orgId: 'local',
           factoryProjectId: runtime.project.id,

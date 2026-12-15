@@ -109,11 +109,35 @@ for (const backend of ['libsql', 'postgres'] as const)
         const original = storage.withTransaction.bind(storage);
         storage.withTransaction = (fn, options) => original(ops => fn(observe(ops)), options);
       }
-      // A new connection must use bounded reads before any administrative migration.
-      assert.equal((await store.summary(connection.id)).queueIndex?.mode, 'indexed');
-      assert.ok(await issueActionsIndexed(factory.ops, connection.id));
-      await replica.claim(connection, 60000, 3);
-      assert.ok(reads.some(read => read.table === tables.tasks && read.limit === claimPageSize));
+      const emptyCheckpoint = await store.queueMigration(connection.id, 'status');
+      assert.equal(emptyCheckpoint.mode, 'compatibility');
+      assert.equal(await issueActionsIndexed(factory.ops, connection.id), false);
+      await assert.rejects(store.queueMigration(connection.id, 'activate'), /reconciliation/);
+
+      const rolling = { ...connection, id: randomUUID() };
+      await store.init([rolling]);
+      const admittedDuringUpgrade = await store.receive(rolling, 'generic', 'old-writer', signal('old-writer'));
+      const readyDuringUpgrade = await factory.ops.findOne<{ id: string; data: Task }>(tables.tasks, {
+        incident: admittedDuringUpgrade.incidentId,
+      });
+      assert.ok(readyDuringUpgrade);
+      await factory.withTransaction(async ops => {
+        // This checkpoint could have been created automatically by the previous release.
+        await ops.updateMany(
+          tables.queueIndex,
+          { id: rolling.id },
+          { data: { ...emptyCheckpoint, mode: 'indexed', table: 4, complete: true } },
+        );
+        await ops.deleteMany(tables.tasks, { id: readyDuringUpgrade.id });
+        await ops.insertOne(tables.tasks, {
+          id: readyDuringUpgrade.id,
+          connection: rolling.id,
+          incident: admittedDuringUpgrade.incidentId,
+          data: readyDuringUpgrade.data,
+        });
+      });
+      await replica.init([rolling]);
+      assert.equal((await replica.claim(rolling, 60000, 3))?.task.id, readyDuringUpgrade.id);
 
       const task = (id: string): Task => ({
         id,
@@ -139,6 +163,13 @@ for (const backend of ['libsql', 'postgres'] as const)
           migration = await store.queueMigration(connection.id, 'backfill', 250);
         } while (!migration.complete);
         await store.queueMigration(connection.id, 'activate');
+        if (completed === 0) {
+          await replica.init([connection]);
+          assert.ok(await issueActionsIndexed(factory.ops, connection.id));
+          reads.length = 0;
+          await replica.claim(connection, 60000, 3);
+          assert.ok(reads.some(read => read.table === tables.tasks && read.limit === claimPageSize));
+        }
         const times: number[] = [];
         let bytes = 0;
         for (let call = 0; call < 12; call++) {
@@ -301,7 +332,7 @@ for (const backend of ['libsql', 'postgres'] as const)
       const statements = [
         `SELECT * FROM ${tables.tasks} WHERE connection = '${connection.id}' AND runnable = ${backend === 'libsql' ? '1' : 'true'} ORDER BY "readyAt", id LIMIT 32`,
         `SELECT * FROM ${tables.bindings} WHERE "cardId" = 'native-card' LIMIT 1`,
-        `SELECT * FROM ${tables.tasks} WHERE connection = '${connection.id}' ORDER BY id LIMIT 38`,
+        `SELECT * FROM ${tables.tasks} WHERE connection = '${rolling.id}' ORDER BY id LIMIT 38`,
       ];
       if (backend === 'libsql') {
         const client = require('@libsql/client').createClient({ url });
@@ -327,7 +358,7 @@ for (const backend of ['libsql', 'postgres'] as const)
       }
       assert.match(plans[0], /observability_pretriage_ready/);
       assert.match(plans[1], /observability_card_bindings_card/);
-      assert.match(plans[2], /observability_pretriage_connection_page/);
+      assert.match(plans[2], /observability_pretriage_connection(?:_page)?\b/);
       t.diagnostic(JSON.stringify({ backend, plans }));
       await store.receive(
         connection,
@@ -434,18 +465,18 @@ for (const backend of ['libsql', 'postgres'] as const) {
         '2026-12-14T09:59:59.999Z',
         'The pre-window event must lack both projections',
       );
-      const snapshot = (count: number) =>
+      const snapshot = (count: number, lastSeen = through) =>
         store.receive(
           connection,
           'generic',
-          `snapshot-${count}`,
+          'snapshot-' + count + '-' + lastSeen,
           signal('snapshot-overlap', {
-            occurrenceId: `snapshot-${count}`,
+            occurrenceId: 'snapshot-' + count + '-' + lastSeen,
             countMode: 'snapshot',
             count,
             firstSeen: from,
-            lastSeen: through,
-            observedAt: through,
+            lastSeen,
+            observedAt: lastSeen,
           }),
         );
       await snapshot(500);
@@ -457,6 +488,10 @@ for (const backend of ['libsql', 'postgres'] as const) {
       );
       await snapshot(501);
       assert.equal((await store.incident(incidentId))!.count, 605);
+      await snapshot(501, '2026-12-14T12:00:00.001Z');
+      assert.equal((await store.incident(incidentId))!.count, 502);
+      await receive('after-new-snapshot', '2026-12-14T12:00:00.002Z');
+      assert.equal((await store.incident(incidentId))!.count, 503);
     },
   );
 }

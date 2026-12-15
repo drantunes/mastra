@@ -11,6 +11,7 @@ export type QueueIndex = {
   mode: 'compatibility' | 'reconciling' | 'indexed';
   version?: 2 | typeof issueActionIndexVersion;
   legacyReadersIndexed?: boolean;
+  writersMaintained?: boolean;
   table: number;
   cursor?: string;
   complete: boolean;

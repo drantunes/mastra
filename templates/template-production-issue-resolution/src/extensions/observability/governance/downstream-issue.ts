@@ -56,7 +56,8 @@ export async function fileIssue(governance: ObservabilityGovernance, bound: Boun
       );
       if (!Array.isArray(issues)) throw new Error('Issue reconciliation unavailable');
       for (const issue of issues) {
-        if (issue.pull_request || typeof issue.body !== 'string' || !issue.body.includes(marker)) continue;
+        if (issue.pull_request || typeof issue.body !== 'string' || issue.body.split(/\r?\n/, 1)[0] !== marker)
+          continue;
         // A marker can be quoted in any issue. Trust only the configured App's bot.
         const trusted =
           issue.user?.type === 'Bot' &&
@@ -65,8 +66,7 @@ export async function fileIssue(governance: ObservabilityGovernance, bound: Boun
             : slug &&
               typeof issue.user.login === 'string' &&
               issue.user.login.toLowerCase() === slug.toLowerCase() + '[bot]');
-        if (!trusted || issue.body.split(/\r?\n/, 1)[0] !== marker)
-          throw new Error('Issue provenance uncertain; operator reconciliation required');
+        if (!trusted) continue;
         if (match) throw new Error('Ambiguous duplicate issue references need operator reconciliation');
         match = issue;
       }
@@ -84,7 +84,7 @@ export async function fileIssue(governance: ObservabilityGovernance, bound: Boun
     });
     return await completeIssue(governance, bound, issue);
   } catch (error) {
-    const rejected = error instanceof GitHubResponseError && [403, 410, 422].includes(error.status);
+    const rejected = error instanceof GitHubResponseError && [400, 403, 404, 410, 422].includes(error.status);
     const known = await governance.store.updateInvestigation(
       bound.connection,
       bound.incident.id,

@@ -87,6 +87,15 @@ function hasNextPage(link?: string | null) {
     .some(link => /;\s*rel="next"(?:\s*;|\s*$)/.test(link) && /;\s*results="true"(?:\s*;|\s*$)/.test(link));
 }
 
+function validMetricValue(field: string, value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    (field !== 'count()' || Number.isSafeInteger(value))
+  );
+}
+
 async function readMetricPeriod(url: URL, token: string, signal: AbortSignal, field: string): Promise<MetricPeriod> {
   let response;
   try {
@@ -108,12 +117,7 @@ async function readMetricPeriod(url: URL, token: string, signal: AbortSignal, fi
     return { status: 'empty', limitation: 'expected one ungrouped row with the selected aggregate' };
   const value = row[field];
   if (value === null) return { status: 'empty', limitation: 'measurement is missing' };
-  if (
-    typeof value !== 'number' ||
-    !Number.isFinite(value) ||
-    value < 0 ||
-    (field === 'count()' && !Number.isSafeInteger(value))
-  )
+  if (!validMetricValue(field, value))
     return { status: 'empty', limitation: 'selected aggregate has an invalid value' };
   return { value };
 }
@@ -190,10 +194,8 @@ function metricValues(response: Awaited<ReturnType<typeof readJson>>) {
   if (Object.keys(row).some(key => !fields.includes(key))) return [];
   return fields.flatMap(field => {
     const measure = row[field];
-    return (typeof measure === 'number' || (typeof measure === 'string' && measure.trim())) &&
-      Number.isFinite(Number(measure))
-      ? [{ field, value: Number(measure) }]
-      : [];
+    const value = typeof measure === 'string' && measure.trim() ? Number(measure) : measure;
+    return validMetricValue(field, value) ? [{ field, value }] : [];
   });
 }
 

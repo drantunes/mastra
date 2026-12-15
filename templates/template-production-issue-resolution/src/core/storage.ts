@@ -83,15 +83,21 @@ function preparePostgresConnectionString(url: string | undefined): string | unde
   try {
     const connection = new URL(url);
     if (!POSTGRES_PROTOCOLS.includes(connection.protocol)) return undefined;
-    for (const option of ['connectionTimeoutMillis', 'statement_timeout', 'query_timeout']) {
-      const value = connection.searchParams.getAll(option).at(-1);
-      if (value === undefined) {
-        connection.searchParams.set(option, '30000');
-      } else if (!/^\d+$/.test(value) || Number(value) > 2_147_483_647) {
-        return undefined;
-      } else if (option !== 'statement_timeout' && Number(value) === 0) {
+    const statementTimeout = connection.searchParams.getAll('statement_timeout').at(-1);
+    const defaults = {
+      connectionTimeoutMillis: '30000',
+      statement_timeout: '30000',
+      query_timeout: statementTimeout ?? '30000',
+    };
+    for (const [option, fallback] of Object.entries(defaults)) {
+      const explicit = connection.searchParams.getAll(option).at(-1);
+      const value = explicit ?? fallback;
+      if (!/^\d+$/.test(value) || Number(value) > 2_147_483_647) return undefined;
+      if (option !== 'statement_timeout' && Number(value) === 0) {
         // Omit zero so pg does not start a client-side timer for the truthy string "0".
         connection.searchParams.delete(option);
+      } else if (explicit === undefined) {
+        connection.searchParams.set(option, value);
       }
     }
     const { host, port } = parsePostgresConnectionString(connection.href);

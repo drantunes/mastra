@@ -1,6 +1,6 @@
 import type { InputProcessor, OutputProcessor } from '@mastra/core/processors';
 import type { RequestContext } from '@mastra/core/request-context';
-import type { ToolExecutionContext } from '@mastra/core/tools';
+import { createTool, type ToolExecutionContext } from '@mastra/core/tools';
 import { getFactoryAuthOrgId, getFactoryAuthUserFromContext } from '@mastra/factory/auth';
 import { findSessionRunBinding } from '@mastra/factory/rules/binding-context';
 import type { Bound } from '../../../core/contracts/governance-contracts.ts';
@@ -78,24 +78,32 @@ export function createToolProcessors(governance: ObservabilityGovernance): {
           const tools: Record<string, unknown> = {};
           for (const [name, raw] of Object.entries(args.tools || {})) {
             if (!(await governance.allowed(bound, name))) continue;
-            const tool = raw as { execute?: (...args: any[]) => any };
+            const tool = raw as { description?: string; execute?: (...args: any[]) => any };
+            if (tool.execute && (name === 'skill' || name === 'skill_read')) {
+              // Return a Mastra Tool so processInputStep installs its schema validation boundary.
+              tools[name] = createTool({
+                ...tool,
+                id: name,
+                description: tool.description ?? name,
+                inputSchema: scopedSkillSchemas[name],
+                execute: async (input, execution) => {
+                  const current = await governance.bound(execution?.requestContext);
+                  if (!(await governance.allowed(current, name)))
+                    throw new Error('Observability tool no longer authorized');
+                  const selected = input.name ?? input.skill ?? input.skillName;
+                  return tool.execute!({ ...input, [name === 'skill' ? 'name' : 'skillName']: selected }, execution);
+                },
+              });
+              continue;
+            }
             tools[name] = tool.execute
               ? {
                   ...tool,
-                  ...(name === 'skill' || name === 'skill_read' ? { inputSchema: scopedSkillSchemas[name] } : {}),
                   ...(name === 'factory_record_review_verdict' ? { outputSchema: reviewVerdictOutputSchema } : {}),
                   execute: async (input: any, execution: ToolExecutionContext) => {
                     const current = await governance.bound(execution.requestContext);
                     if (!(await governance.allowed(current, name)))
                       throw new Error('Observability tool no longer authorized');
-                    if (name === 'skill' || name === 'skill_read') {
-                      const parsed = scopedSkillSchemas[name].parse(input);
-                      const selected = parsed.name ?? parsed.skill ?? parsed.skillName;
-                      return tool.execute!(
-                        { ...parsed, [name === 'skill' ? 'name' : 'skillName']: selected },
-                        execution,
-                      );
-                    }
                     if (name === 'factory_record_review_verdict')
                       return recordReviewVerdict(governance, current, input, execution, () =>
                         tool.execute!(input, execution),

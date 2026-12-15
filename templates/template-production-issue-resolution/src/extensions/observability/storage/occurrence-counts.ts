@@ -96,10 +96,11 @@ export async function updateOccurrenceCounts(
   // later events add to that baseline until a newer snapshot covers them.
   const through = Date.parse(incident.snapshotThrough ?? '');
   const from = Date.parse(incident.snapshotFrom ?? '');
-  if (newEvent && (!incident.snapshotThrough || observedAtMs > through || observedAtMs < from)) incident.count++;
   if (snapshotChanged) {
     const uncovered = await countUncoveredEvents(ops, incident.id, through, from);
-    incident.count = Math.max(incident.count, incident.snapshotCount + uncovered);
+    incident.count = incident.snapshotCount + uncovered;
+  } else if (newEvent && (!incident.snapshotThrough || observedAtMs > through || observedAtMs < from)) {
+    incident.count++;
   }
   if (Date.parse(signal.firstSeen || signal.observedAt) < Date.parse(incident.firstSeen))
     incident.firstSeen = signal.firstSeen || signal.observedAt;

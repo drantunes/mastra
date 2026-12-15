@@ -65,13 +65,22 @@ export function repositoryResponse(request: WireRequest, commit = fixtureCommit,
   }
 }
 
-export function investigationModel(request: WireRequest) {
+export function investigationModel(request: WireRequest, checkScopedSkills = false) {
   const body = request.body;
   const messages = body.messages;
   const results = messages.filter((message: any) => message.role === 'tool');
   const steps = [
-    { name: 'skill', args: () => ({ name: 'factory-triage' }) },
-    { name: 'skill', args: () => ({ name: 'observability-investigation' }) },
+    ...(checkScopedSkills
+      ? [
+          { name: 'skill', args: () => ({ name: 'factory-triage', skill: 'factory-review' }) },
+          { name: 'skill', args: () => ({ skill: 'factory-triage' }) },
+          { name: 'skill', args: () => ({ skillName: 'observability-investigation' }) },
+          { name: 'skill_read', args: () => ({ name: 'observability-investigation', path: 'references/missing.md' }) },
+        ]
+      : [
+          { name: 'skill', args: () => ({ name: 'factory-triage' }) },
+          { name: 'skill', args: () => ({ name: 'observability-investigation' }) },
+        ]),
     { name: 'observability_evidence', args: () => ({ kind: 'summary' }) },
     {
       name: 'observability_record_investigation',

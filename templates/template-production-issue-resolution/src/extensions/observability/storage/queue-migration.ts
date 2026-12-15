@@ -47,6 +47,7 @@ export async function queueMigration(
       Object.assign(state, {
         mode: action === 'rollback' ? 'compatibility' : 'reconciling',
         version: issueActionIndexVersion,
+        writersMaintained: action === 'reconcile',
         legacyReadersIndexed: action === 'reconcile' && queueReadersIndexed(state),
         table: 0,
         cursor: undefined,

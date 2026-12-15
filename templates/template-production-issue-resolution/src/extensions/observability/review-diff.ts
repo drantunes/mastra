@@ -51,7 +51,13 @@ async function localMergeBase(reference: string, head: string, run: Run) {
   const base = commitId(ancestors[0]);
   // An endpoint known to be an ancestor is conclusive even in a shallow clone.
   if (ancestors.length === 1 && (base === reference || base === head)) return base;
-  if ((await run('git', ['rev-parse', '--is-shallow-repository'])) !== 'false') return undefined;
+  try {
+    if ((await run('git', ['rev-parse', '--is-shallow-repository'])) !== 'false') return undefined;
+  } catch (cause) {
+    return new Error('Git could not check whether the checkout is shallow (git rev-parse --is-shallow-repository)', {
+      cause,
+    });
+  }
   if (ancestors.length > 1) throw new Error('Mapped target branch has more than one merge base');
   if (base) return base;
   if (ancestors.length) return undefined;
@@ -103,9 +109,18 @@ export async function comparisonBase(
   const referenceId = commitId(reference.commit);
   const headId = commitId(head);
   if (!referenceId || !headId) throw new Error('Comparison requires commit identifiers');
-  let base = await localMergeBase(referenceId, headId, run);
-  if (base === undefined)
-    base = (await publishedComparison(app, referenceId, headId, access, 'ancestry', allowPending))?.mergeBase;
+  const local = await localMergeBase(referenceId, headId, run);
+  let base: string | null | undefined;
+  if (local instanceof Error || local === undefined) {
+    try {
+      base = (await publishedComparison(app, referenceId, headId, access, 'ancestry', allowPending))?.mergeBase;
+    } catch (error) {
+      throw local ?? error;
+    }
+    if (!base && local instanceof Error) throw local;
+  } else {
+    base = local;
+  }
   if (base === undefined) return undefined;
   if (reference.pinned && base !== referenceId)
     throw new Error('The work commit does not descend from the pinned comparison base');
@@ -159,9 +174,12 @@ export async function publishedPatch(
     if (operation === 'changes') {
       const includeNew = current && (!selected || inside(file.filename));
       const includeOld = previous && (!selected || inside(file.previous_filename));
-      const oneSide = file.previous_filename && includeNew !== includeOld;
-      const status = oneSide ? (includeNew ? 'added' : 'removed') : file.status;
-      parts.push(status + '\t' + (includeNew ? file.filename : file.previous_filename));
+      if (file.previous_filename) {
+        if (includeNew) parts.push('added\t' + file.filename);
+        if (includeOld) parts.push('removed\t' + file.previous_filename);
+      } else {
+        parts.push(file.status + '\t' + file.filename);
+      }
       continue;
     }
     if (crossesBoundary || typeof file.patch !== 'string')

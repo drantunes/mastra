@@ -236,7 +236,7 @@ test(
     });
     let held = false;
     f.fault((request, id) => {
-      if (held || request.method !== 'GET') return false;
+      if (held || request.method !== 'GET' || !f.mutations.includes(id)) return false;
       held = true;
       hold({ request, id });
       return true;
@@ -247,11 +247,11 @@ test(
       first = await Promise.race([
         reading,
         setTimeout(5000, undefined, { ref: false, signal: t.signal }).then(() =>
-          assert.fail('Expected a scheduled provider read'),
+          assert.fail('Expected the scheduled write to reach readback'),
         ),
       ]);
     } finally {
-      // A late GET must be answered normally while stop drains the active action.
+      // Complete readback while stop drains the already dispatched action.
       f.fault(() => false);
       const stopped = worker.stop();
       if (first) json(first.request.response, f.issues.get(first.id));
@@ -316,6 +316,29 @@ test('a provider occurrence between authorization and the status write prevents 
   assert.equal(action.status, 'retired');
   assert.equal(action.observed?.count, Number(f.issues.get(incident.id)!.count));
   assert.equal(action.writeStartedAt, undefined);
+});
+
+test('shutdown during the dispatch read defers the provider write', async t => {
+  const f = await fixture('libsql', t);
+  const incident = await f.deliver('shutdown-before-write');
+  await f.resolve([incident]);
+  const turn = new AbortController();
+  let reads = 0;
+  f.fault(request => {
+    if (request.method === 'GET' && ++reads === 2) turn.abort();
+    return false;
+  });
+  const worker = f.worker();
+  await worker.tick(turn.signal);
+  assert.equal(reads, 2);
+  assert.deepEqual(f.mutations, []);
+  const [action] = await f.actions();
+  assert.equal(action.status, 'pending');
+  assert.equal(action.writeStartedAt, undefined);
+  await setTimeout(Math.max(0, action.due - Date.now()) + 10);
+  await worker.tick();
+  assert.deepEqual(f.mutations, [incident.id]);
+  assert.equal((await f.actions())[0].status, 'confirmed');
 });
 
 test('provider status receipts only acknowledge actions for the current incident version and issue', async t => {

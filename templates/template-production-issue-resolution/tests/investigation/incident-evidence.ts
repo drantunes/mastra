@@ -26,6 +26,7 @@ test('evidence_tools_enforce_binding_and_retention', { timeout: 120000 }, async 
   let unrelated = false;
   let oversized = false;
   let issueEvents: unknown[] = [];
+  let metricRows: Record<string, number>[] = [];
   wire.handle(request => {
     assert.equal(request.authorization, 'Bearer fixture-scoped-token');
     assert.equal(request.url.hostname, 'de.sentry.io');
@@ -72,9 +73,24 @@ test('evidence_tools_enforce_binding_and_retention', { timeout: 120000 }, async 
         count: 10,
       });
     if (request.url.pathname.endsWith('/issues/issue-1/events/')) return json(request.response, issueEvents);
+    if (request.url.searchParams.getAll('field').includes('count()'))
+      return json(request.response, { data: [metricRows.shift()] });
     return json(request.response, []);
   });
   const deploys = await bound.call('observability_evidence', { kind: 'deploys' });
+  metricRows = [
+    { 'count()': 1.5, 'p95(span.duration)': -1 },
+    { 'count()': 2, 'p95(span.duration)': 12 },
+  ];
+  const invalidMetrics = await bound.call('observability_evidence', { kind: 'metrics' });
+  assert.match(invalidMetrics.uncertainty, /No measured comparison/);
+  assert.deepEqual(invalidMetrics.findings, ['baseline window count(): 2', 'baseline window p95(span.duration): 12']);
+  metricRows = [
+    { 'count()': 0, 'p95(span.duration)': 0 },
+    { 'count()': 2, 'p95(span.duration)': 12 },
+  ];
+  const zeroMetrics = await bound.call('observability_evidence', { kind: 'metrics' });
+  assert.match(zeroMetrics.uncertainty, /Comparable aggregates across both periods: count\(\), p95\(span.duration\)/);
   assert.ok(deploys.findings.includes('dateStarted: ' + start));
   assert.ok(deploys.findings.includes('dateFinished: ' + end));
   assert.doesNotMatch(JSON.stringify(deploys.findings), /invalid|url:|provider-link/);
@@ -212,7 +228,7 @@ test('non_actionable_signals_close_without_changes', { timeout: 120000 }, async 
   wire.handle(request => {
     if (!request.url.pathname.endsWith('/chat/completions')) return json(request.response, []);
     modelRequests.push(request.body);
-    investigationModel(request);
+    investigationModel(request, true);
   });
   const reportTools = new Set([
     'skill',
@@ -276,7 +292,7 @@ test('non_actionable_signals_close_without_changes', { timeout: 120000 }, async 
       assert.equal(bindings.length, 1);
       const results = await until(
         async () => modelRequests.at(-1).messages.filter((message: any) => message.role === 'tool'),
-        results => results.length >= 5,
+        results => results.length >= 7,
         'The model must receive the outcome tool result',
       );
       for (const request of modelRequests.slice(before)) {
@@ -303,20 +319,31 @@ test('non_actionable_signals_close_without_changes', { timeout: 120000 }, async 
       assert.deepEqual(
         calls
           .filter((call: any) => call.function.name === 'skill')
-          .map((call: any) => JSON.parse(call.function.arguments).name),
-        ['factory-triage', 'observability-investigation'],
+          .map((call: any) => JSON.parse(call.function.arguments)),
+        [
+          { name: 'factory-triage', skill: 'factory-review' },
+          { skill: 'factory-triage' },
+          { skillName: 'observability-investigation' },
+        ],
       );
       assert.equal(calls.filter((call: any) => call.function.name === 'factory_report_outcome').length, 1);
       assert.ok(calls.some((call: any) => call.function.name === 'observability_evidence'));
       assert.ok(calls.some((call: any) => call.function.name === 'observability_record_investigation'));
       assert.ok(
         calls.every((call: any) =>
-          ['skill', 'observability_evidence', 'observability_record_investigation', 'factory_report_outcome'].includes(
-            call.function.name,
-          ),
+          [
+            'skill',
+            'skill_read',
+            'observability_evidence',
+            'observability_record_investigation',
+            'factory_report_outcome',
+          ].includes(call.function.name),
         ),
         'No repository write, shell, issue or publication tool ran',
       );
+      assert.match(JSON.stringify(results[0]), /Specify one allowed skill/);
+      assert.match(JSON.stringify(results[2]), /observability_record_investigation/);
+      assert.match(JSON.stringify(results[3]), /not found in skill.*observability-investigation/);
       assert.match(JSON.stringify(results), /recorded/);
       assert.match(JSON.stringify(results), /observability:/);
     }

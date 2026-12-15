@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { observabilityConfiguration } from '../src/configs/observability.ts';
 import { loadObservabilityConfiguration } from '../src/core/observability.ts';
+import { environmentValue } from '../src/helpers/environment-values.ts';
 
 const execute = promisify(execFile);
 const essential: NodeJS.ProcessEnv = {
@@ -359,6 +360,11 @@ test('malformed legacy nested values cannot be coerced into empty configuration 
   }
 });
 
+test('environment lists accept leading whitespace before a JSON array', () => {
+  assert.deepEqual(environmentValue('POLICY', 'environments', ' []'), []);
+  assert.deepEqual(environmentValue('POLICY', 'environments', ' prod, staging'), ['prod', 'staging']);
+});
+
 test('native loadEnvFile supports dotted keys, injected precedence and fresh blank setup through the real configuration entry', async t => {
   const root = await mkdtemp(join(tmpdir(), 'monitoring-env-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -473,6 +479,8 @@ test('generic intake maps its explicit service when the shared Sentry service di
   for (const [id, summary] of [
     ['one', 'symptom {"authToken":"fixture","suffix":"hidden"}'],
     ['two', 'symptom Basic ZHVtbXk6ZHVtbXk='],
+    ['three', 'symptom Bearer +abc/def~=='],
+    ['four', 'symptom Bearer abc.def'],
   ]) {
     const row = await intake.receive(configured, 'generic', id, { ...signal, incidentId: id, summary });
     assert.equal(
@@ -532,6 +540,28 @@ test('oversized streams keep their size error even if cancellation fails or stal
     assert.equal(request.body?.locked, false);
   }
 });
+
+test(
+  'a stalled body read expires and releases the stream even when cancellation stalls',
+  { timeout: 1000 },
+  async () => {
+    const { BodyTimeoutError, readBounded } = await import('../src/helpers/bounded-request.ts');
+    let cancelled = false;
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(Buffer.from('{'));
+      },
+      cancel() {
+        cancelled = true;
+        return new Promise<void>(() => {});
+      },
+    });
+    const request = new Request('https://example.invalid', { method: 'POST', body, duplex: 'half' } as RequestInit);
+    await assert.rejects(readBounded(request, 20), BodyTimeoutError);
+    assert.equal(cancelled, true);
+    assert.equal(request.body?.locked, false);
+  },
+);
 
 test('dot-prefixed GitHub mappings round trip while path segments remain invalid', async () => {
   const { githubRepository } = await import('../src/helpers/github-repository.ts');

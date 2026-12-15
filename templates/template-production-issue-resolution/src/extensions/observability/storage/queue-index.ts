@@ -11,15 +11,26 @@ import {
 } from '../../../core/contracts/queue-index-contracts.ts';
 
 export const claimPageSize = 32;
-// Before checkpoints existed, writers stored only JSON. An empty connection
-// has nothing to backfill and can use every index immediately.
-export async function initialQueueIndex(ops: FactoryStorageOps, connection: string): Promise<QueueIndex> {
-  const counters = { version: issueActionIndexVersion, checked: 0, repaired: 0 } as const;
-  for (const table of indexTables) {
-    if (await ops.findOne(table, { connection }))
-      return { ...counters, mode: 'compatibility', table: 0, complete: false };
-  }
-  return { ...counters, mode: 'indexed', table: indexTables.length, complete: true };
+export function initialQueueIndex(): QueueIndex {
+  return {
+    version: issueActionIndexVersion,
+    mode: 'compatibility',
+    table: 0,
+    complete: false,
+    checked: 0,
+    repaired: 0,
+  };
+}
+
+// The previous release could index an empty connection without retiring old
+// writers. An explicit reconciliation can also be empty, so persist its confirmation.
+export function previouslyAutoIndexed(state: QueueIndex) {
+  return (
+    state.mode === 'indexed' &&
+    issueActionCheckpointComplete(state) &&
+    state.checked === 0 &&
+    state.writersMaintained !== true
+  );
 }
 
 export function queueReadersIndexed(state?: QueueIndex) {

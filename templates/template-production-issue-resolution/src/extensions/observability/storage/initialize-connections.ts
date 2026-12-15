@@ -2,11 +2,12 @@ import { UniqueViolationError } from '@mastra/core/storage';
 import { intakeCollections, tables } from '../../../core/contracts/intake-collection-contracts.ts';
 import type { Guard, Incident, Occurrence, Row } from '../../../core/contracts/intake-storage-contracts.ts';
 import type { Connection } from '../../../core/contracts/observability-config-contracts.ts';
+import type { QueueIndex } from '../../../core/contracts/queue-index-contracts.ts';
 import { configurationIdentity } from '../../../helpers/observability-identity.ts';
 import type { IntakeStorage } from '../storage.ts';
 import { reevaluateIncident } from './incident-scheduling.ts';
 import { initializePoll } from './polling-state.ts';
-import { initialQueueIndex } from './queue-index.ts';
+import { initialQueueIndex, previouslyAutoIndexed } from './queue-index.ts';
 
 export async function initializeConnections(store: IntakeStorage, connections: Connection[]): Promise<void> {
   await store.storage.ensureCollections(intakeCollections);
@@ -76,12 +77,16 @@ export async function initializeConnections(store: IntakeStorage, connections: C
             '. Use a higher configurationRevision or CONNECTION.CONFIGURATION_REVISION for a new configuration.',
         );
       guard.configurationRevision = revision;
-      if (!(await ops.findOne(tables.queueIndex, { id: connection.id })))
+      const checkpoint = await ops.findOne<Row<QueueIndex>>(tables.queueIndex, { id: connection.id });
+      if (!checkpoint) {
         await ops.insertOne(tables.queueIndex, {
           id: connection.id,
           connection: connection.id,
-          data: await initialQueueIndex(ops, connection.id),
+          data: initialQueueIndex(),
         });
+      } else if (previouslyAutoIndexed(checkpoint.data)) {
+        await ops.updateMany(tables.queueIndex, { id: connection.id }, { data: initialQueueIndex() });
+      }
       // The active configuration fences workers from an older replica. A
       // connection's provider/installation identity stays pinned across reloads.
       await initializePoll(ops, connection, createdGuard || guard.configuration !== configuration);

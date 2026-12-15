@@ -102,7 +102,11 @@ A `forward` decision queues a Factory card. For `dismiss` or `await_evidence`, r
 
 ### Export diagnostics
 
-The connection summary lists available collections and shows `queueIndex.mode`. New connections start in `indexed` mode. For paginated reads, pass `nextCursor` as `cursor` on the next request to the same collection. Each page returns up to 100 records.
+The connection summary lists available collections and shows `queueIndex.mode`. New connections start in `compatibility` mode so work from older replicas remains visible during rolling upgrades. An empty checkpoint from a previous version returns to compatibility mode if it has no recorded writer confirmation.
+
+After retiring replicas that do not maintain the queue indexes, POST to `…/queue-index/reconcile` with `{"writersMaintained":true}`. POST to `…/queue-index/backfill` until the response reports `complete: true`, then POST to `…/queue-index/activate` to enable indexed reads.
+
+For paginated reads, pass `nextCursor` as `cursor` on the next request to the same collection. Each page returns up to 100 records.
 
 To export all pages, run the following command from the template root. Omit `incidents` and the redirection to print the summary. For a hosted connection, use its API URL and set `OBSERVABILITY_ADMIN_COOKIE` in your shell.
 

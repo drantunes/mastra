@@ -43,8 +43,13 @@ test('Sentry commits environment-scoped pages when optional issue counts are thr
       );
     }
     if (request.url.pathname.endsWith('/production-only/')) {
-      retryDeadline = Math.ceil(Date.now() / 1000) * 1000 + 2000;
-      return json(request.response, {}, { 'Retry-After': new Date(retryDeadline).toUTCString() }, 429);
+      retryDeadline = Math.ceil(Date.now() / 1000) * 1000 + 3000;
+      return json(
+        request.response,
+        {},
+        { 'Retry-After': '1', 'X-Sentry-Rate-Limit-Reset': String(retryDeadline / 1000) },
+        429,
+      );
     }
     return json(request.response, staging);
   });

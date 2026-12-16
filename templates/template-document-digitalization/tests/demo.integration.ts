@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,7 +16,9 @@ import { registerPipelines } from '../src/config/registry.ts';
 import { LocalJsonDestination } from '../src/mastra/destinations/local-json.ts';
 import { ReductoProvider } from '../src/mastra/providers/reducto.ts';
 import { LocalFolderSource } from '../src/mastra/sources/local-folder.ts';
+import { correctValues } from '../src/mastra/workflows/review.ts';
 import { runDemo } from '../scripts/demo.ts';
+import { verifyAgreementRow } from '../scripts/live-evidence.ts';
 import { testDatabaseDrivers } from './fixtures/database.ts';
 import { expectedDuplicate, expectedExamples } from './fixtures/demo/expected.ts';
 import { createDemoProvider } from './fixtures/demo/provider.ts';
@@ -172,6 +175,8 @@ test('reviews agreements against independently cited effective dates from Reduct
       [labeled, `${labeled} and is not subject to confirmation.`, false],
       [subject, '', true],
       [first.content, subject, true],
+      [first.content, `${first.content}. private-note | ${subject}`, true],
+      [first.content, `${subject} | private-note | ${first.content}`, true],
       [original, subject, true],
       [first.content, first.content + '. Renewal is subject to confirmation.', false],
     ] as const) {
@@ -207,6 +212,30 @@ test('reviews agreements against independently cited effective dates from Reduct
       evaluateDemoRecord(pipeline, conflictingBlock).issues.map(({ code }) => code),
       ['effective_date_ambiguous'],
     );
+    for (const [path, label, date] of [
+      ['/effectiveDate', 'Effective date', original],
+      ['/signatureDate', 'Signed on', clean.values.signatureDate],
+    ] as const) {
+      const text = `${label}: ${date}`;
+      const context = selectAgreementCitationContext(
+        path === '/effectiveDate' ? '/effectiveDateOccurrences/0/passage' : path,
+        text,
+        `${text}. ${text}. private-note | ${label}: ${anotherDate}`,
+      );
+      assert.doesNotMatch(context ?? '', /private-note/);
+      const review = evaluateDemoRecord(pipeline, {
+        values: clean.values,
+        evidence: {
+          ...held.evidence,
+          '/effectiveDate': [{ page: 1, text: first.content }],
+          [path]: [{ page: 1, text, context }],
+        },
+      });
+      assert.deepEqual(
+        review.issues.map(issue => issue.code),
+        [path === '/effectiveDate' ? 'effective_date_ambiguous' : 'signature_date_ambiguous'],
+      );
+    }
   } finally {
     await server.close();
   }
@@ -405,11 +434,25 @@ test('demo_profiles_reproduce_labeled_outcomes', async t => {
     const attempt = records.get('northstar-purchase-order.pdf')?.attempt;
     assert.ok(order && attempt?.values && attempt.evidence);
     const [clamps, gaskets] = attempt.values.items as readonly JsonObject[];
+    assert.deepEqual(
+      evaluateDemoRecord(agreement, {
+        values: { ...harbor.attempt.values, agreementId: '   ', customer: '\t' },
+        evidence: harbor.attempt.evidence,
+      }).issues.map(issue => issue.path),
+      ['/agreementId', '/customer'],
+    );
     const cases = [
+      [
+        { orderId: '  ', items: [{ ...clamps, sku: '\n' }, gaskets!] },
+        [
+          ['invalid_field', '/orderId'],
+          ['invalid_field', '/items/0/sku'],
+        ],
+      ],
       [{ total: '24.924' }, [['order_total_mismatch', '/total']]],
       [{ total: '24.9250' }, [['invalid_currency_precision', '/total']]],
-      [{ totalBasis: 'including-tax' }, [['required_charge_unknown', '/total']]],
-      [{ shipping: null }, [['required_charge_unknown', '/total']]],
+      [{ totalBasis: 'including-tax' }, [['required_charge_unknown', '/tax']]],
+      [{ shipping: null }, [['required_charge_unknown', '/shipping']]],
       [
         { items: [clamps, { ...gaskets, lineTotal: '0.551' }] },
         [
@@ -418,6 +461,16 @@ test('demo_profiles_reproduce_labeled_outcomes', async t => {
         ],
       ],
     ] as const;
+    const incomplete = { ...attempt.values, totalBasis: 'including-tax', shipping: null };
+    const { issues } = evaluateDemoRecord(order, { values: incomplete, evidence: attempt.evidence });
+    const corrected = correctValues(order, incomplete, issues, [
+      { path: '/shipping', value: '0.000' },
+      { path: '/tax', value: '1.000' },
+    ]);
+    assert.ok(corrected, 'Both missing charges must be correctable in the same review');
+    assert.deepEqual(issueCodes(evaluateDemoRecord(order, { values: corrected, evidence: attempt.evidence })), [
+      'order_total_mismatch',
+    ]);
     for (const [change, expectedIssues] of cases) {
       const review = evaluateDemoRecord(order, {
         values: { ...attempt.values, ...change },
@@ -430,6 +483,24 @@ test('demo_profiles_reproduce_labeled_outcomes', async t => {
       );
     }
   });
+});
+
+test('managed evidence distinguishes automatic delivery from a correction and checks the reviewed cells', () => {
+  const source = { fileId: 'harbor', sourceRevision: 'v2' };
+  const revision = { ...source, id: 'revision', schemaVersion: 'v1' };
+  const { values } = expectedExamples['harbor-maintenance-agreement.pdf']!;
+  const fields = ['agreement_id', 'effective_date'];
+  const row = [revision.id, revision.schemaVersion, JSON.stringify(source), values.agreementId, values.effectiveDate];
+  function verify(role: 'harbor' | 'orchard' | 'correctable', version: number, count: number, cells = row) {
+    const digest = createHash('sha256').update(JSON.stringify(cells)).digest('hex');
+    verifyAgreementRow(role, revision, { version, values }, count, fields, cells, digest);
+  }
+  verify('harbor', 0, 0);
+  verify('correctable', 1, 1);
+  assert.throws(() => verify('harbor', 1, 1), /automatic_delivery/);
+  assert.throws(() => verify('orchard', 0, 1), /automatic_delivery/);
+  assert.throws(() => verify('correctable', 1, 1, row.with(4, values.signatureDate)), /reviewed_values/);
+  assert.throws(() => verify('harbor', 0, 0, row.with(3, values.customer)), /reviewed_values/);
 });
 
 test('reports_quality_from_labeled_documents', async t => {

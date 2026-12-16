@@ -68,7 +68,12 @@ export async function advanceReview(
         decision.runId === revision.runId &&
         review?.version === decision.version
       ) {
-        const transition = await assessDecision(pipeline, review, decision, attempt.evidence);
+        const history =
+          review.version > 0 && decision.action !== 'reject' ? await registry.listReviewDecisions(revisionId) : [];
+        const paths = history
+          .filter(item => !item.issueCode && item.version < review.version)
+          .flatMap(item => item.correctedPaths);
+        const transition = await assessDecision(pipeline, review, decision, attempt.evidence, paths);
         await registry.applyStagedDecision(decision, transition);
       }
     }
@@ -129,6 +134,7 @@ async function assessDecision(
   review: ReviewRecord,
   decision: StagedDecision,
   evidence: DocumentEvidence,
+  previousPaths: readonly string[],
 ): Promise<ReviewTransition> {
   if (decision.action === 'reject') return { ...review, status: 'rejected' };
   try {
@@ -137,8 +143,16 @@ async function assessDecision(
         ? correctValues(pipeline, review.values, review.issues, decision.corrections)
         : review.values;
     if (corrected) {
-      const paths = decision.action === 'correct' ? decision.corrections.map(({ path }) => path) : [];
-      const verdict = await validate(pipeline, corrected, evidence, paths);
+      const paths = new Set<string>();
+      const current = decision.action === 'correct' ? decision.corrections.map(({ path }) => path) : [];
+      for (const path of [...previousPaths, ...current]) {
+        // Replacing an object invalidates prior confirmations inside it and vice versa.
+        for (const old of paths) {
+          if (old.startsWith(path + '/') || path.startsWith(old + '/')) paths.delete(old);
+        }
+        paths.add(path);
+      }
+      const verdict = await validate(pipeline, corrected, evidence, [...paths]);
       const blocked =
         verdict.issues.some(issue => issue.severity === 'error') ||
         (verdict.issues.length > 0 && decision.action !== 'acknowledge');

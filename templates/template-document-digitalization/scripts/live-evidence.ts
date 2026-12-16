@@ -6,7 +6,8 @@ import { sortKeys } from '../src/core/json.ts';
 import { GoogleClient, readGoogleBody } from '../src/mastra/google/client.ts';
 import { GoogleDriveSource } from '../src/mastra/sources/google-drive.ts';
 import { openDatabase } from '../src/mastra/storage/database.ts';
-import { SqlDocumentRegistry } from '../src/mastra/storage/registry.ts';
+import { SqlDocumentRegistry, type RevisionIdentity } from '../src/mastra/storage/registry.ts';
+import type { ReviewRecord } from '../src/mastra/storage/review.ts';
 import { findSheetRow } from '../src/mastra/storage/sheet-rows.ts';
 import { DOCUMENT_WORKFLOW_ID, SCAN_WORKFLOW_ID } from '../src/mastra/workflows/index.ts';
 import { expectedExamples } from '../tests/fixtures/demo/expected.ts';
@@ -267,6 +268,39 @@ async function readRows(target: Target, access: ReturnType<typeof readAccess>) {
   return rows;
 }
 
+export function verifyAgreementRow(
+  role: keyof Target['specimens'],
+  revision: Pick<RevisionIdentity, 'schemaVersion' | 'fileId' | 'sourceRevision'> & { id: string },
+  review: Pick<ReviewRecord, 'version' | 'values'> | undefined,
+  decisionCount: number,
+  fields: readonly string[],
+  row: readonly unknown[],
+  valuesSha256: string,
+) {
+  requireCheck(
+    createHash('sha256').update(JSON.stringify(row)).digest('hex') === valuesSha256,
+    'confirmed_literal_sheet_row_not_observed',
+  );
+  if (role === 'harbor' || role === 'orchard') {
+    requireCheck(review?.version === 0 && decisionCount === 0, 'automatic_delivery_not_observed');
+  }
+  const agreement = fields.indexOf('agreement_id');
+  const date = fields.indexOf('effective_date');
+  requireCheck(
+    review &&
+      agreement >= 0 &&
+      date >= 0 &&
+      row[0] === revision.id &&
+      row[1] === revision.schemaVersion &&
+      row[2] === JSON.stringify({ fileId: revision.fileId, sourceRevision: revision.sourceRevision }) &&
+      typeof review.values.agreementId === 'string' &&
+      typeof review.values.effectiveDate === 'string' &&
+      row[3 + agreement] === review.values.agreementId &&
+      row[3 + date] === review.values.effectiveDate,
+    'sheet_reviewed_values_mismatch',
+  );
+}
+
 export async function readLiveEvidence(family: Backend, target: Target, stage: Phase, secret: string) {
   const access = readAccess(family);
   const database = openDatabase(access.env);
@@ -384,11 +418,17 @@ export async function readLiveEvidence(family: Backend, target: Target, stage: P
             reservation.rowNumber > 1 &&
             receipt?.status === 'confirmed' &&
             receipt.destinationReference ===
-              `https://docs.google.com/spreadsheets/d/${target.spreadsheetId}/edit#gid=${target.sheetId}&range=A${reservation.rowNumber}` &&
-            createHash('sha256')
-              .update(JSON.stringify(rows[reservation.rowNumber - 1]))
-              .digest('hex') === reservation.valuesSha256,
+              `https://docs.google.com/spreadsheets/d/${target.spreadsheetId}/edit#gid=${target.sheetId}&range=A${reservation.rowNumber}`,
           'confirmed_literal_sheet_row_not_observed',
+        );
+        verifyAgreementRow(
+          role,
+          revision,
+          review,
+          decisions.length,
+          target.fields,
+          rows[reservation.rowNumber - 1]!,
+          reservation.valuesSha256,
         );
       } else {
         requireCheck(!receipt && !reservation && rowIndices.length === 0, 'unexpected_destination_effect');
@@ -480,6 +520,7 @@ export async function readLiveEvidence(family: Backend, target: Target, stage: P
       return {
         revision,
         attempt,
+        initialReview: revision.status === 'review' || decisions.length > 0,
         observed: observation.parse({
           revisionId: revision.id,
           runId: revision.runId,
@@ -528,9 +569,21 @@ export async function readLiveEvidence(family: Backend, target: Target, stage: P
     const quality =
       orchard &&
       evaluateLabeledDocuments([
-        { label: expectedExamples[labeledSpecimens.harbor[0]], attempt: harbor.attempt!, initialReview: false },
-        { label: expectedExamples[labeledSpecimens.orchard[0]], attempt: orchard.attempt!, initialReview: false },
-        { label: expectedExamples[labeledSpecimens.summit[0]], attempt: summit.attempt!, initialReview: true },
+        {
+          label: expectedExamples[labeledSpecimens.harbor[0]],
+          attempt: harbor.attempt!,
+          initialReview: harbor.initialReview,
+        },
+        {
+          label: expectedExamples[labeledSpecimens.orchard[0]],
+          attempt: orchard.attempt!,
+          initialReview: orchard.initialReview,
+        },
+        {
+          label: expectedExamples[labeledSpecimens.summit[0]],
+          attempt: summit.attempt!,
+          initialReview: summit.initialReview,
+        },
       ]);
     return { snapshot, quality };
   } finally {

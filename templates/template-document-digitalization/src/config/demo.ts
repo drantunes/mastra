@@ -17,7 +17,7 @@ import type {
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const calendarDate = z.iso.date();
 const decimal = z.string().regex(/^\d+(?:\.\d+)?$/);
-const nonempty = z.string().min(1);
+const nonempty = z.string().regex(/^\s*\S[\s\S]*$/);
 const orderCurrency = { code: 'KWD', fractionDigits: 3 } as const;
 const effectiveDateCitation = /\b(?:effective\s+date|commencement)(?:\s*:\s*|\s+(?:is\s+)?)(\d{4}-\d{2}-\d{2})\b/gi;
 const signatureDateCitation = /\b(?:signed\s+on|executed)(?:\s*:\s*|\s+)(\d{4}-\d{2}-\d{2})\b/gi;
@@ -264,10 +264,21 @@ export function selectAgreementCitationContext(path: string, text: string, paren
 function anchoredDateMatches(passage: string, block: string, labeledDate: RegExp) {
   if (!passage) return undefined;
   const start = block.indexOf(passage);
-  if (start === -1 || block.indexOf(passage, start + 1) !== -1) return undefined;
+  if (start === -1) return undefined;
 
   const end = start + passage.length;
   const matches = Array.from(block.matchAll(labeledDate));
+  if (block.indexOf(passage, start + 1) !== -1) {
+    // A repeated bare date can belong to another role. A repeated labeled passage
+    // still establishes its role, including a condition attached to just one copy.
+    const direct = passage.matchAll(labeledDate).next().value;
+    if (!direct) return undefined;
+    const copies = matches.filter(
+      match => match.index >= direct.index && block.startsWith(passage, match.index - direct.index),
+    );
+    const anchor = copies.find(match => confirmationRange(block, match)) ?? copies[0];
+    return anchor ? { start: anchor.index - direct.index, anchor, matches } : undefined;
+  }
   const anchor = matches.find(match => {
     const dateEnd = match.index + match[0].length;
     return dateEnd - match[1].length >= start && dateEnd <= end;
@@ -387,9 +398,9 @@ const orderValidator: DocumentValidator = {
     const total = minorUnits(order.total, '/total');
     const includesTax = order.totalBasis === 'including-tax';
     const totalPaths = ['/subtotal', '/shipping', ...(includesTax ? ['/tax'] : []), '/totalBasis', '/total'];
-    if (order.shipping === null || (includesTax && order.tax === null)) {
-      issues.push(blocker('required_charge_unknown', '/total', totalPaths));
-    } else if (subtotal !== undefined && shipping !== undefined && total !== undefined) {
+    if (order.shipping === null) issues.push(blocker('required_charge_unknown', '/shipping', totalPaths));
+    if (includesTax && order.tax === null) issues.push(blocker('required_charge_unknown', '/tax', totalPaths));
+    if (subtotal !== undefined && shipping !== undefined && total !== undefined) {
       const includedTax = includesTax ? tax : 0n;
       if (includedTax !== undefined && subtotal + shipping + includedTax !== total) {
         issues.push(blocker('order_total_mismatch', '/total', totalPaths));

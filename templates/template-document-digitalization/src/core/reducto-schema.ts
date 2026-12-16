@@ -50,7 +50,8 @@ const unsupportedEnumSiblings = [
 export function checkReductoExtractionSchema(schema: JsonObject): readonly string[] {
   const problems: string[] = [];
 
-  function checkNode(node: unknown, path: string, ancestors: Set<unknown>): void {
+  // Report unsupported syntax everywhere, but propagate an empty range only if the field is unavoidable.
+  function checkNode(node: unknown, path: string, ancestors: Set<unknown>): string | undefined {
     if (ancestors.has(node)) {
       problems.push(`${path} contains a schema cycle`);
       return;
@@ -106,21 +107,43 @@ export function checkReductoExtractionSchema(schema: JsonObject): readonly strin
     checkEnumValues(result.data, types, fullPattern, path, problems);
 
     const nested = new Set(ancestors).add(node);
+    let impossiblePath = emptyNumericRange(result.data, types) ? path : undefined;
     for (const [field, child] of Object.entries(properties ?? {})) {
-      checkNode(child, `${path}/properties/${pointerSegment(field)}`, nested);
+      const childPath = checkNode(child, `${path}/properties/${pointerSegment(field)}`, nested);
+      if (types.length === 1 && types[0] === 'object' && required?.includes(field)) impossiblePath ??= childPath;
     }
     for (const field of required ?? []) {
       if (!properties || !Object.hasOwn(properties, field)) {
         problems.push(`${path}/required references an undeclared field "${field}"`);
       }
     }
-    if (items !== undefined) checkNode(items, `${path}/items`, nested);
-    anyOf?.forEach((child, index) => checkNode(child, `${path}/anyOf/${index}`, nested));
-    oneOf?.forEach((child, index) => checkNode(child, `${path}/oneOf/${index}`, nested));
+    if (items !== undefined) {
+      const itemPath = checkNode(items, `${path}/items`, nested);
+      if (types.length === 1 && types[0] === 'array' && minItems) impossiblePath ??= itemPath;
+    }
+    for (const [keyword, branches] of Object.entries({ anyOf, oneOf })) {
+      if (!branches) continue;
+      const impossible = branches.map((child, index) => checkNode(child, `${path}/${keyword}/${index}`, nested));
+      if (impossible.every(Boolean)) impossiblePath ??= path;
+    }
+    return impossiblePath;
   }
 
-  checkNode(schema, '#', new Set());
+  const impossible = checkNode(schema, '#', new Set());
+  if (impossible) problems.push(`${impossible} has no value satisfying its numeric bounds`);
   return problems;
+}
+
+function emptyNumericRange(schema: SchemaFields, types: readonly FieldType[]) {
+  if (!types.length || types.some(type => type !== 'number' && type !== 'integer')) return false;
+  const { minimum = -Infinity, maximum = Infinity, exclusiveMinimum = -Infinity, exclusiveMaximum = Infinity } = schema;
+  const lower = Math.max(minimum, exclusiveMinimum);
+  const upper = Math.min(maximum, exclusiveMaximum);
+  if (lower > upper || (lower === upper && (lower === exclusiveMinimum || upper === exclusiveMaximum))) return true;
+  if (types.includes('number')) return false;
+  const first = lower === exclusiveMinimum ? Math.floor(lower) + 1 : Math.ceil(lower);
+  const last = upper === exclusiveMaximum ? Math.ceil(upper) - 1 : Math.floor(upper);
+  return first > last;
 }
 
 function checkEnumValues(

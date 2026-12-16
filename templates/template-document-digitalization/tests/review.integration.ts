@@ -314,6 +314,37 @@ journey('hard_constraint_survives_acknowledgement', async ({ app, revision, requ
   await noExport(app, revision, exportRoot);
 });
 
+journey(
+  'acknowledging a warning preserves an earlier authorized date correction',
+  async ({ app, revision, request, reviewPath, exportRoot }) => {
+    const response = await request(reviewPath + '/decision', {
+      body: { ...decision(revision, 'correct'), corrections: [{ path: '/effectiveDate', value: citedDate }] },
+    });
+    assert.equal(response.status, 202);
+    await until(async () => (await app.registry.getReview(revision.id))?.version === 1 || undefined, 'date correction');
+    await waitForState(app, revision, 'review', 'suspended');
+    assert.deepEqual(
+      (await app.registry.getReview(revision.id))?.issues.map(issue => issue.severity),
+      ['warning'],
+    );
+    await noExport(app, revision, exportRoot);
+    const accepted = await request(reviewPath + '/decision', { body: decision(revision, 'acknowledge', 1) });
+    assert.equal(accepted.status, 202);
+    await waitForState(app, revision, 'completed', 'success');
+    assert.equal((await app.registry.getReview(revision.id))?.version, 2);
+    assert.equal(
+      JSON.parse(await readFile(join(exportRoot, revision.id, 'document.json'), 'utf8')).values.effectiveDate,
+      citedDate,
+    );
+  },
+  {
+    id: 'agreement-with-warning',
+    validate(record) {
+      return [...validation.validate(record), { severity: 'warning', code: 'check_ticket', path: '/ticket' }];
+    },
+  },
+);
+
 journey('rejects_once_without_export', async ({ app, revision, request, reviewPath, exportRoot }) => {
   const attempts = await Promise.all(
     [mayaToken, theoToken].map(token =>

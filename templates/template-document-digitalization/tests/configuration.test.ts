@@ -120,6 +120,37 @@ test('Reducto identifies enum conflicts and unsupported combinations by keyword'
   }
 });
 
+test('Reducto rejects impossible numeric ranges but accepts attainable endpoints and alternatives', () => {
+  for (const reading of [
+    z.number().min(10).max(5),
+    z.number().gt(1).max(1),
+    z.int().gt(0).lt(1),
+    z.int().min(-1.8).max(-1.2),
+    z.int().min(0.5).max(0.5),
+    z.union([z.int().gt(0).lt(1), z.number().min(3).lt(3)]),
+    z.object({ count: z.int().gt(0).lt(1) }),
+    z.array(z.int().gt(0).lt(1)).min(1),
+  ]) {
+    assert.throws(() => registerWith({ schema: z.object({ reading }) }), /#\/properties\/reading.*numeric/);
+  }
+  for (const reading of [
+    z.number().min(1).max(1),
+    z.int().gt(-2).lt(0),
+    z.int().gt(0).lt(1).nullable(),
+    z.object({ count: z.int().gt(0).lt(1) }).nullable(),
+    z.object({ count: z.int().gt(0).lt(1).optional() }),
+    z.array(z.int().gt(0).lt(1)),
+  ]) {
+    registerWith({ schema: z.object({ reading }) });
+  }
+  registerWith({
+    extractionSchema: {
+      type: 'object',
+      properties: { reading: { type: ['integer', 'null'], minimum: 5, maximum: 4 } },
+    },
+  });
+});
+
 test('Reducto rejects duplicate declarations and inconsistent size bounds', () => {
   const fields: readonly [JsonObject, string][] = [
     [{ type: ['string', 'string'] }, 'type must list unique types'],

@@ -87,7 +87,7 @@ export interface DocumentValidator {
   validate(record: {
     readonly values: JsonObject;
     readonly evidence: DocumentEvidence;
-    /** Fields explicitly submitted in the current authorized correction. */
+    /** Fields with an authorized correction that has not been superseded. */
     readonly correctedPaths?: readonly string[];
   }): readonly ValidationIssue[];
 }

@@ -3,11 +3,13 @@ import { fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeServer } from '@mastra/deployer/server';
+import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { z } from 'zod';
 import type { DocumentValidator, JsonObject } from '../src/core/contracts.ts';
 import { LocalJsonDestination } from '../src/mastra/destinations/local-json.ts';
@@ -52,7 +54,10 @@ const validation: DocumentValidator = {
 
 type Intake = Awaited<ReturnType<typeof openIntake>>;
 type Capture = ReturnType<typeof recordDiagnostics>;
-type Request = (path: string, options?: { token?: string | null; body?: object; method?: string }) => Promise<Response>;
+type Request = (
+  path: string,
+  options?: { token?: string | null; body?: object; method?: string; headers?: Record<string, string> },
+) => Promise<Response>;
 
 function journey(
   name: string,
@@ -63,13 +68,19 @@ function journey(
     reviewPath: string;
     exportRoot: string;
     diagnostics: Capture;
+    deniedTokens: string[];
     provider: Awaited<ReturnType<typeof startReducto>>;
   }) => Promise<void>,
   validator = validation,
   recoverKnownJob = false,
+  configureAuth?: (
+    context: TestContext,
+    driver: 'local' | 'postgres',
+  ) => Promise<{ env: NodeJS.ProcessEnv; token: string; deniedTokens: string[] }>,
 ) {
   test(name, async t => {
-    await testDatabaseDrivers(t, async (directory, env) => {
+    await testDatabaseDrivers(t, async (directory, env, driver, context) => {
+      const auth = await configureAuth?.(context, driver);
       const root = join(directory, 'input');
       const exportRoot = join(directory, 'exports');
       await mkdir(root);
@@ -108,25 +119,32 @@ function journey(
           configureServer: runtime => ({
             ...createDocumentServer({
               ...runtime,
-              env: { DOCUMENT_OPERATOR_TOKENS: JSON.stringify({ maya: mayaToken, theo: theoToken }) },
+              env: auth?.env ?? { DOCUMENT_OPERATOR_TOKENS: JSON.stringify({ maya: mayaToken, theo: theoToken }) },
             }),
             port: 0,
             handleShutdownSignals: false,
           }),
         });
         try {
-          const server = await createNodeServer(app.mastra, { isDev: true, tools: {} });
+          const server = await createNodeServer(app.mastra, { isDev: !auth, tools: {} });
           try {
             if (!server.listening) await once(server, 'listening');
             const address = server.address();
             assert.ok(address && typeof address === 'object');
             const baseURL = `http://127.0.0.1:${address.port}`;
-            const request: Request = (path, { token = mayaToken, body, method = body ? 'POST' : 'GET' } = {}) => {
-              const headers = new Headers();
+            const request: Request = (
+              path,
+              { token = auth?.token ?? mayaToken, body, method = body ? 'POST' : 'GET', headers: extra } = {},
+            ) => {
+              const headers = new Headers(extra);
               if (token) headers.set('Authorization', `Bearer ${token}`);
               if (body) headers.set('Content-Type', 'application/json');
               return fetch(new URL(path, baseURL), { method, headers, body: body && JSON.stringify(body) });
             };
+            if (auth && !auth.env.MASTRA_ENVIRONMENT_ID) {
+              // The identity provider is unavailable on the first key request.
+              assert.equal((await request('/document-scans', { method: 'POST' })).status, 401);
+            }
             assert.equal((await request('/document-scans', { method: 'POST' })).status, 202);
             let held: RevisionClaim | undefined;
             if (recoverKnownJob) {
@@ -166,6 +184,7 @@ function journey(
               reviewPath: `/document-reviews/${revision.id}`,
               exportRoot,
               diagnostics,
+              deniedTokens: auth?.deniedTokens ?? [],
               provider,
             });
           } finally {
@@ -802,5 +821,201 @@ journey(
       }
       return [{ code: 'ticket_review', severity: 'error', path: '/ticket' }];
     },
+  },
+);
+
+journey(
+  'production operators need a signed access token and project membership',
+  async ({ app, revision, request, reviewPath, deniedTokens }) => {
+    const path = reviewPath + '/decision';
+    const body = decision(revision, 'reject');
+    for (const token of [null, mayaToken, ...deniedTokens]) {
+      assert.equal((await request(reviewPath, { token })).status, 401);
+      assert.equal((await request(path, { token, body })).status, 401);
+      assert.equal((await request('/document-scans', { token, method: 'POST' })).status, 401);
+    }
+    assert.equal((await request(reviewPath)).status, 200);
+    assert.equal((await request('/api/workflows/extract-document/runs')).status, 200);
+    assert.equal((await request('/api/workflows/extract-document/resume', { body: {} })).status, 403);
+    assert.equal((await request(path, { body })).status, 202);
+    await waitForState(app, revision, 'rejected', 'success');
+    assert.deepEqual(
+      (await app.registry.listReviewDecisions(revision.id)).map(d => d.operatorId),
+      ['reviewer-1'],
+    );
+  },
+  validation,
+  false,
+  async (context, driver) => {
+    const alg = driver === 'local' ? 'ES256' : 'RS256';
+    const issuer = 'https://identity.example.org/';
+    const audience = 'documents-api';
+    const jwksUrl = issuer + 'keys';
+    const subject = 'provider|user-42';
+    const { publicKey, privateKey } = await generateKeyPair(alg);
+    const jwks = { keys: [{ ...(await exportJWK(publicKey)), kid: 'primary', alg }] };
+    let available = false;
+    const keys = createServer((_req, res) => {
+      if (!available) {
+        available = true;
+        res.writeHead(503).end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(jwks));
+    });
+    keys.listen(0, '127.0.0.1');
+    await once(keys, 'listening');
+    context.after(() => {
+      keys.close();
+      keys.closeAllConnections();
+    });
+    const address = keys.address();
+    assert.ok(address && typeof address === 'object');
+    const send = globalThis.fetch;
+    context.mock.method(globalThis, 'fetch', ((input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      if (url.href === jwksUrl) return send(`http://127.0.0.1:${address.port}/keys`, init);
+      assert.equal(url.hostname, '127.0.0.1');
+      return send(input, init);
+    }) satisfies typeof fetch);
+    const now = Math.floor(Date.now() / 1000);
+    const issue = (claims: object, key = privateKey, typ = 'at+jwt') =>
+      new SignJWT({
+        iss: issuer,
+        aud: audience,
+        sub: subject,
+        exp: now + 3600,
+        ...claims,
+      })
+        .setProtectedHeader({ alg, kid: 'primary', typ })
+        .sign(key);
+    return {
+      env: {
+        NODE_ENV: 'production',
+        MASTRA_HOST: '127.0.0.1',
+        DOCUMENT_OPERATOR_TOKENS: JSON.stringify({ maya: mayaToken }),
+        DOCUMENT_OPERATOR_AUTH: JSON.stringify({ issuer, audience, jwksUrl, operators: { 'reviewer-1': subject } }),
+      },
+      token: await issue({}),
+      deniedTokens: await Promise.all([
+        issue({ sub: 'someone-else' }),
+        issue({ iss: 'https://other.example.org/' }),
+        issue({ aud: 'other-api' }),
+        issue({ exp: now - 60 }),
+        issue({ exp: undefined }),
+        issue({ nbf: now + 3600 }),
+        issue({ token_use: 'id' }),
+        issue({}, privateKey, 'id_token'),
+        issue({}, (await generateKeyPair(alg)).privateKey),
+      ]),
+    };
+  },
+);
+
+journey(
+  'Mastra Platform authenticates organization sessions and personal tokens with role and key restrictions',
+  async ({ app, request, revision, reviewPath, deniedTokens }) => {
+    const path = reviewPath + '/decision';
+    const body = decision(revision, 'reject');
+    const login = await request('/api/auth/sso/login', { token: null });
+    assert.equal(login.status, 200);
+    assert.equal(new URL((await login.json()).url).searchParams.get('organization_id'), 'org_documents');
+    for (const token of [null, mayaToken, ...deniedTokens]) {
+      assert.equal((await request(reviewPath, { token })).status, 401);
+      assert.equal((await request('/document-scans', { token, method: 'POST' })).status, 401);
+      assert.equal((await request(path, { token, body })).status, 401);
+    }
+    for (const token of ['sk_viewer', 'sk_member', 'sk_readonly']) {
+      assert.equal((await request(reviewPath, { token })).status, 200);
+      assert.equal((await request(path, { token, body })).status, 403);
+      if (token !== 'sk_member')
+        assert.equal((await request('/document-scans', { token, method: 'POST' })).status, 403);
+    }
+    assert.equal((await request(reviewPath, { token: 'sk_empty' })).status, 403);
+    assert.equal((await request('/api/workflows/extract-document/runs', { token: 'sk_empty' })).status, 403);
+    assert.equal((await request('/api/workflows/extract-document/runs', { token: 'sk_readonly' })).status, 200);
+    assert.equal((await request('/api/workflows/extract-document/runs')).status, 200);
+    assert.equal(
+      (await request('/api/workflows/extract-document/resume', { token: 'sk_admin', body: {} })).status,
+      403,
+    );
+    const cookie = '__Host-wos-session=admin-session';
+    const session = { token: null, headers: { cookie } };
+    assert.equal((await request(reviewPath, session)).status, 200);
+    assert.equal((await request('/api/auth/me', session)).status, 200);
+    assert.equal(
+      (await request(path, { token: null, headers: { cookie, 'sec-fetch-site': 'cross-site' }, body })).status,
+      403,
+    );
+    assert.equal(
+      (await request(path, { token: null, headers: { cookie, 'sec-fetch-site': 'same-origin' }, body })).status,
+      202,
+    );
+    await waitForState(app, revision, 'rejected', 'success');
+    assert.deepEqual(
+      (await app.registry.listReviewDecisions(revision.id)).map(d => d.operatorId),
+      ['user_platform_admin'],
+    );
+  },
+  validation,
+  false,
+  async context => {
+    const organizationId = 'org_documents';
+    const projectId = 'project_documents';
+    const verifier = createServer((req, res) => {
+      const reply = (data: object) =>
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(data));
+      const member = {
+        organizationId,
+        memberOrgIds: [organizationId],
+        user: { id: 'user_platform_admin' },
+        role: 'admin',
+      };
+      if (req.url === '/auth/me' && req.headers.cookie === 'wos-session=admin-session') return reply(member);
+      if (req.url === '/auth/verify' && req.headers['x-organization-id'] === organizationId) {
+        const key = req.headers.authorization?.slice(7);
+        if (key === 'sk_outside') return reply({ ...member, memberOrgIds: ['another-org'] });
+        if (key === 'sk_other_org') return reply({ ...member, organizationId: 'another-org' });
+        if (key === 'sk_unknown') return reply({ ...member, role: 'unknown' });
+        if (key === 'sk_member' || key === 'sk_viewer' || key === 'sk_admin')
+          return reply({ ...member, user: { id: key.slice(3) + '-id' }, role: key.slice(3) });
+        if (key === 'sk_other_project' || key === 'sk_empty' || key === 'sk_readonly') {
+          const projects = [key === 'sk_other_project' ? 'other' : projectId];
+          const permissions = key === 'sk_empty' ? [] : ['workflows:read'];
+          return reply({ ...member, apiKey: { id: 'key', scope: { projects, permissions } } });
+        }
+      }
+      res.writeHead(401).end();
+    });
+    verifier.listen(0, '127.0.0.1');
+    await once(verifier, 'listening');
+    context.after(() => {
+      verifier.close();
+      verifier.closeAllConnections();
+    });
+    const address = verifier.address();
+    assert.ok(address && typeof address === 'object');
+    const send = globalThis.fetch;
+    context.mock.method(globalThis, 'fetch', ((input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      if (url.origin === 'https://platform.mastra.ai')
+        return send(`http://127.0.0.1:${address.port}${url.pathname.slice(3)}`, init);
+      assert.equal(url.hostname, '127.0.0.1');
+      return send(input, init);
+    }) satisfies typeof fetch);
+    return {
+      env: {
+        NODE_ENV: 'production',
+        MASTRA_HOST: '127.0.0.1',
+        MASTRA_ENVIRONMENT_ID: 'production',
+        MASTRA_ORGANIZATION_ID: organizationId,
+        MASTRA_PROJECT_ID: projectId,
+        MASTRA_PLATFORM_STUDIO_AUTH: 'disabled',
+        DOCUMENT_OPERATOR_AUTH: 'ignored-on-platform',
+        DOCUMENT_OPERATOR_TOKENS: JSON.stringify({ maya: mayaToken }),
+      },
+      token: 'sk_member',
+      deniedTokens: ['sk_outside', 'sk_other_org', 'sk_unknown', 'sk_other_project'],
+    };
   },
 );

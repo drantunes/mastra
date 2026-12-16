@@ -6,8 +6,10 @@ import {
   type MiddlewareHandler,
   type ServerConfigInput,
 } from '@mastra/core/server';
+import { isStudioClientTypeHeader, MASTRA_CLIENT_TYPE_HEADER } from '@mastra/server/server-adapter';
 import { z } from 'zod';
-import { trustedOperator, type TrustedOperatorResolver } from '../config/operators.ts';
+import { PlatformOperators } from '../config/platform-operators.ts';
+import { bearerToken, configuredOperators, operatorId, type TrustedOperatorResolver } from '../config/operators.ts';
 import type { ResolvedPipeline } from '../core/contracts.ts';
 import { isMastraPlatform, type DatabaseResources } from './storage/database.ts';
 import type { DocumentRegistry } from './storage/registry.ts';
@@ -16,7 +18,6 @@ import { reconcileReview } from './workflows/discover-documents.ts';
 import { canReconcileReview, matchesPipeline, nativeState } from './workflows/extract-document.ts';
 import { correctValues } from './workflows/review.ts';
 
-const operatorId = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._:@-]{0,127}$/);
 const tokenFormat = /^[A-Za-z0-9._~-]{32,512}$/;
 const localHosts = new Set(['127.0.0.1', '::1']);
 const deployments = [
@@ -33,7 +34,6 @@ const deployments = [
   'WEBSITE_INSTANCE_ID',
   'CF_PAGES',
 ];
-const credentials = /^Bearer ([A-Za-z0-9._~+\/=-]{1,4096})$/i;
 
 const binding = {
   runId: z.uuid(),
@@ -58,7 +58,7 @@ export function createDocumentServer({
   storage,
   workflows,
   env = process.env,
-  hostedIdentity = trustedOperator,
+  hostedIdentity,
 }: {
   pipelines: ReadonlyMap<string, ResolvedPipeline>;
   registry: DocumentRegistry;
@@ -67,23 +67,29 @@ export function createDocumentServer({
   env?: NodeJS.ProcessEnv;
   hostedIdentity?: TrustedOperatorResolver;
 }): ServerConfigInput {
+  const platform = isMastraPlatform(env) ? new PlatformOperators(env) : undefined;
   const hosted =
-    isMastraPlatform(env) ||
+    Boolean(platform) ||
     deployments.some(key => Boolean(env[key])) ||
     (env.NODE_ENV === 'production' && env.MASTRA_DEV !== 'true' && env.DOCUMENT_AUTH_MODE !== 'local');
   const configuredHost = env.MASTRA_HOST || env.HOST;
   const host = configuredHost === 'localhost' ? '127.0.0.1' : configuredHost || (hosted ? undefined : '127.0.0.1');
-  const resolveOperator =
-    hosted || !localHosts.has(host ?? '') ? hostedIdentity : localOperators(env.DOCUMENT_OPERATOR_TOKENS);
+  const resolveOperator = platform
+    ? undefined
+    : (hostedIdentity ??
+      configuredOperators(env.DOCUMENT_OPERATOR_AUTH) ??
+      (!hosted && localHosts.has(host ?? '') ? localOperators(env.DOCUMENT_OPERATOR_TOKENS) : undefined));
 
   const requests = new WeakMap<Request, ReturnType<TrustedOperatorResolver>>();
   function authenticate(request: Request) {
+    if (platform) return platform.authenticateToken('', request);
     let resolved = requests.get(request);
     if (!resolved) {
       resolved = (async () => {
-        if (!credentials.test(request.headers.get('Authorization') ?? '') || !resolveOperator) return null;
+        const token = bearerToken(request);
+        if (!token || !resolveOperator) return null;
         try {
-          const candidate = await resolveOperator(request);
+          const candidate = await resolveOperator(request, token);
           const parsed = operatorId.safeParse(candidate?.id);
           return parsed.success ? { id: parsed.data } : null;
         } catch {
@@ -109,6 +115,13 @@ export function createDocumentServer({
 
   const middleware: MiddlewareHandler = async (c, next) => {
     const { pathname } = new URL(c.req.url);
+    if (platform) {
+      // An injected Studio provider would take precedence over the document policy.
+      if (isStudioClientTypeHeader(c.req.header(MASTRA_CLIENT_TYPE_HEADER)) && c.get('mastra').getStudio()?.auth) {
+        return c.json({ error: 'Set MASTRA_PLATFORM_STUDIO_AUTH=disabled to use the template sign-in.' }, 403);
+      }
+      if (isPlatformAuthRoute(pathname, c.req.method)) return next();
+    }
     if (pathname === '/api' || pathname.startsWith('/api/') || pathname === '/__restart-active-workflow-runs') {
       if (!(await authenticate(c.req.raw))) return c.json({ error: 'operator_required' }, 401);
       if (!['GET', 'HEAD'].includes(c.req.method)) return c.json({ error: 'document_route_required' }, 403);
@@ -119,7 +132,9 @@ export function createDocumentServer({
   const getReview = registerApiRoute('/document-reviews/:revisionId', {
     method: 'GET',
     async handler(c) {
-      if (!(await authenticate(c.req.raw))) return c.json({ error: 'operator_required' }, 401);
+      const operator = await authenticate(c.req.raw);
+      if (!operator) return c.json({ error: 'operator_required' }, 401);
+      if (platform && !platform.permits(operator, 'read', c.req.raw)) return c.json({ error: 'forbidden' }, 403);
       const revisionId = z.uuid().safeParse(c.req.param('revisionId'));
       if (!revisionId.success) return c.json({ error: 'revision_not_found' }, 404);
       try {
@@ -153,6 +168,7 @@ export function createDocumentServer({
     async handler(c) {
       const operator = await authenticate(c.req.raw);
       if (!operator) return c.json({ error: 'operator_required' }, 401);
+      if (platform && !platform.permits(operator, 'review', c.req.raw)) return c.json({ error: 'forbidden' }, 403);
       const revisionId = z.uuid().safeParse(c.req.param('revisionId'));
       if (!revisionId.success) return c.json({ error: 'revision_not_found' }, 404);
 
@@ -200,7 +216,9 @@ export function createDocumentServer({
   const scan = registerApiRoute('/document-scans', {
     method: 'POST',
     async handler(c) {
-      if (!(await authenticate(c.req.raw))) return c.json({ error: 'operator_required' }, 401);
+      const operator = await authenticate(c.req.raw);
+      if (!operator) return c.json({ error: 'operator_required' }, 401);
+      if (platform && !platform.permits(operator, 'scan', c.req.raw)) return c.json({ error: 'forbidden' }, 403);
       try {
         const run = await workflows[SCAN_WORKFLOW_ID].createRun();
         await run.startAsync({ inputData: {} });
@@ -213,12 +231,18 @@ export function createDocumentServer({
 
   return {
     host,
-    auth,
+    auth: platform ?? auth,
     middleware,
     apiRoutes: [getReview, decide, scan],
     mcp: { enabled: false },
     build: { apiReqLogs: false },
   };
+}
+
+function isPlatformAuthRoute(path: string, method: string) {
+  if (method === 'GET')
+    return ['/api/auth/capabilities', '/api/auth/me', '/api/auth/sso/login', '/api/auth/sso/callback'].includes(path);
+  return method === 'POST' && ['/api/auth/logout', '/api/auth/refresh'].includes(path);
 }
 
 function localOperators(configuration: string | undefined): TrustedOperatorResolver {
@@ -240,9 +264,8 @@ function localOperators(configuration: string | undefined): TrustedOperatorResol
       );
     }
   }
-  return async request => {
-    const token = credentials.exec(request.headers.get('Authorization') ?? '')?.[1];
-    if (!token || !tokenFormat.test(token)) return null;
+  return async (_request, token) => {
+    if (!tokenFormat.test(token)) return null;
     const digest = sha256(token);
     let operator: { id: string } | null = null;
     for (const user of users) {

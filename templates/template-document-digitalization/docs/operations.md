@@ -1,0 +1,106 @@
+# Operate a document pipeline
+
+After [deployment](deployment.md), scans run every five minutes by default.
+
+## Authenticate requests
+
+For the commands below, set `SERVER_URL` to your server's HTTPS origin without a trailing slash. Set `OPERATOR_TOKEN` to your own token without the `Bearer` prefix.
+
+- **Mastra Platform**. Create a [Mastra access token](https://mastra.ai/docs/mastra-platform/access-tokens) under **Organization settings → API Keys**. In a browser, you can use your signed-in Studio session for requests from the same origin. Send POST requests with `Content-Type: application/json`.
+- **Self-hosted servers**. Obtain a JWT access token for the document API from your configured identity provider.
+
+Review history records the authenticated operator. Keep tokens private and out of logs. Never share a token or use the deployment's Google connection credentials for reviews.
+
+If you receive `401`, check the token and [operator configuration](deployment.md#authorize-operators). On Mastra Platform, verify organization membership and project access. On your own server, check the issuer, audience, subject mapping, and access to the signing keys. For `403`, check your role, key permissions, and the request origin for browser sessions.
+
+## Start a scan
+
+Run a scan on demand when you need to process new files before the next scheduled scan.
+
+```sh
+curl -fsS -X POST "$SERVER_URL/document-scans" \
+  -H "Authorization: Bearer $OPERATOR_TOKEN"
+```
+
+A `202` response includes the scan's `runId`. Set `SCAN_RUN_ID` to that value, then check the scan and list individual document runs.
+
+```sh
+curl -fsS "$SERVER_URL/api/workflows/discover-documents/runs/$SCAN_RUN_ID" \
+  -H "Authorization: Bearer $OPERATOR_TOKEN"
+
+curl -fsS "$SERVER_URL/api/workflows/extract-document/runs" \
+  -H "Authorization: Bearer $OPERATOR_TOKEN"
+```
+
+| Scan result | Meaning                                                                        |
+| ----------- | ------------------------------------------------------------------------------ |
+| `scanned`   | File revisions listed by the sources                                           |
+| `queued`    | New or recovered document runs dispatched for processing                       |
+| `skipped`   | Revisions already claimed or deferred because the pipeline is at capacity      |
+| `failed`    | Discovery or recovery failures. Check `issues` for source errors when present. |
+
+A completed scan can still have documents awaiting extraction, review, or delivery. Check the individual `extract-document` runs for their outcomes. A `duplicate` links to identical content in the same pipeline and schema version. It produces no additional export.
+
+## Review a document
+
+For a run suspended with `review_required`, set `REVISION_ID` to the document's `revisionId`. Retrieve its values, citations, and decision history.
+
+```sh
+curl -fsS "$SERVER_URL/document-reviews/$REVISION_ID" \
+  -H "Authorization: Bearer $OPERATOR_TOKEN"
+```
+
+Compare `review.issues` and `review.values` with `original.values` and `original.evidence`. Save your decision in a private `decision.json` file. Use the response's `runId` and `review.version` for `runId` and `reviewVersion`. The scan ID belongs to a different workflow.
+
+```json
+{
+  "runId": "35c8ba94-5879-4dd7-8771-a35e83227246",
+  "reviewVersion": 0,
+  "action": "correct",
+  "corrections": [{ "path": "/ticketNumber", "value": "MW-4186" }]
+}
+```
+
+- Use `correct` for fields flagged in the current review or allowed by the document type's `reviewablePaths`. Each path is a JSON Pointer.
+- Use `acknowledge` to accept warnings. Validation errors still block delivery.
+- Use `reject` to close the review without exporting the record.
+
+Omit `corrections` for `acknowledge` and `reject`. Submit the decision with the same operator credentials.
+
+```sh
+curl -sS -i "$SERVER_URL/document-reviews/$REVISION_ID/decision" \
+  -H "Authorization: Bearer $OPERATOR_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data-binary @decision.json
+```
+
+A `202` means the server saved the decision. Read the revision again to confirm `completed`, `rejected`, or any remaining issues. If you receive `409 review_version_conflict`, reload the revision before deciding again. Each decision records the operator, time, action, and corrected paths. The original extraction stays available.
+
+## Recover interrupted processing
+
+After a restart, let the next scan resume pending work or [start a scan](#start-a-scan). Keep the database and pipeline configuration intact so the server can reuse saved job IDs, decisions, and delivery receipts.
+
+| Issue                              | Action                                                                                                                                                   |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `source_access_unavailable`        | Restore the Drive connection and confirm the connected account can read and download the files.                                                          |
+| `source_retry_pending`             | Allow another scan to retry the incomplete search or read.                                                                                               |
+| `provider_rejected`                | Check the Reducto key, account limits, and schema. The provider refuses requests when `DEBUG=true`.                                                      |
+| `provider_outcome_unknown`         | With a saved job ID, discovery can retrieve the existing job. If no ID was saved, confirm the outcome with Reducto before submitting the document again. |
+| `pipeline_unavailable`             | Restore the enabled pipeline, source ID, and schema version used by the pending run.                                                                     |
+| `workflow_reconciliation_required` | Compare the revision and original workflow run with your backups before allowing further review or delivery.                                             |
+| `destination_unavailable`          | Check write access, worksheet ID, and row capacity or filesystem space. A later scan checks the reserved row or JSON file before retrying delivery.      |
+
+### Resolve a destination conflict
+
+If you see `destination_conflict`, pause writers and preserve a private copy of the conflicting data. Compare it with the validated record before changing the destination.
+
+- **Sheets**. Find the revision and destination in `document_sheet_rows`. Check the reserved worksheet and row, the header order, and duplicate revision IDs in column A. Restore the expected literal values or clear the reserved cells after preserving their contents. Keep the reservation. Use a separate worksheet for sorting and formulas.
+- **JSON**. Move the conflicting file or directory to a protected location so the exporter can recreate `<export-directory>/<revision-id>/document.json`.
+
+Resume the server, run discovery, and confirm the document reaches `completed`. To expand a worksheet, append rows before raising `lastRow`. Keep existing row positions fixed.
+
+## Manage retained data
+
+Back up workflow state, revisions, evidence, decisions, delivery receipts, and worksheet reservations together. Keep reservations while their worksheet is active.
+
+Before retiring records, pause processing, move source files out of the scanned folder, and resolve pending deliveries. Check linked duplicates before removing database records and workflow runs. Apply your retention policy to exports, reconciliation copies, decision files, and backups. Manage [Reducto uploads and job results](https://docs.reducto.ai/workflows/deletion) separately.

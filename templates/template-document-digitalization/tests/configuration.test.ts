@@ -1,9 +1,18 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { createClient } from '@libsql/client';
 import { z } from 'zod';
+import { PlatformOperators } from '../src/config/platform-operators.ts';
+import { configuredOperators } from '../src/config/operators.ts';
+import { documentConfiguration as fromEnvironment } from '../src/config/pipelines.ts';
+import { libsqlRegistryDatabase } from '../src/mastra/storage/sql.ts';
 import type { DocumentType, JsonObject } from '../src/core/contracts.ts';
 import { registerPipelines } from '../src/config/registry.ts';
 import { documentConfiguration } from './fixtures/pipeline-profiles.ts';
+
+test('Platform operators require the owning organization before the server starts', () => {
+  assert.throws(() => new PlatformOperators({ MASTRA_ENVIRONMENT_ID: 'production' }), /MASTRA_ORGANIZATION_ID/);
+});
 
 function registerWith(documentType: Partial<DocumentType>) {
   const [maintenance, ...otherTypes] = documentConfiguration.documentTypes;
@@ -168,6 +177,71 @@ test('Reducto rejects duplicate declarations and inconsistent size bounds', () =
       () => registerWith({ extractionSchema }),
       (error: Error) => error.message.includes(`#/properties/reading/${diagnostic}`),
       diagnostic,
+    );
+  }
+});
+
+test('invalid environment configuration stops startup instead of ignoring fields or scanning the wrong folder', t => {
+  const previous = process.env;
+  const client = createClient({ url: 'file::memory:' });
+  const db = libsqlRegistryDatabase(client, true);
+  t.after(() => {
+    client.close();
+    process.env = previous;
+  });
+  process.env = {};
+  function load(raw: string) {
+    process.env.DOCUMENT_PIPELINES = raw;
+    return registerPipelines(fromEnvironment(db));
+  }
+  assert.equal(load('').size, 0);
+  assert.equal(load('[]').size, 0);
+  assert.throws(() => load('[invalid'), /DOCUMENT_PIPELINES/);
+  const profile = { id: 'archive', source: '/incoming', destination: '/exports', fields: ['title'] };
+  const configure = (changes: object) => load(JSON.stringify([{ ...profile, ...changes }]));
+  assert.throws(() => configure({}), /REDUCTO_API_KEY/);
+  process.env.REDUCTO_API_KEY = 'offline';
+  assert.throws(() => configure({ source: 'relative' }), /source/);
+  assert.throws(() => configure({ destination: '/incoming/.' }), /separate/);
+  assert.throws(() => configure({ fields: ['title', 'title'] }), /unique/);
+  assert.throws(() => configure({ fields: [{ name: 'title', pattern: '[' }] }), /pattern/);
+  assert.throws(() => configure({ fields: [{ name: 'title', typo: true }] }), /fields/);
+  assert.throws(() => configure({ maxConcurrentRuns: 0 }), /maxConcurrentRuns/);
+
+  process.env.MASTRA_PLATFORM_REGION = 'us';
+  assert.throws(() => configure({}), /Drive and Sheets/);
+  const source = { folderId: 'folder', connectionId: 'drive' };
+  const destination = { spreadsheetId: 'sheet', sheetId: 0 };
+  assert.throws(() => configure({ source, destination }), /connectionId/);
+  const hosted = configure({ source, destination: { ...destination, connectionId: 'sheets' } });
+  const archive = hosted.get('archive')!;
+  assert.equal(archive.documentType.schema.safeParse({ title: '   ' }).success, false);
+  assert.equal(archive.documentType.schema.safeParse({ title: 'Ledger' }).success, true);
+  assert.deepEqual(archive.extractionSchema.required, ['title']);
+});
+
+test('operator configuration requires a trusted key endpoint and unique operator identities', () => {
+  assert.equal(configuredOperators(undefined), undefined);
+  assert.throws(() => configuredOperators('invalid-json'), /DOCUMENT_OPERATOR_AUTH/);
+  const valid = {
+    issuer: 'https://identity.example.org/',
+    audience: 'documents-api',
+    jwksUrl: 'https://identity.example.org/keys',
+    operators: { maya: 'private-subject' },
+  };
+  for (const invalid of [
+    { issuer: 'http://identity.example.org/' },
+    { jwksUrl: 'http://identity.example.org/keys' },
+    { jwksUrl: 'https://user:password@identity.example.org/keys' },
+    { audience: ' ' },
+    { operators: {} },
+    { operators: { 'bad ID': 'private-subject' } },
+    { operators: { maya: 'private-subject', theo: 'private-subject' } },
+    { operators: { maya: '' } },
+  ]) {
+    assert.throws(
+      () => configuredOperators(JSON.stringify({ ...valid, ...invalid })),
+      (error: Error) => error.message.includes('DOCUMENT_OPERATOR_AUTH') && !error.message.includes('private-subject'),
     );
   }
 });

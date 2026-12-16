@@ -19,7 +19,7 @@ const calendarDate = z.iso.date();
 const decimal = z.string().regex(/^\d+(?:\.\d+)?$/);
 const nonempty = z.string().min(1);
 const orderCurrency = { code: 'KWD', fractionDigits: 3 } as const;
-const effectiveDateCitation = /\b(?:effective\s+date|commencement)(?:\s*:\s*|\s+)(\d{4}-\d{2}-\d{2})\b/gi;
+const effectiveDateCitation = /\b(?:effective\s+date|commencement)(?:\s*:\s*|\s+(?:is\s+)?)(\d{4}-\d{2}-\d{2})\b/gi;
 const signatureDateCitation = /\b(?:signed\s+on|executed)(?:\s*:\s*|\s+)(\d{4}-\d{2}-\d{2})\b/gi;
 
 const agreementSchema = z.strictObject({
@@ -58,10 +58,13 @@ const agreementExtractionSchema = z.toJSONSchema(
   { io: 'input' },
 ) as JsonObject;
 
-export function createAgreementExtractionProvider(provider: ExtractionProvider): ExtractionProvider {
+export function createAgreementExtractionProvider(
+  provider: ExtractionProvider,
+  id = `${provider.id}-agreements`,
+): ExtractionProvider {
   const retrieve = provider.retrieve?.bind(provider);
   return {
-    id: provider.id,
+    id,
     checkExtractionSchema: () => provider.checkExtractionSchema(agreementExtractionSchema),
     async extract(content, _schema, execution) {
       return associateEffectiveDateOccurrences(await provider.extract(content, agreementExtractionSchema, execution));
@@ -209,6 +212,28 @@ function citationText(text: string): string {
     .toLowerCase();
 }
 
+// Match only the condition attached to this date, without borrowing a condition from a neighboring clause.
+function confirmationRange(block: string, match: RegExpExecArray) {
+  const end = match.index + match[0].length;
+  const before = /(?:^|[.!?;|]\s*)\b(subject to (?:operator )?confirmation\s*[,–—-]?\s*(?:the )?)$/.exec(
+    block.slice(0, match.index),
+  );
+  const after = /^[\s,(:–—-]*(?:(?:and |but )?(?:is |remains ))?subject to (?:operator )?confirmation\b/.exec(
+    block.slice(end),
+  );
+  if (before || after) return { start: match.index - (before?.[1].length ?? 0), end: end + (after?.[0].length ?? 0) };
+}
+
+function requiresConfirmation({ text, context }: FieldEvidence) {
+  if (!text) return false;
+  const passage = citationText(text);
+  if (Array.from(passage.matchAll(effectiveDateCitation)).some(match => confirmationRange(passage, match))) return true;
+  if (!context) return false;
+  const block = citationText(context);
+  const matched = anchoredDateMatches(passage, block, effectiveDateCitation);
+  return Boolean(matched && confirmationRange(block, matched.anchor));
+}
+
 export function selectAgreementCitationContext(path: string, text: string, parentBlock: string): string | undefined {
   const labeledDate =
     path === '/signatureDate'
@@ -223,10 +248,14 @@ export function selectAgreementCitationContext(path: string, text: string, paren
   const matched = anchoredDateMatches(passage, block, labeledDate);
   if (!matched) return undefined;
   const directDates = new Set(Array.from(passage.matchAll(labeledDate), match => match[1]));
-  if (matched.matches.every(match => directDates.has(match[1]))) return undefined;
-
   const { start, anchor, matches } = matched;
-  const excerpt = block.slice(Math.min(anchor.index, start), start) + passage;
+  // Retain just the condition when it falls outside the citation, never the entire parent block.
+  const condition = labeledDate === effectiveDateCitation && confirmationRange(block, anchor);
+  const end = start + passage.length;
+  const from = Math.min(start, condition ? condition.start : anchor.index);
+  const to = condition ? Math.max(end, condition.end) : end;
+  if (from === start && to === end && matches.every(match => directDates.has(match[1]))) return undefined;
+  const excerpt = block.slice(from, to);
   const included = new Set(Array.from(excerpt.matchAll(labeledDate), match => match[1]));
   const otherDates = new Map(matches.filter(match => !included.has(match[1])).map(match => [match[1], match[0]]));
   return [excerpt, ...otherDates.values()].join(' | ');
@@ -267,7 +296,7 @@ function citedDates(citations: readonly FieldEvidence[], labeledDate: RegExp) {
 
 const agreementValidator: DocumentValidator = {
   id: 'agreement-validation',
-  validate({ values, evidence }) {
+  validate({ values, evidence, correctedPaths }) {
     const parsed = agreementSchema.safeParse(values);
     if (!parsed.success) return schemaIssues(parsed.error);
     const { effectiveDate, expirationDate, signatureDate } = parsed.data;
@@ -292,6 +321,8 @@ const agreementValidator: DocumentValidator = {
       issues.push(blocker('effective_date_required', '/effectiveDate'));
     } else if (!effectiveEvidenceComplete || !effectiveDates.has(effectiveDate)) {
       issues.push(blocker('effective_date_citation_mismatch', '/effectiveDate', ['/effectiveDate', '/signatureDate']));
+    } else if (!correctedPaths?.includes('/effectiveDate') && evidence['/effectiveDate']?.some(requiresConfirmation)) {
+      issues.push(blocker('effective_date_confirmation_required', '/effectiveDate'));
     }
     if (signatureDates.size > 1) {
       issues.push(blocker('signature_date_ambiguous', '/signatureDate'));

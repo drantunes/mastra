@@ -6,8 +6,11 @@ import { test, type TestContext } from 'node:test';
 import { z } from 'zod';
 import { DocumentIssue } from '../src/core/issues.ts';
 import { GoogleSheetsDestination } from '../src/mastra/destinations/google-sheets.ts';
+import { openDatabase } from '../src/mastra/storage/database.ts';
+import { migrateRegistry } from '../src/mastra/storage/migrations.ts';
+import { withSheetWriter } from '../src/mastra/storage/sheet-rows.ts';
 import { GoogleDriveSource } from '../src/mastra/sources/google-drive.ts';
-import type { RevisionClaim, RevisionIdentity } from '../src/mastra/storage/registry.ts';
+import { SqlDocumentRegistry, type RevisionClaim, type RevisionIdentity } from '../src/mastra/storage/registry.ts';
 import type { RegistryDatabase } from '../src/mastra/storage/sql.ts';
 import { testDatabaseDrivers } from './fixtures/database.ts';
 import { driveConnection, driveFile, folderId, sheetId, spreadsheetId, startGoogle } from './fixtures/google-server.ts';
@@ -446,9 +449,100 @@ test('preserves_private_access_on_denial', async t => {
   });
 });
 
+test('expired SQL replies cannot start or continue a Sheets write', async t => {
+  await testDatabaseDrivers(t, async (_, env) => {
+    const db = openDatabase(env);
+    try {
+      await migrateRegistry(db.registry);
+      let clock = Date.now();
+      for (const delay of ['acquire', 'renew']) {
+        let started = false;
+        let wrote = false;
+        const now = t.mock.method(Date, 'now', () => clock);
+        try {
+          const sql: RegistryDatabase = {
+            ...db.registry,
+            async query<Row extends object>(statement: string, args?: Parameters<RegistryDatabase['query']>[1]) {
+              const rows = await db.registry.query<Row>(statement, args);
+              if (rows.length && (started ? 'renew' : 'acquire') === delay) clock += 100;
+              return rows;
+            },
+          };
+          await assert.rejects(
+            withSheetWriter(sql, { spreadsheetId, sheetId }, 100, async renew => {
+              started = true;
+              await renew();
+              wrote = true;
+            }),
+            { code: 'destination_unavailable' },
+          );
+          assert.equal(started, delay === 'renew');
+          assert.equal(wrote, false);
+        } finally {
+          now.mock.restore();
+        }
+      }
+    } finally {
+      await db.close();
+    }
+  });
+});
+
+test('concurrent deliveries share one key scan and still verify each reserved row', async t => {
+  const lastRow = 100_001;
+  await proof(
+    t,
+    async ({ env, google }) => {
+      const database = openDatabase(env);
+      try {
+        await migrateRegistry(database.registry);
+        const registry = new SqlDocumentRegistry(database.registry);
+        const destination = new GoogleSheetsDestination(sheetsDestinationId, database.registry, {
+          spreadsheetId,
+          sheetId,
+          lastRow,
+          fields: sheetFields,
+          env: google.localEnv,
+          fetch: google.transport,
+        });
+        const records = [];
+        for (let i = 0; i < 5; i++) {
+          const source = { fileId: 'order-' + i, sourceRevision: 'v1' };
+          const { claim } = await registry.claimRevision({
+            ...identity(source),
+            runId: 'run-' + i,
+            ownerToken: 'writer-' + i,
+            leaseExpiresAt: new Date().toISOString(),
+          });
+          await registry.reserveReceipt(claim.id, destination.id);
+          records.push({ revisionId: claim.id, schemaVersion: claim.schemaVersion, source, values });
+        }
+        google.cell(lastRow, 1, { stringValue: records[3]!.revisionId });
+        const results = await Promise.allSettled(records.map(record => destination.deliver(record)));
+        assert.deepEqual(
+          results.map(result => result.status),
+          ['fulfilled', 'fulfilled', 'fulfilled', 'rejected', 'fulfilled'],
+        );
+        assert.ok(results[3]?.status === 'rejected' && results[3].reason.code === 'destination_conflict');
+        assert.equal(google.calls.writes.length, 4);
+        const scans = google.calls.sheetReads.filter(read => read.ranges.length === 1);
+        assert.equal(scans.filter(read => read.ranges[0]?.startRowIndex === 1).length, 1);
+        assert.ok(google.calls.sheetReads.length <= 15);
+        for (const record of records) assert.equal(google.keyRows(record.revisionId).length, 1);
+        google.clearCell(lastRow, 1);
+        await destination.deliver(records[3]!);
+        assert.deepEqual(google.keyRows(records[3]!.revisionId), [5]);
+      } finally {
+        await database.close();
+      }
+    },
+    lastRow,
+  );
+});
+
 test('reconciles_one_literal_sheet_row', async t => {
-  const lastRow = 61_002;
-  const lateDuplicate = 60_900;
+  const lastRow = 100_001;
+  const lateDuplicate = 100_001;
   await proof(
     t,
     async ({ root, env, google, reducto }) => {
@@ -610,10 +704,13 @@ test('reconciles_one_literal_sheet_row', async t => {
           ]);
           assert.deepEqual(paidPaths(reducto), ['/upload', '/extract']);
 
+          const beforeSecond = google.calls.sheetReads.length;
           const second = await addOrder('02-already-applied.pdf');
           const secondRequest = google.holdNextWrite();
           assert.equal((await a.scan()).queued, 1);
           const applied = await secondRequest;
+          // Leave room for the verification read and five deliveries per user per minute.
+          assert.ok(google.calls.sheetReads.length - beforeSecond + 1 <= 60 / 5);
           applied.apply();
           applied.drop();
           const { row: ambiguous } = await awaitRevision(

@@ -2,13 +2,15 @@ import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNodeServer } from '@mastra/deployer/server';
 import { z } from 'zod';
 import type { DocumentValidator, JsonObject } from '../src/core/contracts.ts';
+import { LocalJsonDestination } from '../src/mastra/destinations/local-json.ts';
 import { createDocumentServer } from '../src/mastra/server.ts';
 import type { RevisionClaim } from '../src/mastra/storage/registry.ts';
 import { DOCUMENT_WORKFLOW_ID, SCAN_WORKFLOW_ID } from '../src/mastra/workflows/index.ts';
@@ -39,8 +41,10 @@ const extractionSchema = {
 
 const validation: DocumentValidator = {
   id: 'agreement-date',
-  validate({ values, evidence }) {
-    return values.effectiveDate === citedDate && evidence['/effectiveDate']?.[0]?.text === excerpt
+  validate({ values, evidence, correctedPaths }) {
+    return values.effectiveDate === citedDate &&
+      evidence['/effectiveDate']?.[0]?.text === excerpt &&
+      correctedPaths?.includes('/effectiveDate')
       ? []
       : [{ code: 'date_citation_mismatch', path: '/effectiveDate', severity: 'error' }];
   },
@@ -395,6 +399,57 @@ journey('protects_evidence_and_direct_resume', async ({ app, revision, request, 
   await noExport(app, revision, exportRoot);
 });
 
+test('JSON publication and recovery only need traversal above an existing export directory', async t => {
+  const parent = await mkdtemp(join(tmpdir(), 'private-exports-'));
+  t.after(async () => {
+    await chmod(parent, 0o700);
+    await rm(parent, { recursive: true, force: true });
+  });
+  const existing = join(parent, 'exports');
+  await mkdir(existing, { mode: 0o700 });
+  await chmod(parent, 0o111);
+  for (const root of [existing, join(existing, 'year', 'month', 'invoices')]) {
+    const record = {
+      revisionId: randomUUID(),
+      schemaVersion: 'v1',
+      source: { fileId: 'invoice.pdf', sourceRevision: '1' },
+      values: { invoice: 'INV-2041' },
+    };
+    const destination = () => new LocalJsonDestination('archive', root);
+    const reference = `${record.revisionId}/document.json`;
+    const results = await Promise.allSettled([destination().deliver(record), destination().deliver(record)]);
+    for (const result of results) assert.deepEqual(result, { status: 'fulfilled', value: reference });
+    assert.equal(await destination().find(record), reference);
+    assert.deepEqual(await readdir(root), [record.revisionId]);
+    assert.deepEqual(JSON.parse(await readFile(join(root, reference), 'utf8')), record);
+  }
+});
+
+async function interruptPublication(directory: string, env: NodeJS.ProcessEnv, root: string, baseURL: string) {
+  const fixture = fileURLToPath(new URL('./fixtures/run-intake.ts', import.meta.url));
+  const child = fork(fixture, [root, baseURL, '', 'export'], {
+    cwd: directory,
+    env: { PATH: process.env.PATH, MASTRA_TELEMETRY_DISABLED: '1', ...env },
+    stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+  });
+  const exited = once(child, 'exit');
+  try {
+    const [checkpoint] = await Promise.race([
+      once(child, 'message', { signal: AbortSignal.timeout(15_000) }),
+      exited.then(() => {
+        throw new Error('Worker exited before publication.');
+      }),
+    ]);
+    assert.equal(checkpoint, 'export');
+    child.kill('SIGKILL');
+    const [, signal] = await exited;
+    assert.equal(signal, 'SIGKILL');
+  } finally {
+    if (child.pid && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await exited;
+  }
+}
+
 test('reconciles_atomic_json_without_extraction', async t => {
   await testDatabaseDrivers(t, async (directory, env) => {
     const root = join(directory, 'input');
@@ -403,30 +458,8 @@ test('reconciles_atomic_json_without_extraction', async t => {
     await writeFile(join(root, fileName), pdf(rawContent));
     const [file] = (await localSource(root).listPage()).revisions;
     const provider = await startReducto();
-    const fixture = fileURLToPath(new URL('./fixtures/run-intake.ts', import.meta.url));
-    const child = fork(fixture, [root, provider.baseURL, '', 'export'], {
-      cwd: directory,
-      env: { PATH: process.env.PATH, MASTRA_TELEMETRY_DISABLED: '1', ...env },
-      stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
-    });
-    const exited = once(child, 'exit');
-    let checkpoint: unknown;
-    child.on('message', message => {
-      checkpoint = message;
-    });
     try {
-      assert.equal(
-        await until(() => {
-          assert.equal(child.exitCode, null, 'the worker exited before the publication checkpoint');
-          return checkpoint;
-        }, 'publication before receipt confirmation'),
-        'export',
-      );
-
-      child.kill('SIGKILL');
-      const [, signal] = await exited;
-      assert.equal(signal, 'SIGKILL');
-
+      await interruptPublication(directory, env, root, provider.baseURL);
       let clock = Date.now();
       const app = await openIntake({ root, env, baseURL: provider.baseURL, now: () => clock });
       try {
@@ -611,8 +644,6 @@ test('reconciles_atomic_json_without_extraction', async t => {
         await app.close();
       }
     } finally {
-      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-      await exited;
       await provider.close();
     }
   });
@@ -677,6 +708,11 @@ journey(
       'replacement decision',
     );
     await waitForState(app, revision, 'review', 'suspended');
+    const replacementSnapshot = await store.getWorkflowRunById({
+      workflowName: DOCUMENT_WORKFLOW_ID,
+      runId: revision.runId,
+    });
+    assert.ok(replacementSnapshot?.snapshot);
     assert.equal((await app.registry.getReview(revision.id))?.values.ticket, replacementValue);
     assert.deepEqual(await app.registry.getAttempt(revision.id), providerOriginal);
     await noExport(app, revision, exportRoot);
@@ -701,6 +737,15 @@ journey(
     assert.match(snapshot, new RegExp(revision.runId));
     assert.ok(diagnostics.logs.some(entry => entry.includes('validation_unavailable') && entry.includes(revision.id)));
     assert.ok(diagnostics.spans.some(entry => entry.includes('validation_unavailable') && entry.includes(revision.id)));
+    const captured: string = JSON.stringify({
+      snapshot,
+      replacementSnapshot,
+      terminalSnapshot,
+      scanRuns,
+      errorBody,
+      logs: diagnostics.logs,
+      spans: diagnostics.spans,
+    });
     for (const marker of [
       mayaToken,
       theoToken,
@@ -713,14 +758,6 @@ journey(
       replacementValue,
       'private-provider-job-reference',
     ]) {
-      const captured = JSON.stringify({
-        snapshot,
-        terminalSnapshot,
-        scanRuns,
-        errorBody,
-        logs: diagnostics.logs,
-        spans: diagnostics.spans,
-      });
       assert.equal(captured.includes(marker), false, 'private application data reached diagnostics');
     }
     assert.equal(await app.registry.getStagedDecision(revision.id), undefined);

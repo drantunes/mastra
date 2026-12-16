@@ -16,7 +16,7 @@ export interface DatabaseResources {
   readonly registry: RegistryDatabase;
   close(): Promise<void>;
 }
-const TURSO_PROTOCOLS = ['libsql:', 'https:', 'http:', 'wss:', 'ws:'];
+const TURSO_PROTOCOLS = ['libsql:', 'https:', 'wss:'];
 const POSTGRES_PROTOCOLS = ['postgres:', 'postgresql:'];
 
 /** Detects a managed Mastra environment from its deployment indicators. */
@@ -136,7 +136,7 @@ function validateTursoConfiguration(
     if (parseUri(url).query?.pairs.some(({ key }) => key === 'authToken')) return 'url-token';
     if (!authToken) return 'invalid';
     const config = expandConfig({ url, authToken }, true);
-    if (config.tls !== (config.scheme === 'https' || config.scheme === 'wss')) return 'invalid';
+    if (!config.tls || (config.scheme !== 'https' && config.scheme !== 'wss')) return 'invalid';
     encodeBaseUrl(config.scheme, config.authority, config.path);
     return 'valid';
   } catch {

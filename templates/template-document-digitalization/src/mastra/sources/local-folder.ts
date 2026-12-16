@@ -112,7 +112,7 @@ function isChildName(name: string) {
     name !== '.' &&
     name !== '..' &&
     !name.includes('/') &&
-    !name.includes('\\') &&
+    (process.platform !== 'win32' || !name.includes('\\')) &&
     !name.includes('\0')
   );
 }

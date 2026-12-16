@@ -203,7 +203,14 @@ export async function* deferredDocumentRuns(storage: DatabaseResources['storage'
       page,
     });
     for (const { runId, snapshot: saved } of runs) {
-      const snapshot = workflowSnapshot.safeParse(decodeSnapshot(saved));
+      let decoded: unknown;
+      try {
+        decoded = decodeSnapshot(saved);
+      } catch (error) {
+        if (error instanceof SyntaxError) continue;
+        throw error;
+      }
+      const snapshot = workflowSnapshot.safeParse(decoded);
       if (!snapshot.success || snapshot.data.status !== 'suspended') continue;
       const step = suspendedStep.safeParse(snapshot.data.context?.[extractStepId]);
       if (!step.success) continue;

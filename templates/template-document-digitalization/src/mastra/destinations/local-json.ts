@@ -1,6 +1,7 @@
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, mkdir, mkdtemp, open, rename, rm } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { lstat, mkdir, mkdtemp, open, realpath, rename, rm, rmdir, stat } from 'node:fs/promises';
+import { basename, dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import type { DestinationRecord, DocumentDestination } from '../../core/contracts.ts';
 import { DocumentIssue } from '../../core/issues.ts';
@@ -28,7 +29,7 @@ export class LocalJsonDestination implements DocumentDestination {
     const contents = recordBytes(record);
     const existing = await this.find(record);
     if (existing) return existing;
-    await mkdir(this.directory, { recursive: true, mode: 0o700 });
+    await ensureDurableDirectory(this.directory);
     if (!(await isDirectory(this.directory, 'destination_unavailable'))) {
       throw new DocumentIssue('destination_unavailable');
     }
@@ -99,6 +100,39 @@ async function isDirectory(path: string, code: 'destination_conflict' | 'destina
     throw error;
   }
   throw new DocumentIssue(code);
+}
+
+// Publish each directory entry durably before creating children or staging any record.
+// A sibling marker closes the gap between mkdir and fsync for other processes.
+async function ensureDurableDirectory(path: string): Promise<void> {
+  const parent = dirname(path);
+  if (parent === path) return;
+  const key = createHash('sha256').update(basename(path)).digest('hex');
+  const pending = join(parent, `.document-mkdir-${key}`);
+  try {
+    if (!(await stat(path)).isDirectory()) throw new DocumentIssue('destination_unavailable');
+    // A pre-existing directory normally requires only search permission on its parent.
+    if (await isDirectory(pending, 'destination_unavailable')) await syncDirectory(await realpath(parent));
+    return;
+  } catch (error) {
+    if (!hasCode(error, 'ENOENT')) throw error;
+  }
+
+  await ensureDurableDirectory(parent);
+  const createdMarker = await mkdir(pending, { mode: 0o700 }).then(
+    () => true,
+    error => {
+      if (hasCode(error, 'EEXIST')) return false;
+      throw error;
+    },
+  );
+  try {
+    await mkdir(path, { mode: 0o700 });
+  } catch (error) {
+    if (!hasCode(error, 'EEXIST') || !(await isDirectory(path, 'destination_unavailable'))) throw error;
+  }
+  await syncDirectory(await realpath(parent));
+  if (createdMarker) await rmdir(pending);
 }
 
 async function syncDirectory(path: string) {

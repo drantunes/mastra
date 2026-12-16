@@ -106,7 +106,7 @@ function convertExtractionSchema(pipelineId: string, schema: DocumentType['schem
               (check.check === 'string_format' &&
                 'pattern' in check &&
                 check.pattern instanceof RegExp &&
-                check.pattern.flags !== ''),
+                !isWholeStringPattern(check.pattern)),
           )
         ) {
           throw extractionMappingError(pipelineId, path, 'A refinement cannot be expressed in JSON Schema');
@@ -119,6 +119,25 @@ function convertExtractionSchema(pipelineId: string, schema: DocumentType['schem
       `Pipeline "${pipelineId}" contains a schema that Zod cannot convert. Configure an explicit extractionSchema.`,
     );
   }
+}
+
+// Reducto matches the entire field. A top-level alternative can bypass either anchor.
+function isWholeStringPattern({ source, flags }: RegExp): boolean {
+  if (flags || !source.startsWith('^') || !source.endsWith('$')) return false;
+  let inClass = false;
+  let depth = 0;
+  for (let i = 1; i < source.length - 1; i++) {
+    const token = source[i];
+    if (token === '\\') {
+      if (++i === source.length - 1) return false;
+    } else if (inClass) {
+      if (token === ']') inClass = false;
+    } else if (token === '[') inClass = true;
+    else if (token === '(') depth++;
+    else if (token === ')') depth--;
+    else if (token === '|' && depth === 0) return false;
+  }
+  return true;
 }
 
 function extractionMappingError(

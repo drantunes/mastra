@@ -15,8 +15,9 @@ import { ReductoProvider } from '../src/mastra/providers/reducto.ts';
 import { openDatabase } from '../src/mastra/storage/database.ts';
 import { SqlDocumentRegistry } from '../src/mastra/storage/registry.ts';
 import type { RevisionClaim, RevisionIdentity, RevisionStatus } from '../src/mastra/storage/registry.ts';
+import { deferredDocumentRuns, nativeState } from '../src/mastra/workflows/extract-document.ts';
 import { DOCUMENT_WORKFLOW_ID, SCAN_WORKFLOW_ID } from '../src/mastra/workflows/index.ts';
-import { fileStorage, startPostgres } from './fixtures/database.ts';
+import { testDatabaseDrivers } from './fixtures/database.ts';
 import { identity, localSource, openIntake, pdf, until } from './fixtures/intake-runtime.ts';
 import { extraction, stallResponse, startReducto } from './fixtures/reducto-server.ts';
 
@@ -29,20 +30,11 @@ const intakeFixture = fileURLToPath(new URL('./fixtures/run-intake.ts', import.m
 
 function journey(name: string, run: (fixture: Scenario) => Promise<void>) {
   test(name, async t => {
-    for (const driver of ['local', 'postgres']) {
-      await t.test(driver, { timeout: 45_000 }, async t => {
-        const cwd = await mkdtemp(join(tmpdir(), 'doc-intake-'));
-        const root = join(cwd, 'input');
-        const postgres = driver === 'postgres' ? await startPostgres(cwd) : undefined;
-        try {
-          await mkdir(root);
-          await run({ root, cwd, env: postgres?.env ?? fileStorage(cwd), t });
-        } finally {
-          await postgres?.stop();
-          await rm(cwd, { recursive: true, force: true });
-        }
-      });
-    }
+    await testDatabaseDrivers(t, async (cwd, env, _driver, context) => {
+      const root = join(cwd, 'input');
+      await mkdir(root);
+      await run({ root, cwd, env, t: context });
+    });
   });
 }
 
@@ -80,7 +72,11 @@ async function completedRevision(app: Intake, revision: RevisionIdentity, status
       return undefined;
     }
     const run = await app.worker.getWorkflowRunById(item.runId);
-    if (run && ['success', 'failed', 'canceled', 'tripwire'].includes(run.status)) return item;
+    if (run && ['success', 'failed', 'canceled', 'tripwire'].includes(run.status)) {
+      if (item.status === 'completed')
+        assert.equal(run.status, 'success', 'a completed revision needs a successful native run');
+      return item;
+    }
     const step = run?.steps?.['extract-claimed-revision'] as { suspendPayload?: { reason?: string } } | undefined;
     if (
       run?.status === 'suspended' &&
@@ -211,6 +207,37 @@ journey('overlapping_scans_recover_missed_files', async ({ root, env }) => {
       if (call.path === '/extract') await paid.wait;
     },
   );
+});
+
+journey('a malformed snapshot does not hide later deferred runs', async ({ env, t }) => {
+  const database = openDatabase(env);
+  try {
+    await database.storage.init();
+    const store = await database.storage.getStore('workflows');
+    assert.ok(store);
+    const revisionId = randomUUID();
+    const payload = { revisionId, reason: 'storage_unavailable' };
+    const snapshot = JSON.stringify({
+      status: 'suspended',
+      context: { 'extract-claimed-revision': { status: 'suspended', suspendPayload: payload } },
+    });
+    // Simulate a driver returning one undecodable string among paginated snapshots.
+    const broken = { runId: 'broken', snapshot: '{' };
+    t.mock.method(store, 'listWorkflowRuns', async ({ page }: { page: number }) => ({
+      runs: page === 0 ? [broken, { runId: 'same-page', snapshot }] : [{ runId: 'next-page', snapshot }],
+      total: 101,
+    }));
+    t.mock.method(store, 'getWorkflowRunById', async () => broken);
+    const found = [];
+    for await (const run of deferredDocumentRuns(database.storage)) found.push(run);
+    assert.deepEqual(found, [
+      { runId: 'same-page', ...payload },
+      { runId: 'next-page', ...payload },
+    ]);
+    await assert.rejects(nativeState(database.storage, broken.runId), SyntaxError);
+  } finally {
+    await database.close();
+  }
 });
 
 journey('recovers_only_abandoned_dispatch', async ({ root, env }) => {
@@ -852,6 +879,26 @@ journey('restores_native_restarts_after_replacing_their_profile', async ({ root,
         },
       );
     });
+  }
+});
+
+test('local discovery and download agree on filename separators', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'local-names-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const source = localSource(root);
+  const limits = { maxBytes: 1000, maxConcurrentRuns: 1 };
+  const file = 'batch\\01.pdf';
+  const unsafe = ['.', '..', 'dir/child', 'bad\0name'];
+  if (process.platform === 'win32') unsafe.push(file);
+  else {
+    const bytes = pdf('regular document');
+    await writeFile(join(root, file), bytes);
+    const revision = (await list(source)).get(file);
+    assert.ok(revision);
+    assert.deepEqual((await source.download(revision, limits)).bytes, bytes);
+  }
+  for (const fileId of unsafe) {
+    await assert.rejects(source.download({ fileId, sourceRevision: 'invalid' }, limits), { code: 'source_unsafe' });
   }
 });
 

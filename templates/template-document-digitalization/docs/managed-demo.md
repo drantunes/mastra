@@ -24,7 +24,8 @@ export function documentConfiguration(database: RegistryDatabase) {
         connectionId: process.env.DOCUMENT_DEMO_DRIVE_CONNECTION_ID!,
       }),
       provider: createAgreementExtractionProvider(
-        ReductoProvider.fromEnvironment('reducto', selectAgreementCitationContext),
+        ReductoProvider.fromEnvironment('reducto-base', selectAgreementCitationContext),
+        'reducto',
       ),
       destination: new GoogleSheetsDestination('reviewed-agreements', database, {
         spreadsheetId: process.env.DOCUMENT_DEMO_SPREADSHEET_ID!,
@@ -40,6 +41,8 @@ export function documentConfiguration(database: RegistryDatabase) {
   });
 }
 ```
+
+The adapter defaults to the base provider ID followed by `-agreements`. This demo pins `reducto` to preserve existing job references and evidence checks. Keep the adapter ID stable while jobs are pending and give any purchase-order provider a separate ID.
 
 ## Observe scheduling and recovery
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFile as execFileCallback } from 'node:child_process';
-import { stat, mkdtemp, rm } from 'node:fs/promises';
+import { execFile as execFileCallback, fork, type ChildProcess } from 'node:child_process';
+import { mkdir, stat, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -60,6 +60,57 @@ async function start<T>(cwd: string, env: NodeJS.ProcessEnv, ...args: string[]):
   return JSON.parse(stdout.trim().split('\n').at(-1)!) as T;
 }
 
+async function claimTogether<T>(cwd: string, env: NodeJS.ProcessEnv) {
+  const children: ChildProcess[] = [];
+  const closed: Promise<void>[] = [];
+  const ready = new Set<ChildProcess>();
+  function startClaimant(worker: string) {
+    return new Promise<T>((resolve, reject) => {
+      const child = fork(entry, ['claim', worker], {
+        cwd,
+        env: { PATH: process.env.PATH, NODE_ENV: 'development', MASTRA_TELEMETRY_DISABLED: '1', ...env },
+        stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+      });
+      children.push(child);
+      closed.push(new Promise<void>(done => child.once('close', () => done())));
+      let result: T | undefined;
+      child.on('error', reject);
+      child.on('message', message => {
+        if (message !== 'ready') {
+          result = message as T;
+          return;
+        }
+        ready.add(child);
+        if (ready.size === 2 && children.every(peer => peer.connected)) {
+          for (const peer of ready) peer.send('claim');
+        }
+      });
+      child.once('close', (code, signal) => {
+        if (code === 0 && result !== undefined) resolve(result);
+        else {
+          const phase = ready.size < 2 ? 'startup' : 'execution';
+          reject(new Error(`Claim worker ${worker} exited during ${phase} (${signal ?? code}).`));
+        }
+      });
+    });
+  }
+
+  function stopAll() {
+    for (const child of children) {
+      if (child.pid && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }
+  }
+
+  const deadline = setTimeout(stopAll, 60_000);
+  try {
+    return await Promise.all(['left', 'right'].map(startClaimant));
+  } finally {
+    clearTimeout(deadline);
+    stopAll();
+    await Promise.all(closed);
+  }
+}
+
 test('registers_two_pipeline_profiles', async t => {
   await scratch(t, async directory => {
     const startResult = await start<{
@@ -101,17 +152,13 @@ test('reopens_runtime_and_registry_on_both_drivers', { timeout: 150_000 }, async
   for (const provider of ['local', 'postgres']) {
     await t.test(provider, async driver => {
       await scratch(driver, async directory => {
-        const postgres = provider === 'postgres' ? await startPostgres(directory) : undefined;
+        const cluster = join(directory, 'long-temporary-path-'.repeat(6));
+        if (provider === 'postgres') await mkdir(cluster);
+        const postgres = provider === 'postgres' ? await startPostgres(cluster) : undefined;
         try {
           const env = postgres?.env ?? fileStorage(directory);
           type Claimed = { claim: RevisionClaim; acquired: boolean; receiptAcquired: boolean; status?: string };
-          const workers = await Promise.allSettled(
-            ['left', 'right'].map(worker => start<Claimed>(directory, env, 'claim', worker)),
-          );
-          const results = workers.map(result => {
-            if (result.status === 'rejected') throw result.reason;
-            return result.value;
-          });
+          const results = await claimTogether<Claimed>(directory, env);
           const [winner] = results.filter(result => result.acquired);
           assert.ok(winner);
           assert.equal(results.filter(result => result.acquired).length, 1);
@@ -154,6 +201,27 @@ test('reopens_runtime_and_registry_on_both_drivers', { timeout: 150_000 }, async
         }
       });
     });
+  }
+});
+
+test('only encrypted Turso endpoints qualify as a configured remote database', () => {
+  for (const url of ['http://db.invalid', 'ws://db.invalid', 'libsql://db.invalid:8080?tls=0']) {
+    assert.throws(
+      () => openDatabase({ DATABASE_PROVIDER: 'turso', TURSO_DATABASE_URL: url, TURSO_AUTH_TOKEN: 'fixture' }),
+      /Invalid Turso connection/,
+    );
+  }
+  // A second valid backend forces selection to stop before opening a network connection.
+  for (const scheme of ['libsql', 'https', 'wss']) {
+    assert.throws(
+      () =>
+        openDatabase({
+          DATABASE_URL: 'postgresql://db.invalid/db',
+          TURSO_DATABASE_URL: scheme + '://db.invalid',
+          TURSO_AUTH_TOKEN: 'fixture',
+        }),
+      /Both Turso and PostgreSQL/,
+    );
   }
 });
 

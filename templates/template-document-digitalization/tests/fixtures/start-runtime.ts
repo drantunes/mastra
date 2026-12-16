@@ -2,9 +2,8 @@ import assert from 'node:assert/strict';
 import { createClient } from '@libsql/client';
 import { createStep, createWorkflow } from '@mastra/core/workflows';
 import { PostgresStore } from '@mastra/pg';
-import { access, writeFile } from 'node:fs/promises';
+import { once } from 'node:events';
 import { registerHooks } from 'node:module';
-import { setTimeout } from 'node:timers/promises';
 import { z } from 'zod';
 import { providerCalls } from './pipeline-profiles.ts';
 
@@ -82,7 +81,10 @@ async function main() {
       if (action === 'claim') {
         const worker = process.argv[3];
         assert.ok(worker === 'left' || worker === 'right');
-        await waitForClaimWorkers(worker);
+        assert.ok(process.send);
+        const release = once(process, 'message');
+        process.send('ready');
+        assert.equal((await release)[0], 'claim');
         const result = await registry.claimRevision({
           ...identity,
           runId: `maintenance-run-${worker}`,
@@ -121,21 +123,6 @@ async function main() {
   }
 }
 
-async function waitForClaimWorkers(worker: 'left' | 'right'): Promise<void> {
-  const other = worker === 'left' ? 'right' : 'left';
-  await writeFile(`claim-${worker}.ready`, '');
-  for (let attempt = 0; attempt < 200; attempt++) {
-    try {
-      await access(`claim-${other}.ready`);
-      return;
-    } catch (error) {
-      if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
-      await setTimeout(20);
-    }
-  }
-  throw new Error('The other revision claimant did not finish startup.');
-}
-
 async function libsqlMigrationVersions(query: string) {
   const url = process.env.MASTRA_STORAGE_URL;
   assert.ok(url);
@@ -147,4 +134,6 @@ async function libsqlMigrationVersions(query: string) {
   }
 }
 
-console.log(JSON.stringify(await main()));
+const result = await main();
+if (process.send) process.send(result);
+else console.log(JSON.stringify(result));

@@ -8,7 +8,8 @@ import { findSheetRow, reserveSheetRow, withSheetWriter, type SheetRowReservatio
 import type { RegistryDatabase } from '../storage/sql.ts';
 
 const inlineKeyRows = 1000;
-const keyRowsPerRead = 8000;
+// A full page of quoted UUIDs occupies under 1 MiB of the 2 MiB response budget.
+const keyRowsPerRead = 24_000;
 const fixedHeaders = ['revision_id', 'schema_version', 'source_reference'];
 const idSchema = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
 const extendedValue = z.object({
@@ -69,6 +70,9 @@ const keyPageSchema = z.object({
   ]),
 });
 
+type KeyLocations = Map<string, number | 'duplicate' | undefined>;
+type DeliveryResult = { reference: string } | { error: unknown };
+
 type RenewSheetWriter = (waitMs?: number) => Promise<void>;
 
 const fieldsMask =
@@ -93,6 +97,7 @@ export class GoogleSheetsDestination implements DocumentDestination {
   private readonly writerLeaseMs: number;
   private readonly headers: readonly string[];
   private readonly fields: readonly string[];
+  private collecting?: { rows: SheetRow[]; results: Promise<DeliveryResult[]> };
 
   constructor(id: string, sql: RegistryDatabase, options: GoogleSheetsDestinationOptions) {
     const { spreadsheetId, sheetId, lastRow, fields } = options;
@@ -141,36 +146,72 @@ export class GoogleSheetsDestination implements DocumentDestination {
 
   async deliver(record: DestinationRecord): Promise<string> {
     const values = this.toRow(record);
+    // Join deliveries only until the SQL grant arrives. Never reuse a scan across leases.
+    const batch = (this.collecting ??= this.startBatch());
+    const index = batch.rows.push(values) - 1;
+    if (batch.rows.length === 16) this.collecting = undefined;
+    const result = (await batch.results)[index]!;
+    if ('error' in result) throw result.error;
+    return result.reference;
+  }
+
+  private startBatch() {
+    const rows: SheetRow[] = [];
+    const sheet = { spreadsheetId: this.spreadsheetId, sheetId: this.sheetId };
+    const seal = () => {
+      if (this.collecting?.rows === rows) this.collecting = undefined;
+    };
+    const results = withSheetWriter(this.sql, sheet, this.writerLeaseMs, async renew => {
+      seal();
+      const locations =
+        rows.length > 1 && this.lastRow - 1 > inlineKeyRows
+          ? await this.readKeyPages(
+              rows.map(row => row[0]),
+              renew,
+            )
+          : undefined;
+      const outcomes: DeliveryResult[] = [];
+      for (const row of rows) {
+        try {
+          outcomes.push({ reference: await this.publish(row, renew, locations) });
+        } catch (error) {
+          outcomes.push({ error });
+        }
+      }
+      return outcomes;
+    }).finally(seal);
+    return { rows, results };
+  }
+
+  private async publish(values: SheetRow, renew: RenewSheetWriter, locations?: KeyLocations) {
     const valuesSha256 = rowDigest(values);
     const payload = { spreadsheetId: this.spreadsheetId, sheetId: this.sheetId, valuesSha256 };
-    return withSheetWriter(this.sql, payload, this.writerLeaseMs, async renew => {
-      const reserved = await reserveSheetRow(
-        this.sql,
-        { revisionId: record.revisionId, destinationId: this.id },
-        payload,
-        this.lastRow,
-      );
-      this.checkReservation(reserved, valuesSha256);
-      const { rowNumber } = reserved;
-      if (!(await this.isPublished(rowNumber, values, renew))) {
-        await renew();
-        await this.google.json(`${this.path}/values:batchUpdateByDataFilter`, {
-          json: {
-            valueInputOption: 'RAW',
-            data: [
-              {
-                dataFilter: this.filter(rowNumber - 1, rowNumber, values.length),
-                majorDimension: 'ROWS',
-                values: [values],
-              },
-            ],
-          },
-        });
-        if (!(await this.isPublished(rowNumber, values, renew, false)))
-          throw new DocumentIssue('destination_unavailable');
-      }
-      return this.reference(rowNumber);
-    });
+    const reserved = await reserveSheetRow(
+      this.sql,
+      { revisionId: values[0], destinationId: this.id },
+      payload,
+      this.lastRow,
+    );
+    this.checkReservation(reserved, valuesSha256);
+    const { rowNumber } = reserved;
+    if (!(await this.isPublished(rowNumber, values, renew, locations))) {
+      await renew();
+      await this.google.json(`${this.path}/values:batchUpdateByDataFilter`, {
+        json: {
+          valueInputOption: 'RAW',
+          data: [
+            {
+              dataFilter: this.filter(rowNumber - 1, rowNumber, values.length),
+              majorDimension: 'ROWS',
+              values: [values],
+            },
+          ],
+        },
+      });
+      if (!(await this.isPublished(rowNumber, values, renew, false)))
+        throw new DocumentIssue('destination_unavailable');
+    }
+    return this.reference(rowNumber);
   }
 
   private toRow(record: DestinationRecord): SheetRow {
@@ -201,7 +242,7 @@ export class GoogleSheetsDestination implements DocumentDestination {
     rowNumber: number,
     values: SheetRow,
     renew: RenewSheetWriter,
-    searchKeys = true,
+    searchKeys: KeyLocations | boolean = true,
   ): Promise<boolean> {
     const rowIndex = rowNumber - 1;
     const width = values.length;
@@ -216,11 +257,16 @@ export class GoogleSheetsDestination implements DocumentDestination {
     const matches = values.every((value, column) => matchesLiteral(row[column], value));
     if (!matches && row.some(occupied)) throw new DocumentIssue('destination_conflict');
     if (inlineKeys) checkDuplicateKey(rows, rowIndex, values[0]);
-    else if (searchKeys) await this.checkKeyPages(rowIndex, values[0], renew);
+    else if (searchKeys) {
+      const locations = searchKeys === true ? await this.readKeyPages([values[0]], renew) : searchKeys;
+      const location = locations.get(values[0]);
+      if (location !== undefined && location !== rowIndex) throw new DocumentIssue('destination_conflict');
+    }
     return matches;
   }
 
-  private async checkKeyPages(rowIndex: number, revisionId: string, renew: RenewSheetWriter) {
+  private async readKeyPages(revisionIds: string[], renew: RenewSheetWriter) {
+    const locations: KeyLocations = new Map(revisionIds.map(id => [id, undefined]));
     for (let start = 1; start < this.lastRow; start += keyRowsPerRead) {
       const end = Math.min(start + keyRowsPerRead, this.lastRow);
       await renew();
@@ -249,10 +295,13 @@ export class GoogleSheetsDestination implements DocumentDestination {
         throw new DocumentIssue('destination_unavailable');
       }
       // Values omits trailing blanks. Interior cells retain their position within the requested range.
-      if (keys.some((key, offset) => start + offset !== rowIndex && key === revisionId)) {
-        throw new DocumentIssue('destination_conflict');
+      for (const [offset, key] of keys.entries()) {
+        if (typeof key === 'string' && locations.has(key)) {
+          locations.set(key, locations.get(key) === undefined ? start + offset : 'duplicate');
+        }
       }
     }
+    return locations;
   }
 
   private async readGrid(

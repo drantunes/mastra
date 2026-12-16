@@ -137,7 +137,8 @@ async function assessDecision(
         ? correctValues(pipeline, review.values, review.issues, decision.corrections)
         : review.values;
     if (corrected) {
-      const verdict = await validate(pipeline, corrected, evidence);
+      const paths = decision.action === 'correct' ? decision.corrections.map(({ path }) => path) : [];
+      const verdict = await validate(pipeline, corrected, evidence, paths);
       const blocked =
         verdict.issues.some(issue => issue.severity === 'error') ||
         (verdict.issues.length > 0 && decision.action !== 'acknowledge');
@@ -156,7 +157,12 @@ async function assessDecision(
   return { ...review, status: 'review', issueCode: 'validation_unavailable' };
 }
 
-async function validate(pipeline: ResolvedPipeline, values: JsonObject, evidence: DocumentEvidence) {
+async function validate(
+  pipeline: ResolvedPipeline,
+  values: JsonObject,
+  evidence: DocumentEvidence,
+  correctedPaths: readonly string[] = [],
+) {
   const result = await pipeline.documentType.schema.safeParseAsync(structuredClone(values));
   if (!result.success) {
     return {
@@ -175,6 +181,7 @@ async function validate(pipeline: ResolvedPipeline, values: JsonObject, evidence
     validator.validate({
       values: structuredClone(normalized.data),
       evidence: structuredClone(evidence),
+      correctedPaths: [...correctedPaths],
     }),
   );
   // Keep working inputs while corrections are pending. Only persist normalized values for delivery.

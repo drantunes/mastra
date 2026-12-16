@@ -81,14 +81,13 @@ test('reviews agreements against independently cited effective dates from Reduct
     }
   });
   try {
-    const provider = createAgreementExtractionProvider(
-      new ReductoProvider('reducto', {
-        apiKey: 'reducto-test-key',
-        baseURL: server.baseURL,
-        selectCitationContext: selectAgreementCitationContext,
-      }),
-    );
-    const pipeline = registerPipelines(
+    const baseProvider = new ReductoProvider('reducto', {
+      apiKey: 'reducto-test-key',
+      baseURL: server.baseURL,
+      selectCitationContext: selectAgreementCitationContext,
+    });
+    const provider = createAgreementExtractionProvider(baseProvider);
+    const pipelines = registerPipelines(
       createDemoConfiguration({
         agreements: {
           provider,
@@ -98,8 +97,19 @@ test('reviews agreements against independently cited effective dates from Reduct
           ),
           destination: new LocalJsonDestination('demo-citations-archive', tmpdir()),
         },
+        orders: {
+          provider: baseProvider,
+          source: new LocalFolderSource('order-source', tmpdir()),
+          destination: new LocalJsonDestination('order-archive', tmpdir()),
+        },
       }),
-    ).get('agreements')!;
+    );
+    const pipeline = pipelines.get('agreements')!;
+    const orders = pipelines.get('purchase-orders')!;
+    assert.equal(orders.provider, baseProvider);
+    assert.equal(pipeline.provider, provider);
+    assert.notEqual(orders.provider.id, provider.id);
+    assert.equal(createAgreementExtractionProvider(baseProvider, 'legacy').id, 'legacy');
     const bytes = await readFile(new URL('./fixtures/demo/harbor-maintenance-agreement.pdf', import.meta.url));
     const extract = () => provider.extract({ bytes, mimeType: 'application/pdf' }, pipeline.extractionSchema);
 
@@ -141,6 +151,47 @@ test('reviews agreements against independently cited effective dates from Reduct
         .disposition,
       'pass',
     );
+
+    const subject = first.content + ', subject to confirmation by the reviewing operator.';
+    const labeled = `The effective date is ${original}`;
+    const prefix = `Subject to confirmation, the effective date is ${original}.`;
+    const joined = `${labeled} and is subject to confirmation.`;
+    for (const [text, parent, requiresConfirmation] of [
+      [first.content, first.content, false],
+      [`Effective date ${original}`, '', false],
+      [`The effective date is ${original}`, '', false],
+      [original, `The effective date is ${original}`, false],
+      [prefix, '', true],
+      [joined, '', true],
+      [original, `private-note | ${prefix} | private-note`, true],
+      [labeled, prefix, true],
+      [original, joined, true],
+      [labeled, joined, true],
+      [labeled, `Renewal is subject to confirmation. ${labeled}.`, false],
+      [labeled, `${labeled} and renewal is subject to confirmation.`, false],
+      [labeled, `${labeled} and is not subject to confirmation.`, false],
+      [subject, '', true],
+      [first.content, subject, true],
+      [original, subject, true],
+      [first.content, first.content + '. Renewal is subject to confirmation.', false],
+    ] as const) {
+      const context = selectAgreementCitationContext('/effectiveDateOccurrences/0/passage', text, parent);
+      assert.doesNotMatch(context ?? '', /private-note/);
+      const record = {
+        values: clean.values,
+        evidence: { ...held.evidence, '/effectiveDate': [{ page: 1, text, context }] },
+      };
+      assert.deepEqual(
+        evaluateDemoRecord(pipeline, record).issues.map(issue => issue.code),
+        requiresConfirmation ? ['effective_date_confirmation_required'] : [],
+        text,
+      );
+      assert.equal(evaluateDemoRecord(pipeline, { ...record, correctedPaths: ['/effectiveDate'] }).disposition, 'pass');
+      assert.equal(
+        evaluateDemoRecord(pipeline, { ...record, correctedPaths: ['/customer'] }).disposition,
+        requiresConfirmation ? 'review' : 'pass',
+      );
+    }
 
     const unconfirmed = await extract();
     assert.deepEqual(unconfirmed.evidence['/effectiveDate'], []);

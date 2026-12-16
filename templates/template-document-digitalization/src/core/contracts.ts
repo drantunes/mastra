@@ -84,7 +84,12 @@ export interface ValidationIssue {
 
 export interface DocumentValidator {
   readonly id: string;
-  validate(record: { readonly values: JsonObject; readonly evidence: DocumentEvidence }): readonly ValidationIssue[];
+  validate(record: {
+    readonly values: JsonObject;
+    readonly evidence: DocumentEvidence;
+    /** Fields explicitly submitted in the current authorized correction. */
+    readonly correctedPaths?: readonly string[];
+  }): readonly ValidationIssue[];
 }
 
 export interface DestinationRecord {

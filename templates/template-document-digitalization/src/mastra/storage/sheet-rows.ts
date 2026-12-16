@@ -67,22 +67,24 @@ export async function withSheetWriter<T>(
 ): Promise<T> {
   const key = [spreadsheetId, sheetId, randomUUID()] as const;
   const now = Date.now();
+  const deadline = now + leaseMs;
   const [owned] = await sql.query<{ owner_token: string }>(
     `INSERT INTO document_sheet_writer_leases (spreadsheet_id, sheet_id, owner_token, expires_at)
      VALUES ($1, $2, $3, $4) ON CONFLICT (spreadsheet_id, sheet_id) DO UPDATE
      SET owner_token = excluded.owner_token, expires_at = excluded.expires_at
      WHERE document_sheet_writer_leases.expires_at <= $5 RETURNING owner_token`,
-    [...key, new Date(now + leaseMs).toISOString(), new Date(now).toISOString()],
+    [...key, new Date(deadline).toISOString(), new Date(now).toISOString()],
   );
-  if (!owned) throw new DocumentIssue('destination_unavailable');
+  if (!owned || Date.now() >= deadline) throw new DocumentIssue('destination_unavailable');
   const owner = 'spreadsheet_id = $1 AND sheet_id = $2 AND owner_token = $3';
   const renew = async (waitMs = 0) => {
     const now = Date.now();
+    const deadline = now + leaseMs + waitMs;
     const [current] = await sql.query<{ owner_token: string }>(
       `UPDATE document_sheet_writer_leases SET expires_at = $4 WHERE ${owner} AND expires_at > $5 RETURNING owner_token`,
-      [...key, new Date(now + leaseMs + waitMs).toISOString(), new Date(now).toISOString()],
+      [...key, new Date(deadline).toISOString(), new Date(now).toISOString()],
     );
-    if (!current) throw new DocumentIssue('destination_unavailable');
+    if (!current || Date.now() >= deadline) throw new DocumentIssue('destination_unavailable');
   };
   try {
     const result = await operation(renew);

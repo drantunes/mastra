@@ -41,6 +41,11 @@ test('nested lossy Zod constraints require an extraction representation with a f
     z.string().transform(value => value.toUpperCase()),
     z.string().pipe(z.string().min(4)),
     z.string().regex(/^tx-/i),
+    z.string().regex(/INV-/),
+    z.string().regex(/^INV-/),
+    z.string().regex(/INV-$/),
+    z.string().regex(/^INV-|PO-$/),
+    z.string().regex(/^INV-\$/),
     z.date(),
   ]) {
     assert.throws(
@@ -48,6 +53,15 @@ test('nested lossy Zod constraints require an extraction representation with a f
       /#\/properties\/equipment\/properties\/detail.*explicit extractionSchema/,
     );
   }
+});
+
+test('a fully anchored alternative preserves complete identifiers', () => {
+  const code = /^(?:INV|PO)-\d+$/;
+  const schema = z.object({ code: z.string().regex(code) });
+  const pipeline = registerWith({ schema }).get('maintenance')!;
+  assert.deepEqual((pipeline.extractionSchema.properties as JsonObject).code, { type: 'string', pattern: code.source });
+  assert.equal(schema.safeParse({ code: 'INV-2041' }).success, true);
+  assert.equal(schema.safeParse({ code: 'INV-' }).success, false);
 });
 
 test('an explicit extraction representation keeps constraints active for runtime validation', () => {

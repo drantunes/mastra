@@ -3,7 +3,8 @@ import { readFile } from 'node:fs/promises';
 import { z } from 'zod';
 import type { JsonValue } from '../src/core/contracts.ts';
 import { sortKeys } from '../src/core/json.ts';
-import { GoogleClient, readGoogleBody } from '../src/mastra/google/client.ts';
+import { readBoundedBody } from '../src/core/response.ts';
+import { GoogleClient } from '../src/mastra/google/client.ts';
 import { GoogleDriveSource } from '../src/mastra/sources/google-drive.ts';
 import { openDatabase } from '../src/mastra/storage/database.ts';
 import { SqlDocumentRegistry, type RevisionIdentity } from '../src/mastra/storage/registry.ts';
@@ -196,7 +197,7 @@ async function api(access: ReturnType<typeof readAccess>, path: string, authenti
 async function apiJson(access: ReturnType<typeof readAccess>, path: string): Promise<unknown> {
   const result = await api(access, path);
   requireCheck(result.ok, 'workflow_api_read_unavailable');
-  return JSON.parse((await readGoogleBody(result, 2 * 1024 * 1024, 'source_unavailable')).toString('utf8'));
+  return JSON.parse((await readBoundedBody(result, 2 * 1024 * 1024, 'source_unavailable')).toString('utf8'));
 }
 
 async function workflowRun(access: ReturnType<typeof readAccess>, workflow: string, runId: string) {
@@ -221,50 +222,77 @@ function literal(cell: { userEnteredValue?: Record<string, unknown>; effectiveVa
   return value;
 }
 
-async function readRows(target: Target, access: ReturnType<typeof readAccess>) {
+export async function readSheetRows(
+  target: Pick<Target, 'worksheet' | 'spreadsheetId' | 'sheetId' | 'lastRow' | 'fields'>,
+  google: GoogleClient,
+) {
   const columns = ['revision_id', 'schema_version', 'source_reference', ...target.fields];
   const tab = `'${target.worksheet.replaceAll("'", "''")}'`;
-  const params = new URLSearchParams({
-    ranges: `${tab}!A1:${String.fromCharCode(64 + columns.length)}${target.lastRow}`,
-    fields:
-      'spreadsheetId,sheets(properties(sheetId,title),data(startRow,startColumn,rowData(values(userEnteredValue,effectiveValue))))',
-  });
+  const lastColumn = String.fromCharCode(64 + columns.length);
   const keyValues = z.record(z.string(), z.unknown()).optional();
-  const result = z
-    .object({
-      spreadsheetId: identifier,
-      sheets: z.tuple([
-        z.object({
-          properties: z.object({ sheetId: z.int(), title: z.string() }),
-          data: z.tuple([
-            z.object({
-              startRow: z.literal(0).optional(),
-              startColumn: z.literal(0).optional(),
-              rowData: z.array(
+  const grid = z.object({
+    spreadsheetId: identifier,
+    sheets: z.tuple([
+      z.object({
+        properties: z.object({
+          sheetId: z.int().nonnegative().default(0),
+          title: z.string(),
+          gridProperties: z.object({ rowCount: z.int().positive() }),
+        }),
+        data: z.tuple([
+          z.object({
+            startRow: z.int().nonnegative().default(0),
+            startColumn: z.literal(0).optional(),
+            rowData: z
+              .array(
                 z.object({
                   values: z.array(z.object({ userEnteredValue: keyValues, effectiveValue: keyValues })).default([]),
                 }),
-              ),
-            }),
-          ]),
-        }),
-      ]),
-    })
-    .parse(
-      await new GoogleClient('sheets', access.google).json(`/v4/spreadsheets/${target.spreadsheetId}`, { params }),
+              )
+              .default([]),
+          }),
+        ]),
+      }),
+    ]),
+  });
+
+  async function readRange(start: number, end: number) {
+    const params = new URLSearchParams({
+      ranges: `${tab}!A${start}:${lastColumn}${end}`,
+      fields:
+        'spreadsheetId,sheets(properties(sheetId,title,gridProperties(rowCount)),data(startRow,startColumn,rowData(values(userEnteredValue,effectiveValue))))',
+    });
+    const result = grid.parse(await google.json(`/v4/spreadsheets/${target.spreadsheetId}`, { params }));
+    const [sheet] = result.sheets;
+    const [data] = sheet.data;
+    requireCheck(
+      result.spreadsheetId === target.spreadsheetId &&
+        sheet.properties.sheetId === target.sheetId &&
+        sheet.properties.title === target.worksheet &&
+        data.startRow === start - 1 &&
+        data.rowData.length <= end - start + 1,
+      'sheet_binding_mismatch',
     );
-  const [sheet] = result.sheets;
-  requireCheck(
-    result.spreadsheetId === target.spreadsheetId &&
-      sheet.properties.sheetId === target.sheetId &&
-      sheet.properties.title === target.worksheet,
-    'sheet_binding_mismatch',
-  );
-  const rows = sheet.data[0].rowData.map(({ values }) => columns.map((_, index) => literal(values[index])));
+    return { rows: data.rowData, rowCount: sheet.properties.gridProperties.rowCount };
+  }
+
+  const initial = await readRange(1, target.lastRow);
+  requireCheck(initial.rowCount >= target.lastRow, 'sheet_binding_mismatch');
+  const rows = initial.rows.map(({ values }) => columns.map((_, index) => literal(values[index])));
   requireCheck(
     columns.every((header, index) => rows[0]?.[index] === header),
     'sheet_headers_mismatch',
   );
+  // Row allocation stops at lastRow, but the proof covers every managed column to the grid's end.
+  const pageSize = 1000;
+  for (let start = target.lastRow + 1; start <= initial.rowCount; start += pageSize) {
+    const page = await readRange(start, Math.min(start + pageSize - 1, initial.rowCount));
+    requireCheck(page.rowCount === initial.rowCount, 'sheet_binding_mismatch');
+    requireCheck(
+      !page.rows.some(row => row.values.some(cell => cell.userEnteredValue || cell.effectiveValue)),
+      'sheet_data_beyond_last_row',
+    );
+  }
   return rows;
 }
 
@@ -309,7 +337,7 @@ export async function readLiveEvidence(family: Backend, target: Target, stage: P
     const drive = new GoogleDriveSource(target.sourceId, { ...access.google, folderId: target.folderId });
     const [{ revisions, continuationToken }, rows, scheduleStatus, triggerResult] = await Promise.all([
       drive.listPage(),
-      readRows(target, access),
+      readSheetRows(target, new GoogleClient('sheets', access.google)),
       workflowRun(access, SCAN_WORKFLOW_ID, target.scheduleRunId),
       apiJson(access, `/api/schedules/${target.scheduleId}/triggers?limit=100`),
     ]);

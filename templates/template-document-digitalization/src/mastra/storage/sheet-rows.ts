@@ -35,7 +35,16 @@ export function reserveSheetRow(
 ): Promise<SheetRowReservation> {
   return sql.write(async tx => {
     const existing = await findSheetRow(tx, identity);
-    if (existing) return existing;
+    if (existing) {
+      if (
+        existing.spreadsheetId !== spreadsheetId ||
+        existing.sheetId !== sheetId ||
+        existing.valuesSha256 !== valuesSha256
+      ) {
+        throw new DocumentIssue('destination_conflict');
+      }
+      return existing;
+    }
 
     // Writers allocate under the shared database lock. No remote call holds this transaction open.
     const [top] = await tx.query<{ rowNumber: number }>(

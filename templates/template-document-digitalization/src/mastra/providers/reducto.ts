@@ -11,6 +11,7 @@ import type {
   JsonValue,
 } from '../../core/contracts.ts';
 import { checkReductoExtractionSchema } from '../../core/reducto-schema.ts';
+import { readBoundedBody } from '../../core/response.ts';
 import { DocumentIssue } from '../../core/issues.ts';
 
 const mimeExtensions = new Map([
@@ -22,6 +23,13 @@ const mimeExtensions = new Map([
 ]);
 
 const jobReference = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/);
+const jobSchema = z.object({
+  type: z.literal('Extract').nullish(),
+  status: z.enum(['Pending', 'Idle', 'Completed', 'Failed']),
+  result: z.unknown().optional(),
+});
+const resultOrigin = 'https://storage.reducto.ai';
+const maxResultBytes = 32 * 1024 * 1024;
 const unitRange = z.number().min(0).max(1);
 const citationSchema = z.object({
   bbox: z.object({
@@ -133,7 +141,7 @@ export class ReductoProvider implements ExtractionProvider {
 
     const job = jobReference.safeParse(isObject(response) ? response.job_id : undefined);
     if (job.success) await execution?.recordJobId(job.data);
-    return normalizeResult(response, this.selectCitationContext);
+    return normalizeResult(response, this.selectCitationContext, signal);
   }
 
   async retrieve(jobId: string, signal?: AbortSignal) {
@@ -144,12 +152,11 @@ export class ReductoProvider implements ExtractionProvider {
     const response = await this.readJob(jobId, timeout, deadline).catch(() => {
       throw new DocumentIssue('provider_outcome_unknown');
     });
-    if (response.status === 'Failed') throw new DocumentIssue('provider_rejected');
-    if (response.status !== 'Completed') return undefined;
-    if ('type' in response && response.type && response.type !== 'Extract') {
-      throw new DocumentIssue('provider_invalid_response');
-    }
-    return normalizeResult(response.result, this.selectCitationContext, jobId);
+    const job = jobSchema.safeParse(response);
+    if (!job.success) throw new DocumentIssue('provider_invalid_response');
+    if (job.data.status === 'Failed') throw new DocumentIssue('provider_rejected');
+    if (job.data.status !== 'Completed') return undefined;
+    return normalizeResult(job.data.result, this.selectCitationContext, deadline, jobId);
   }
 
   private async readJob(jobId: string, timeout: number, signal: AbortSignal) {
@@ -200,25 +207,50 @@ function requirePrivateDiagnostics() {
   if (process.env.DEBUG === 'true') throw new DocumentIssue('provider_rejected');
 }
 
-function normalizeResult(
-  response: unknown,
-  selectCitationContext: CitationContextSelector | undefined,
-  expectedJobId?: string,
-): ExtractionResult {
-  const parsed = envelopeSchema.safeParse(response);
-  if (!parsed.success) throw new DocumentIssue('provider_invalid_response');
-  const { result, job_id, usage } = parsed.data;
-  if (expectedJobId && job_id && expectedJobId !== job_id) throw new DocumentIssue('provider_invalid_response');
-  if (expectedJobId && parsed.data.response_type === undefined) throw new DocumentIssue('provider_invalid_response');
-  // A signed carrier is a direct result envelope in both extraction formats.
-  if (
+function isSignedResult(result: JsonValue): result is JsonObject & { type: 'url'; result_id: string; url: string } {
+  // An extracted business record can itself have type and url fields.
+  return (
     isJsonObject(result) &&
     result.type === 'url' &&
     typeof result.result_id === 'string' &&
     typeof result.url === 'string'
-  ) {
-    throw new DocumentIssue('provider_invalid_response');
+  );
+}
+
+async function downloadResult(address: string, signal: AbortSignal): Promise<JsonValue> {
+  try {
+    const url = new URL(address);
+    if (url.origin !== resultOrigin || url.protocol !== 'https:' || url.username || url.password)
+      throw new DocumentIssue('provider_invalid_response');
+    // The signed URL is the only credential. Never send SDK headers or follow redirects.
+    const response = await fetch(url, { signal, redirect: 'manual', credentials: 'omit' });
+    if (response.status !== 200 || Number(response.headers.get('content-length')) > maxResultBytes) {
+      await response.body?.cancel().catch(() => {});
+      throw new DocumentIssue('provider_invalid_response');
+    }
+    const body = await readBoundedBody(response, maxResultBytes, 'provider_invalid_response');
+    const data = z.json().parse(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body)));
+    if (isSignedResult(data)) throw new DocumentIssue('provider_invalid_response');
+    return data;
+  } catch {
+    throw new DocumentIssue(signal.aborted ? 'provider_outcome_unknown' : 'provider_invalid_response');
   }
+}
+
+async function normalizeResult(
+  response: unknown,
+  selectCitationContext: CitationContextSelector | undefined,
+  signal: AbortSignal,
+  expectedJobId?: string,
+): Promise<ExtractionResult> {
+  const parsed = envelopeSchema.safeParse(response);
+  if (!parsed.success) throw new DocumentIssue('provider_invalid_response');
+  const { job_id, usage } = parsed.data;
+  if (expectedJobId && job_id && expectedJobId !== job_id) throw new DocumentIssue('provider_invalid_response');
+  if (expectedJobId && parsed.data.response_type === undefined) throw new DocumentIssue('provider_invalid_response');
+  const result = isSignedResult(parsed.data.result)
+    ? await downloadResult(parsed.data.result.url, signal)
+    : parsed.data.result;
   const record = Array.isArray(result) && result.length === 1 ? result[0] : result;
   if (record === undefined || !isJsonObject(record)) throw new DocumentIssue('provider_invalid_response');
 

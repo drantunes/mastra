@@ -4,11 +4,13 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { z } from 'zod';
+import { readSheetRows } from '../scripts/live-evidence.ts';
+import { GoogleClient } from '../src/mastra/google/client.ts';
 import { DocumentIssue } from '../src/core/issues.ts';
 import { GoogleSheetsDestination } from '../src/mastra/destinations/google-sheets.ts';
 import { openDatabase } from '../src/mastra/storage/database.ts';
 import { migrateRegistry } from '../src/mastra/storage/migrations.ts';
-import { withSheetWriter } from '../src/mastra/storage/sheet-rows.ts';
+import { findSheetRow, reserveSheetRow, withSheetWriter } from '../src/mastra/storage/sheet-rows.ts';
 import { GoogleDriveSource } from '../src/mastra/sources/google-drive.ts';
 import { SqlDocumentRegistry, type RevisionClaim, type RevisionIdentity } from '../src/mastra/storage/registry.ts';
 import type { RegistryDatabase } from '../src/mastra/storage/sql.ts';
@@ -147,6 +149,49 @@ function resultValues(row: RevisionClaim) {
     '[{"quantity":3,"sku":"sprocket"}]',
   ];
 }
+
+test('live evidence rejects duplicate and stray cells beyond the delivery range', async t => {
+  const google = await startGoogle(1006);
+  t.after(() => google.close());
+  google.replies.sheetId = 0;
+  const client = new GoogleClient('sheets', { env: google.localEnv, fetch: google.transport });
+  const target = { spreadsheetId, sheetId: 0, worksheet: 'Orders', lastRow: 4, fields: ['order_id', 'items'] };
+  for (const row of [2, 3, 4]) google.cell(row, 1, { stringValue: 'id-' + row });
+  assert.equal((await readSheetRows(target, client)).length, 4);
+  for (const [row, column] of [
+    [5, 1],
+    [1006, 5],
+  ]) {
+    google.cell(row, column, { stringValue: 'id-2' });
+    await assert.rejects(readSheetRows(target, client), { code: 'sheet_data_beyond_last_row' });
+    google.clearCell(row, column);
+  }
+});
+
+test('Drive root uses its canonical parent and reuses undated credentials until a 401', async t => {
+  const google = await startGoogle();
+  t.after(() => google.close());
+  const file = driveFile('file', pdf('root'));
+  google.replies.pages = [[file]];
+  google.replies.undated = true;
+  const source = () =>
+    new GoogleDriveSource(driveSourceId, {
+      folderId: 'root',
+      connectionId: driveConnection,
+      env: google.platformEnv,
+      fetch: google.transport,
+    });
+  const drive = source();
+  const [revision] = (await drive.listPage()).revisions;
+  const limits = { maxBytes: 1000, maxConcurrentRuns: 1 };
+  assert.deepEqual((await drive.download(revision, limits)).bytes, file.bytes);
+  assert.equal(google.calls.credentials.length, 1);
+  google.replies.rejectNextMediaToken = true;
+  await drive.download(revision, limits);
+  assert.equal(google.calls.credentials.length, 2);
+  file.metadataAfterMedia = { parents: ['other'] };
+  await assert.rejects(source().download(revision, limits), { code: 'source_changed' });
+});
 
 test('reads_private_paginated_drive_in_both_modes', async t => {
   await proof(t, async context => {
@@ -497,9 +542,10 @@ test('concurrent deliveries share one key scan and still verify each reserved ro
       try {
         await migrateRegistry(database.registry);
         const registry = new SqlDocumentRegistry(database.registry);
+        google.replies.sheetId = 0;
         const destination = new GoogleSheetsDestination(sheetsDestinationId, database.registry, {
           spreadsheetId,
-          sheetId,
+          sheetId: 0,
           lastRow,
           fields: sheetFields,
           env: google.localEnv,
@@ -532,6 +578,15 @@ test('concurrent deliveries share one key scan and still verify each reserved ro
         google.clearCell(lastRow, 1);
         await destination.deliver(records[3]!);
         assert.deepEqual(google.keyRows(records[3]!.revisionId), [5]);
+        const key = { revisionId: records[0].revisionId, destinationId: destination.id };
+        const reservation = await findSheetRow(database.registry, key);
+        assert.ok(reservation);
+        assert.deepEqual(await reserveSheetRow(database.registry, key, reservation, lastRow), reservation);
+        for (const mismatch of [{ spreadsheetId: 'another' }, { sheetId: 1 }, { valuesSha256: 'a'.repeat(64) }]) {
+          await assert.rejects(reserveSheetRow(database.registry, key, { ...reservation, ...mismatch }, lastRow), {
+            code: 'destination_conflict',
+          });
+        }
       } finally {
         await database.close();
       }

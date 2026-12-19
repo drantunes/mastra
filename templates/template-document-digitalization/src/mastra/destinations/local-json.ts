@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, mkdir, mkdtemp, open, realpath, rename, rm, rmdir, stat } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, rmdir, stat } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import type { DestinationRecord, DocumentDestination } from '../../core/contracts.ts';
@@ -21,6 +21,7 @@ export class LocalJsonDestination implements DocumentDestination {
   async find(record: DestinationRecord) {
     const revisionId = z.uuid().parse(record.revisionId);
     if (!(await isDirectory(this.directory, 'destination_unavailable'))) return undefined;
+    await cleanInterruptedWrites(this.directory, revisionId);
     return this.findPublished(revisionId, recordBytes(record));
   }
 
@@ -34,7 +35,7 @@ export class LocalJsonDestination implements DocumentDestination {
       throw new DocumentIssue('destination_unavailable');
     }
 
-    const staging = await mkdtemp(join(this.directory, `.${revisionId}.`));
+    const staging = await mkdtemp(join(this.directory, `.${revisionId}.${process.pid}.`));
     try {
       const file = await open(join(staging, filename), 'wx', 0o600);
       try {
@@ -89,6 +90,32 @@ export class LocalJsonDestination implements DocumentDestination {
     } finally {
       await file.close();
     }
+  }
+}
+
+async function cleanInterruptedWrites(directory: string, revisionId: string) {
+  const prefix = `.${revisionId}.`;
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !entry.name.startsWith(prefix)) continue;
+    const staging = join(directory, entry.name);
+    const match = /^(?:([1-9]\d{0,9})\.)?[a-zA-Z0-9]{6}$/.exec(entry.name.slice(prefix.length));
+    if (!match) continue;
+    if (match[1]) {
+      // PID ownership is part of the name from mkdir onwards. Never expire a slow live writer.
+      try {
+        process.kill(Number(match[1]), 0);
+        continue;
+      } catch (error) {
+        if (!hasCode(error, 'ESRCH')) continue;
+      }
+    } else {
+      // Older versions did not record an owner. Allow an upgrade grace period.
+      const info = await lstat(staging).catch(error => {
+        if (!hasCode(error, 'ENOENT')) throw error;
+      });
+      if (!info || Date.now() - info.mtimeMs < 24 * 60 * 60_000) continue;
+    }
+    await rm(staging, { recursive: true, force: true });
   }
 }
 

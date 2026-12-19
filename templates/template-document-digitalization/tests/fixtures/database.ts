@@ -18,7 +18,7 @@ export async function testDatabaseDrivers(
   run: (directory: string, env: NodeJS.ProcessEnv, driver: 'local' | 'postgres', context: TestContext) => Promise<void>,
 ) {
   for (const driver of ['local', 'postgres'] as const) {
-    await t.test(driver, { timeout: 45_000 }, async context => {
+    await t.test(driver, { timeout: driver === 'postgres' ? 120_000 : 45_000 }, async context => {
       const directory = await mkdtemp(join(tmpdir(), 'document-profile-'));
       try {
         const postgres = driver === 'postgres' ? await startPostgres(directory) : undefined;

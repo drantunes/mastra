@@ -100,6 +100,7 @@ export interface DocumentRegistry extends DocumentReviewStore {
   claimContent(claim: RevisionClaim, contentHash: string): Promise<'canonical' | 'duplicate' | 'stale'>;
   getAttempt(revisionId: string): Promise<ExtractionAttempt | undefined>;
   beginAttempt(claim: WorkerFence, providerId: string): Promise<boolean>;
+  requeueUnsubmitted(claim: WorkerFence, now: string): Promise<boolean>;
   recordJobId(claim: WorkerFence, jobId: string): Promise<boolean>;
   finishWork(claim: WorkerFence, outcome: ExtractionOutcome, expectedStatus?: 'processing' | 'held'): Promise<boolean>;
   closeTerminalRun(claim: RevisionClaim): Promise<void>;
@@ -347,6 +348,26 @@ export class SqlDocumentRegistry extends SqlDocumentReviewStore implements Docum
         [claim.id, providerId],
       );
       return Boolean(intent);
+    });
+  }
+
+  async requeueUnsubmitted(claim: WorkerFence, now: string): Promise<boolean> {
+    return this.sql.write(async tx => {
+      if (!(await this.isWorkerCurrent(tx, claim))) return false;
+      const [intent] = await tx.query<{ revision_id: string }>(
+        `DELETE FROM document_extraction_attempts
+         WHERE revision_id = $1 AND attempt = 1 AND status = 'intent' AND provider_job_id IS NULL RETURNING revision_id`,
+        [claim.id],
+      );
+      if (!intent) return false;
+      // A canceled native run is terminal. Keep the revision and its content claim for a fresh dispatch.
+      const [updated] = await tx.query<{ id: string }>(
+        `UPDATE document_revisions SET status = 'discovered', holds_capacity = 0, lease_expires_at = $5,
+          run_id = $6, worker_version = 0, issue_code = NULL WHERE ${processingFence} RETURNING id`,
+        [...workerKey(claim), now, randomUUID()],
+      );
+      if (!updated) throw new Error('Could not requeue the unsubmitted revision.');
+      return true;
     });
   }
 

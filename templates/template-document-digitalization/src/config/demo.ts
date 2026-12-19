@@ -19,8 +19,9 @@ const calendarDate = z.iso.date();
 const decimal = z.string().regex(/^\d+(?:\.\d+)?$/);
 const nonempty = z.string().regex(/^\s*\S[\s\S]*$/);
 const orderCurrency = { code: 'KWD', fractionDigits: 3 } as const;
-const effectiveDateCitation = /\b(?:effective\s+date|commencement)(?:\s*:\s*|\s+(?:is\s+)?)(\d{4}-\d{2}-\d{2})\b/gi;
-const signatureDateCitation = /\b(?:signed\s+on|executed)(?:\s*:\s*|\s+)(\d{4}-\d{2}-\d{2})\b/gi;
+const effectiveDateCitation =
+  /\b(?:effective\s+date|commencement(?:\s+date)?)(?:\s*:\s*|\s+(?:is\s+)?)(\d{4}-\d{2}-\d{2})\b/gi;
+const signatureDateCitation = /\b(?:signed\s+on|executed|signature\s+date)(?:\s*:\s*|\s+)(\d{4}-\d{2}-\d{2})\b/gi;
 
 const agreementSchema = z.strictObject({
   agreementId: nonempty,
@@ -227,7 +228,7 @@ function confirmationRange(block: string, match: RegExpExecArray) {
 function requiresConfirmation({ text, context }: FieldEvidence) {
   if (!text) return false;
   const passage = citationText(text);
-  if (Array.from(passage.matchAll(effectiveDateCitation)).some(match => confirmationRange(passage, match))) return true;
+  if (dateMatches(passage, effectiveDateCitation).some(match => confirmationRange(passage, match))) return true;
   if (!context) return false;
   const block = citationText(context);
   const matched = anchoredDateMatches(passage, block, effectiveDateCitation);
@@ -261,13 +262,26 @@ export function selectAgreementCitationContext(path: string, text: string, paren
   return [excerpt, ...otherDates.values()].join(' | ');
 }
 
+function dateMatches(block: string, labeledDate: RegExp) {
+  const matches = Array.from(block.matchAll(labeledDate));
+  if (labeledDate !== effectiveDateCitation) return matches;
+  return matches.filter(match => {
+    const before = block.slice(0, match.index);
+    const after = block.slice(match.index + match[0].length);
+    return (
+      !/\b(?:withdrawn draft|draft \(withdrawn\))\s*[:–—-]?\s*(?:the )?$/.test(before) &&
+      !/^\s*\(withdrawn draft\)/.test(after)
+    );
+  });
+}
+
 function anchoredDateMatches(passage: string, block: string, labeledDate: RegExp) {
   if (!passage) return undefined;
   const start = block.indexOf(passage);
   if (start === -1) return undefined;
 
   const end = start + passage.length;
-  const matches = Array.from(block.matchAll(labeledDate));
+  const matches = dateMatches(block, labeledDate);
   if (block.indexOf(passage, start + 1) !== -1) {
     // A repeated bare date can belong to another role. A repeated labeled passage
     // still establishes its role, including a condition attached to just one copy.
@@ -289,7 +303,7 @@ function anchoredDateMatches(passage: string, block: string, labeledDate: RegExp
 function associatedDates({ page, text, context }: FieldEvidence, labeledDate: RegExp): string[] {
   if (!(page > 0) || !text?.trim()) return [];
   const passage = citationText(text);
-  const direct = Array.from(passage.matchAll(labeledDate), match => match[1]);
+  const direct = dateMatches(passage, labeledDate).map(match => match[1]);
   if (!context || !passage) return direct;
 
   const anchored = anchoredDateMatches(passage, citationText(context), labeledDate);

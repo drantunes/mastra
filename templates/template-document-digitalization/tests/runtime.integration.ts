@@ -148,6 +148,30 @@ test('registers_two_pipeline_profiles', async t => {
   });
 });
 
+test('a server configuration error releases database connections before returning', { timeout: 120_000 }, async t => {
+  await scratch(t, async directory => {
+    const postgres = await startPostgres(directory);
+    const previous = process.env;
+    try {
+      process.env = { ...postgres.env, MASTRA_TELEMETRY_DISABLED: '1', DOCUMENT_OPERATOR_TOKENS: 'invalid' };
+      await assert.rejects(import('../src/mastra/index.ts'), /DOCUMENT_OPERATOR_TOKENS/);
+      const observer = openDatabase(postgres.env);
+      try {
+        const others = await observer.registry.query(
+          `SELECT pid FROM pg_stat_activity
+           WHERE datname = current_database() AND backend_type = 'client backend' AND pid <> pg_backend_pid()`,
+        );
+        assert.deepEqual(others, []);
+      } finally {
+        await observer.close();
+      }
+    } finally {
+      process.env = previous;
+      await postgres.stop();
+    }
+  });
+});
+
 test('reopens_runtime_and_registry_on_both_drivers', { timeout: 150_000 }, async t => {
   for (const provider of ['local', 'postgres']) {
     await t.test(provider, async driver => {

@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile as execFileCallback, fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
 import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,7 +17,7 @@ import type { RevisionClaim, RevisionIdentity, RevisionStatus } from '../src/mas
 import { deferredDocumentRuns, nativeState } from '../src/mastra/workflows/extract-document.ts';
 import { DOCUMENT_WORKFLOW_ID, SCAN_WORKFLOW_ID } from '../src/mastra/workflows/index.ts';
 import { testDatabaseDrivers } from './fixtures/database.ts';
-import { identity, localSource, openIntake, pdf, until } from './fixtures/intake-runtime.ts';
+import { identity, localSource, openIntake, pdf, pipelineId, until } from './fixtures/intake-runtime.ts';
 import { extraction, stallResponse, startReducto } from './fixtures/reducto-server.ts';
 
 type Intake = Awaited<ReturnType<typeof openIntake>>;
@@ -96,13 +95,32 @@ function gate() {
   return { wait, release };
 }
 
+async function openIntakePair(first: Parameters<typeof openIntake>[0], second = first): Promise<[Intake, Intake]> {
+  const app = await openIntake(first);
+  try {
+    return [app, await openIntake(second)];
+  } catch (error) {
+    await app.close();
+    throw error;
+  }
+}
+
 function startIntakeProcess(cwd: string, env: NodeJS.ProcessEnv, args: string[]) {
   const child = fork(intakeFixture, args, {
     cwd,
     env: { PATH: process.env.PATH, MASTRA_TELEMETRY_DISABLED: '1', ...env },
     stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
   });
-  const exited = once(child, 'exit');
+  let failure: Error | undefined;
+  child.on('error', error => {
+    failure = error;
+  });
+  const closed = new Promise<NodeJS.Signals | null>(resolve =>
+    child.once('close', (code, signal) => {
+      failure ??= new Error(`Intake worker exited before the checkpoint (${signal ?? code}).`);
+      resolve(signal);
+    }),
+  );
   let checkpoint: string | undefined;
   child.on('message', message => {
     if (typeof message === 'string') checkpoint = message;
@@ -110,14 +128,14 @@ function startIntakeProcess(cwd: string, env: NodeJS.ProcessEnv, args: string[])
   return {
     async waitForCheckpoint() {
       return until(() => {
-        assert.equal(child.exitCode, null, 'the child exited before reaching its checkpoint');
+        if (failure) throw failure;
         return checkpoint;
       }, 'the isolated intake process to reach its checkpoint');
     },
     async stop() {
-      child.kill('SIGKILL');
-      const [, signal] = await exited;
-      assert.equal(signal, 'SIGKILL');
+      const interrupted = child.pid && child.exitCode === null && child.signalCode === null && child.kill('SIGKILL');
+      const signal = await closed;
+      if (interrupted) assert.equal(signal, 'SIGKILL');
     },
   };
 }
@@ -127,6 +145,15 @@ journey('overlapping_scans_recover_missed_files', async ({ root, env }) => {
   const scheduledList = gate();
   const local = localSource(root);
   let scheduledEntered = false;
+  let manualEntered = false;
+  const manualSource: DocumentSource = {
+    id: local.id,
+    download: (revision, limits) => local.download(revision, limits),
+    listPage(token) {
+      if (token === undefined) manualEntered = true;
+      return local.listPage(token);
+    },
+  };
   const observedSource: DocumentSource = {
     id: local.id,
     download: (revision, limits) => local.download(revision, limits),
@@ -150,8 +177,10 @@ journey('overlapping_scans_recover_missed_files', async ({ root, env }) => {
   await withReducto(
     async server => {
       const options = { root, env, baseURL: server.baseURL };
-      const scheduled = await openIntake({ ...options, source: observedSource, cron: '* * * * * *' });
-      const manual = await openIntake({ ...options, otherSource: unavailable });
+      const [scheduled, manual] = await openIntakePair(
+        { ...options, source: observedSource, cron: '* * * * * *' },
+        { ...options, source: manualSource, otherSource: unavailable },
+      );
       try {
         for (const index of [1, 2, 3, 4, 5])
           await writeFile(join(root, `downtime-${index}.pdf`), pdf(`revision-${index}`));
@@ -160,6 +189,7 @@ journey('overlapping_scans_recover_missed_files', async ({ root, env }) => {
         await until(() => (scheduledEntered ? true : undefined), 'the native cron to start discovering files');
 
         const manualResult = manual.scan();
+        await until(() => manualEntered || undefined, 'manual discovery while the cron scan is blocked');
         scheduledList.release();
         assert.equal((await manualResult).scanned, 5);
         await until(
@@ -349,8 +379,7 @@ journey('recovers_only_abandoned_dispatch', async ({ root, env }) => {
         assert.equal(server.calls.filter(call => call.path === '/extract').length, 5);
       } finally {
         activeJob.release();
-        await restarted?.close();
-        await initial.close();
+        await Promise.all([restarted?.close(), initial.close()]);
       }
       await verifyDelayedDispatch(join(root, 'handoff'), env, server);
     },
@@ -367,8 +396,7 @@ async function verifyDelayedDispatch(root: string, env: NodeJS.ProcessEnv, serve
   const previousRequests = server.calls.length;
   let clock = Date.now();
   const options = { root, env, baseURL: server.baseURL, now: () => clock, limit: 1 };
-  const scanner = await openIntake(options);
-  const recovery = await openIntake(options);
+  const [scanner, recovery] = await openIntakePair(options);
   const releaseStart = gate();
   const releaseRecovery = gate();
   let authorized = false;
@@ -430,8 +458,7 @@ async function verifyDelayedDispatch(root: string, env: NodeJS.ProcessEnv, serve
 journey('links_duplicate_and_preserves_prior_revision', async ({ root, env }) => {
   await withReducto(async server => {
     const options = { root, env, baseURL: server.baseURL, limit: 6 };
-    const app = await openIntake(options);
-    const concurrent = await openIntake(options);
+    const [app, concurrent] = await openIntakePair(options);
     try {
       await writeFile(join(root, 'original.pdf'), pdf('same bytes'));
       await writeFile(join(root, 'editable.pdf'), pdf('version one'));
@@ -484,15 +511,17 @@ journey('admits_current_revisions_after_a_configuration_change', async ({ root, 
         async server => {
           const profileId = `configuration-${oldState}`;
           const options = { env, baseURL: server.baseURL, profileId, limit: 1, now: () => clock };
-          const prior = await openIntake({ ...options, root: beforeRoot });
           const currentSource = localSource(afterRoot, afterRoot === beforeRoot ? undefined : 'replacement-input');
           const currentVersion = afterRoot === beforeRoot ? 'v2' : 'v1';
-          const current = await openIntake({
-            ...options,
-            root: afterRoot,
-            source: currentSource,
-            schemaVersion: currentVersion,
-          });
+          const [prior, current] = await openIntakePair(
+            { ...options, root: beforeRoot },
+            {
+              ...options,
+              root: afterRoot,
+              source: currentSource,
+              schemaVersion: currentVersion,
+            },
+          );
           try {
             const beforeFile = (await list(localSource(beforeRoot))).get('document.pdf')!;
             const before = identity(beforeFile, { pipelineId: profileId });
@@ -621,8 +650,7 @@ journey('restores_authorized_dispatch_after_replacing_its_profile', async ({ roo
       const before = identity(file);
       const after = identity(file, { schemaVersion: 'v2' });
       const options = { root, env, baseURL: server.baseURL, now: () => clock, limit: 1 };
-      const prior = await openIntake(options);
-      const replacement = await openIntake({ ...options, schemaVersion: 'v2' });
+      const [prior, replacement] = await openIntakePair(options, { ...options, schemaVersion: 'v2' });
       let restored: Intake | undefined;
       let originalScan: ReturnType<Intake['scan']> | undefined;
       let acquiring: string | undefined;
@@ -902,6 +930,110 @@ test('local discovery and download agree on filename separators', async t => {
   }
 });
 
+test('local pages share a snapshot and skip removed files', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'pages-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const source = localSource(root);
+  for (const name of ['a', 'b', 'c', 'd']) await writeFile(join(root, name), pdf(name));
+  const first = await source.listPage();
+  await rm(join(root, 'c'));
+  await writeFile(join(root, 'e'), pdf('new file'));
+  const last = await source.listPage(first.continuationToken);
+  assert.deepEqual(
+    last.revisions.map(file => file.fileId),
+    ['d'],
+  );
+  assert.equal(last.continuationToken, undefined);
+  assert.deepEqual([...(await list(source)).keys()], ['a', 'b', 'd', 'e']);
+  await rm(join(root, 'a'));
+  await assert.rejects(source.download(first.revisions[0], { maxBytes: 1000, maxConcurrentRuns: 1 }), {
+    code: 'source_changed',
+  });
+});
+
+journey('an initial review retains its validation diagnostic', async ({ root, env }) => {
+  const app = await openIntake({ root, env, baseURL: 'http://127.0.0.1' });
+  try {
+    const registry = app.registry;
+    const claim = await registry.reserveDispatch(
+      {
+        ...identity({ fileId: 'review', sourceRevision: '1' }),
+        runId: randomUUID(),
+        ownerToken: randomUUID(),
+        leaseExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+      1,
+    );
+    assert.ok(claim);
+    const worker = await registry.beginWork(claim.id, claim.runId);
+    assert.ok(worker);
+    assert.ok(await registry.beginAttempt(worker, 'provider'));
+    assert.ok(await registry.finishWork(worker, { result: { values: {}, evidence: {} } }));
+    assert.ok(
+      await registry.saveInitialReview(worker, {
+        status: 'review',
+        values: {},
+        issues: [],
+        issueCode: 'validation_unavailable',
+      }),
+    );
+    assert.equal((await registry.getRevision(claim.id))?.issueCode, 'validation_unavailable');
+  } finally {
+    await app.close();
+  }
+});
+
+journey('canceling during intent persistence requeues without sending a paid request', async ({ root, env }) => {
+  await writeFile(join(root, 'cancel.pdf'), pdf('cancel'));
+  const [file] = (await localSource(root).listPage()).revisions;
+  await withReducto(async server => {
+    const app = await openIntake({ root, env, baseURL: server.baseURL, limit: 1 });
+    try {
+      const claim = await app.registry.reserveDispatch(
+        {
+          ...identity(file),
+          runId: randomUUID(),
+          ownerToken: randomUUID(),
+          leaseExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+        },
+        1,
+      );
+      assert.ok(claim);
+      const run = await app.worker.createRun({ runId: claim.runId });
+      const begin = app.registry.beginAttempt.bind(app.registry);
+      app.registry.beginAttempt = async (...args) => {
+        const started = await begin(...args);
+        run.abortController.abort();
+        return started;
+      };
+      await run.start({ inputData: { revisionId: claim.id, leaseVersion: claim.leaseVersion } });
+      app.registry.beginAttempt = begin;
+      const pending = await app.registry.getRevision(claim.id);
+      assert.equal(pending?.status, 'discovered');
+      assert.equal(pending.holdsCapacity, 0);
+      assert.equal(await app.registry.getAttempt(claim.id), undefined);
+      assert.equal(server.calls.length, 0);
+      assert.equal((await app.scan()).queued, 1);
+      assert.equal((await completed(app, file, 'completed')).id, claim.id);
+      assert.deepEqual(
+        server.calls.map(call => call.path),
+        ['/upload', '/extract'],
+      );
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+journey('a missing local folder identifies the unavailable pipeline', async ({ root, env }) => {
+  const app = await openIntake({ root: join(root, 'missing'), env, baseURL: 'http://127.0.0.1' });
+  try {
+    assert.deepEqual((await app.scan()).issues, [{ pipelineId, code: 'source_unavailable' }]);
+  } finally {
+    await app.close();
+  }
+});
+
 journey('refuses_unsafe_or_changed_source_content', async ({ root, cwd, env }) => {
   const local = localSource(root);
   const outside = join(cwd, 'outside.pdf');
@@ -953,6 +1085,79 @@ journey('refuses_unsafe_or_changed_source_content', async ({ root, cwd, env }) =
       await app.close();
     }
   });
+});
+
+test('Reducto downloads a signed result without credentials on extraction and recovery', async t => {
+  let resultUrl = 'https://storage.reducto.ai/results/document.json?signature=test';
+  const jobId = 'large-job';
+  await withReducto(
+    async server => {
+      const send = globalThis.fetch;
+      t.mock.method(globalThis, 'fetch', ((input, init) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        if (url.origin === 'https://storage.reducto.ai')
+          return send(new URL(url.pathname + url.search, server.baseURL), init);
+        assert.equal(url.origin, server.baseURL);
+        return send(input, init);
+      }) satisfies typeof fetch);
+      const provider = new ReductoProvider('reducto', {
+        apiKey: 'reducto-test-key',
+        baseURL: server.baseURL,
+        timeout: 1000,
+      });
+      const direct = await provider.extract({ bytes: pdf('large'), mimeType: 'application/pdf' }, {});
+      assert.deepEqual(direct.values, { ticket: 'A' });
+      assert.equal(direct.evidence['/ticket']?.[0].page, 2);
+      assert.equal(direct.providerJobId, jobId);
+      assert.deepEqual(await provider.retrieve(jobId), direct);
+      assert.equal(server.calls.filter(call => call.path === '/results/document.json?signature=test').length, 2);
+      for (resultUrl of [
+        'http://storage.reducto.ai/results/test',
+        'https://storage.reducto.ai.invalid/results/test',
+        'https://user@storage.reducto.ai/results/test',
+        'https://storage.reducto.ai/results/redirect',
+        'https://storage.reducto.ai/results/oversize',
+      ]) {
+        await assert.rejects(provider.retrieve(jobId), { code: 'provider_invalid_response' });
+      }
+      assert.ok(!server.calls.some(call => call.path === '/results/test'));
+      resultUrl = 'https://storage.reducto.ai/results/stalled';
+      await assert.rejects(provider.retrieve(jobId), { code: 'provider_outcome_unknown' });
+    },
+    call => {
+      const result = extraction(jobId, { type: 'url', result_id: 'result-id', url: resultUrl });
+      if (call.path === '/extract') return result;
+      if (call.path === '/job/' + jobId) return { status: 'Completed', type: 'Extract', result };
+      if (call.path === '/results/stalled') return stallResponse;
+      if (call.path === '/results/redirect')
+        return { httpStatus: 302, headers: { location: '/results/test' }, body: {} };
+      if (call.path === '/results/oversize')
+        return { httpStatus: 200, headers: { 'content-length': '1000000000' }, body: {} };
+      if (call.path.startsWith('/results/'))
+        return [{ ticket: { value: 'A', citations: [{ bbox: { page: 2, left: 0, top: 0, width: 1, height: 1 } }] } }];
+    },
+  );
+});
+
+test('only valid unfinished extraction jobs may remain pending', async () => {
+  let response: unknown;
+  await withReducto(
+    async server => {
+      const provider = new ReductoProvider('reducto', { apiKey: 'reducto-test-key', baseURL: server.baseURL });
+      for (response of [
+        {},
+        null,
+        { status: 'unexpected' },
+        { status: 'Completed' },
+        { status: 'Pending', type: 'Parse' },
+      ]) {
+        await assert.rejects(provider.retrieve('job'), { code: 'provider_invalid_response' });
+      }
+      for (response of [{ status: 'Idle' }, { status: 'Pending', type: 'Extract' }])
+        assert.equal(await provider.retrieve('job'), undefined);
+    },
+    () => response,
+  );
 });
 
 journey('persists_nested_citations_and_missing_scores', async ({ root, env }) => {
@@ -1361,13 +1566,13 @@ journey('holds_ambiguous_paid_extraction', async ({ root, cwd, env }) => {
       }
       if (call.path === `/job/${rejectedJobId}`) {
         rejectedJobReads++;
-        return { status: rejectedJobReads === 1 ? 'Running' : 'Failed', type: 'Extract' };
+        return { status: rejectedJobReads === 1 ? 'Pending' : 'Failed', type: 'Extract' };
       }
       if (call.path === `/job/${signedJobId}`) {
         if (++signedJobReads === 1) {
           return { status: 'Completed', type: 'Extract', result: extraction(signedJobId, signedCarrier()) };
         }
-        return { status: 'Running', type: 'Extract' };
+        return { status: 'Pending', type: 'Extract' };
       }
     },
   ).finally(() => observer.close());

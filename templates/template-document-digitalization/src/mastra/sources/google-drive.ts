@@ -3,7 +3,8 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { DocumentSource, FileRevision, PipelineLimits } from '../../core/contracts.ts';
 import { DocumentIssue } from '../../core/issues.ts';
-import { GoogleClient, readGoogleBody, type GoogleClientOptions } from '../google/client.ts';
+import { readBoundedBody } from '../../core/response.ts';
+import { GoogleClient, type GoogleClientOptions } from '../google/client.ts';
 import { sniffMime } from './file-signature.ts';
 
 const driveId = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
@@ -70,23 +71,29 @@ export class GoogleDriveSource implements DocumentSource {
     this.google = new GoogleClient('drive', options);
   }
 
-  async listPage(continuationToken?: string, limits?: PipelineLimits) {
+  private async resolveFolder() {
     const folder = folderSchema.safeParse(
       await this.google.json(`/drive/v3/files/${this.folderId}`, {
         params: new URLSearchParams({ fields: 'id,mimeType,trashed,driveId', supportsAllDrives: 'true' }),
       }),
     );
-    if (!folder.success || folder.data.id !== this.folderId) throw new DocumentIssue('source_access_unavailable');
+    if (!folder.success || (this.folderId !== 'root' && folder.data.id !== this.folderId))
+      throw new DocumentIssue('source_access_unavailable');
+    return folder.data;
+  }
+
+  async listPage(continuationToken?: string, limits?: PipelineLimits) {
+    const folder = await this.resolveFolder();
     const params = new URLSearchParams({
-      q: `'${this.folderId}' in parents and trashed = false`,
+      q: `'${folder.id}' in parents and trashed = false`,
       fields: `nextPageToken,incompleteSearch,files(${fields})`,
       pageSize: String(this.pageSize),
       supportsAllDrives: 'true',
       includeItemsFromAllDrives: 'true',
     });
-    if (folder.data.driveId) {
+    if (folder.driveId) {
       params.set('corpora', 'drive');
-      params.set('driveId', folder.data.driveId);
+      params.set('driveId', folder.driveId);
     }
     if (continuationToken) params.set('pageToken', continuationToken);
     const page = pageSchema.safeParse(await this.google.json('/drive/v3/files', { params }));
@@ -99,7 +106,7 @@ export class GoogleDriveSource implements DocumentSource {
       const file = fileSchema.safeParse(candidate);
       if (!file.success) continue;
       const { id, headRevisionId, trashed, parents, mimeType, size } = file.data;
-      if (!trashed && parents?.includes(this.folderId) && allowedMime.has(mimeType) && headRevisionId && size) {
+      if (!trashed && parents?.includes(folder.id) && allowedMime.has(mimeType) && headRevisionId && size) {
         const length = Number(size);
         if (length > 0 && length <= maxBytes) revisions.push({ fileId: id, sourceRevision: headRevisionId });
       }
@@ -110,14 +117,15 @@ export class GoogleDriveSource implements DocumentSource {
   async download(revision: FileRevision, limits: PipelineLimits) {
     if (!driveId.safeParse(revision.fileId).success) throw new DocumentIssue('source_unsafe');
     const path = `/drive/v3/files/${revision.fileId}`;
+    const folderId = this.folderId === 'root' ? (await this.resolveFolder()).id : this.folderId;
     const before = await this.metadata(path);
-    const length = this.checkRevision(before, revision, limits);
+    const length = this.checkRevision(before, revision, limits, folderId);
 
     const params = new URLSearchParams({ alt: 'media', supportsAllDrives: 'true' });
     const response = await this.google.request(path, { params });
     let bytes;
     try {
-      bytes = await readGoogleBody(response, length, 'source_changed');
+      bytes = await readBoundedBody(response, length, 'source_changed');
     } catch (error) {
       if (error instanceof DocumentIssue) throw error;
       throw new DocumentIssue('source_retry_pending');
@@ -125,7 +133,7 @@ export class GoogleDriveSource implements DocumentSource {
     if (bytes.byteLength !== length) throw new DocumentIssue('source_changed');
 
     const after = await this.metadata(path);
-    if (this.checkRevision(after, revision, limits) !== length || after.mimeType !== before.mimeType) {
+    if (this.checkRevision(after, revision, limits, folderId) !== length || after.mimeType !== before.mimeType) {
       throw new DocumentIssue('source_changed');
     }
     for (const [algorithm, field] of Object.entries(checksumFields)) {
@@ -146,11 +154,11 @@ export class GoogleDriveSource implements DocumentSource {
     return file.data;
   }
 
-  private checkRevision(file: DriveFile, revision: FileRevision, limits: PipelineLimits): number {
+  private checkRevision(file: DriveFile, revision: FileRevision, limits: PipelineLimits, folderId: string): number {
     if (
       file.id !== revision.fileId ||
       file.trashed ||
-      !file.parents?.includes(this.folderId) ||
+      !file.parents?.includes(folderId) ||
       file.headRevisionId !== revision.sourceRevision
     ) {
       throw new DocumentIssue('source_changed');

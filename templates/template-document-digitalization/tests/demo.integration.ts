@@ -17,6 +17,7 @@ import { LocalJsonDestination } from '../src/mastra/destinations/local-json.ts';
 import { ReductoProvider } from '../src/mastra/providers/reducto.ts';
 import { LocalFolderSource } from '../src/mastra/sources/local-folder.ts';
 import { correctValues } from '../src/mastra/workflows/review.ts';
+import { evaluateLabeledDocuments } from '../scripts/demo-quality.ts';
 import { runDemo } from '../scripts/demo.ts';
 import { verifyAgreementRow } from '../scripts/live-evidence.ts';
 import { testDatabaseDrivers } from './fixtures/database.ts';
@@ -25,6 +26,40 @@ import { createDemoProvider } from './fixtures/demo/provider.ts';
 import { extraction, startReducto } from './fixtures/reducto-server.ts';
 
 process.env.MASTRA_TELEMETRY_DISABLED = '1';
+
+test('quality pairs repeated SKUs with their own amounts and source pages', () => {
+  const items = [
+    { sku: 'A', unitPrice: '2.000' },
+    { sku: 'A', unitPrice: '3.000' },
+  ];
+  const evaluate = (observed: JsonObject[]) =>
+    evaluateLabeledDocuments([
+      {
+        label: {
+          pipeline: 'purchase-orders',
+          disposition: 'pass',
+          issues: [],
+          values: { items },
+          citations: { '/items/0/unitPrice': [[1, '2']], '/items/1/unitPrice': [[2, '3']] },
+        },
+        attempt: {
+          providerId: 'test',
+          providerJobId: null,
+          status: 'completed',
+          usage: null,
+          values: { items: observed },
+          evidence: { '/items/0/unitPrice': [{ page: 2 }], '/items/1/unitPrice': [{ page: 1 }] },
+        },
+        initialReview: false,
+      },
+    ]);
+  const result = evaluate([{ sku: 'a', unitPrice: '3' }, items[0]]);
+  assert.deepEqual(result.orderItems, { labeled: 2, matched: 2, missing: 0, unexpected: 0, duplicate: 0, unkeyed: 0 });
+  assert.deepEqual(result.fieldValues.decimals, { compared: 2, matched: 2 });
+  assert.deepEqual(result.sourcePages, { compared: 2, matched: 2 });
+  assert.equal(evaluate([items[1]]).orderItems.missing, 1);
+  assert.equal(evaluate([...items, items[0]]).orderItems.duplicate, 1);
+});
 
 test('reviews agreements against independently cited effective dates from Reducto', async () => {
   const clean = expectedExamples['harbor-maintenance-agreement.pdf'];
@@ -155,12 +190,32 @@ test('reviews agreements against independently cited effective dates from Reduct
       'pass',
     );
 
+    const dates = (effective: string, signature: string) =>
+      evaluateDemoRecord(pipeline, {
+        values: clean.values,
+        evidence: {
+          ...held.evidence,
+          '/effectiveDate': [{ page: 1, text: effective }],
+          '/signatureDate': [{ page: 1, text: signature }],
+        },
+      });
+    assert.equal(
+      dates(`Commencement Date: ${original}`, `Signature Date: ${clean.values.signatureDate}`).disposition,
+      'pass',
+    );
+    assert.equal(
+      dates(`Signature Date: ${original}`, `Commencement Date: ${clean.values.signatureDate}`).disposition,
+      'review',
+    );
     const subject = first.content + ', subject to confirmation by the reviewing operator.';
     const labeled = `The effective date is ${original}`;
     const prefix = `Subject to confirmation, the effective date is ${original}.`;
     const joined = `${labeled} and is subject to confirmation.`;
     for (const [text, parent, requiresConfirmation] of [
       [first.content, first.content, false],
+      [first.content, `${first.content}. Withdrawn draft: Effective date: ${anotherDate}`, false],
+      [first.content, `${first.content}. Commencement date: ${anotherDate} (withdrawn draft)`, false],
+      [original, `Withdrawn draft: Effective date: ${anotherDate} | Effective date: ${original}`, false],
       [`Effective date ${original}`, '', false],
       [`The effective date is ${original}`, '', false],
       [original, `The effective date is ${original}`, false],

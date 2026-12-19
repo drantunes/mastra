@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -29,7 +29,7 @@ const fileName = 'sensitive-test-agreement.pdf';
 const rawContent = 'fixture-file-content-marker';
 const excerpt = 'fixture-citation-excerpt-marker';
 const providerValue = 'fixture-provider-customer-marker';
-const correctionValue = 'fixture-corrected-customer-marker';
+const correctionValue = 'fixture-corrected-customer-marker-ação';
 const replacementValue = 'fixture-replacement-customer-marker';
 const initialDate = '2026-01-02';
 const citedDate = '2026-04-20';
@@ -139,7 +139,11 @@ function journey(
               const headers = new Headers(extra);
               if (token) headers.set('Authorization', `Bearer ${token}`);
               if (body) headers.set('Content-Type', 'application/json');
-              return fetch(new URL(path, baseURL), { method, headers, body: body && JSON.stringify(body) });
+              return fetch(new URL(path, baseURL), {
+                method,
+                headers,
+                body: Buffer.isBuffer(body) ? new Uint8Array(body) : body && JSON.stringify(body),
+              });
             };
             if (auth && !auth.env.MASTRA_ENVIRONMENT_ID) {
               // The identity provider is unavailable on the first key request.
@@ -449,6 +453,29 @@ journey('protects_evidence_and_direct_resume', async ({ app, revision, request, 
   await noExport(app, revision, exportRoot);
 });
 
+test('retry removes only abandoned local staging files for that revision', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'staging-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const record = {
+    revisionId: randomUUID(),
+    schemaVersion: 'v1',
+    source: { fileId: 'order.pdf', sourceRevision: '1' },
+    values: { order: 'private' },
+  };
+  const prefix = join(root, `.${record.revisionId}.`);
+  const abandoned = await mkdtemp(prefix + '2147483647.');
+  const active = await mkdtemp(prefix + process.pid + '.');
+  const legacy = await mkdtemp(prefix);
+  const unrelated = await mkdtemp(join(root, `.${randomUUID()}.2147483647.`));
+  for (const path of [abandoned, active, legacy, unrelated]) await writeFile(join(path, 'document.json'), 'private');
+  await utimes(legacy, 0, 0);
+  await utimes(active, 0, 0);
+  await new LocalJsonDestination('archive', root).deliver(record);
+  await assert.rejects(stat(legacy), { code: 'ENOENT' });
+  await assert.rejects(stat(abandoned), { code: 'ENOENT' });
+  for (const path of [active, unrelated]) assert.equal(await readFile(join(path, 'document.json'), 'utf8'), 'private');
+});
+
 test('JSON publication and recovery only need traversal above an existing export directory', async t => {
   const parent = await mkdtemp(join(tmpdir(), 'private-exports-'));
   t.after(async () => {
@@ -458,6 +485,12 @@ test('JSON publication and recovery only need traversal above an existing export
   const existing = join(parent, 'exports');
   await mkdir(existing, { mode: 0o700 });
   await chmod(parent, 0o111);
+  try {
+    await readdir(parent);
+    return t.skip('The process can list the export parent despite mode 0111.');
+  } catch (error) {
+    assert.ok(error instanceof Error && 'code' in error && error.code === 'EACCES');
+  }
   for (const root of [existing, join(existing, 'year', 'month', 'invoices')]) {
     const record = {
       revisionId: randomUUID(),
@@ -702,6 +735,14 @@ test('reconciles_atomic_json_without_extraction', async t => {
 journey(
   'keeps_content_out_of_telemetry_and_snapshots',
   async ({ app, revision, request, reviewPath, diagnostics, exportRoot }) => {
+    const malformed = Buffer.from(
+      JSON.stringify({ ...decision(revision, 'correct'), corrections: [{ path: '/ticket', value: correctionValue }] }),
+    );
+    malformed[malformed.indexOf(correctionValue)] = 0xff;
+    const invalid = await request(reviewPath + '/decision', { body: malformed });
+    assert.equal(invalid.status, 400);
+    assert.deepEqual(await invalid.json(), { error: 'invalid_decision' });
+    assert.equal(await app.registry.getStagedDecision(revision.id), undefined);
     const rejectedInput = await request(reviewPath + '/decision', {
       body: {
         ...decision(revision, 'correct'),

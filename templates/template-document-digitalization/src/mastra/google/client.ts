@@ -3,7 +3,8 @@ import { setTimeout } from 'node:timers/promises';
 import { credential } from '@mastra/connect';
 import { JWT } from 'google-auth-library';
 import { z } from 'zod';
-import { DocumentIssue, type DocumentIssueCode } from '../../core/issues.ts';
+import { readBoundedBody } from '../../core/response.ts';
+import { DocumentIssue } from '../../core/issues.ts';
 import { isMastraPlatform } from '../storage/database.ts';
 
 const services = {
@@ -18,6 +19,7 @@ const serviceAccount = z.object({
   private_key_id: z.string().optional(),
 });
 const refreshAheadMs = 30_000;
+const undatedReuseMs = 30_000;
 const maxCredentialBytes = 64 * 1024;
 const maxJsonBytes = 2 * 1024 * 1024;
 const accessStatuses = [401, 403, 404];
@@ -38,7 +40,7 @@ export interface GoogleClientOptions {
   readonly timeoutMs?: number;
 }
 
-type AccessToken = { value: string; expiresAt: number };
+type AccessToken = { value: string; expiresAt: number | null };
 
 interface GoogleRequestOptions {
   params?: URLSearchParams;
@@ -54,6 +56,7 @@ export class GoogleClient {
   private readonly fetch: typeof globalThis.fetch;
   private readonly loadToken: () => Promise<AccessToken>;
   private cachedToken?: AccessToken;
+  private refreshAt = 0;
   private refreshing?: Promise<AccessToken>;
 
   constructor(service: keyof typeof services, options: GoogleClientOptions) {
@@ -80,7 +83,7 @@ export class GoogleClient {
     const credentialFetch: typeof globalThis.fetch = async (input, init) => {
       const response = await this.fetch(input, init);
       if (!response.ok) await discardBody(response);
-      const body = response.ok ? await readGoogleBody(response, maxCredentialBytes, this.accessIssue) : null;
+      const body = response.ok ? await readBoundedBody(response, maxCredentialBytes, this.accessIssue) : null;
       return new Response(body, { status: response.status, headers: response.headers });
     };
     this.loadToken = isMastraPlatform(env)
@@ -109,7 +112,7 @@ export class GoogleClient {
           if (result.type !== 'oauth2') throw new DocumentIssue(this.accessIssue);
           return {
             value: result.accessToken,
-            expiresAt: result.expiresAt === null ? Date.now() + refreshAheadMs : Date.parse(result.expiresAt),
+            expiresAt: result.expiresAt === null ? null : Date.parse(result.expiresAt),
           };
         }
       : async () => {
@@ -155,7 +158,7 @@ export class GoogleClient {
     const response = await this.request(path, options);
     let body: Buffer;
     try {
-      body = await readGoogleBody(response, maxJsonBytes, this.issue);
+      body = await readBoundedBody(response, maxJsonBytes, this.issue);
     } catch (error) {
       if (error instanceof DocumentIssue) throw error;
       throw new DocumentIssue(this.service === 'drive' ? 'source_retry_pending' : this.issue);
@@ -222,12 +225,13 @@ export class GoogleClient {
   }
 
   private async token(): Promise<AccessToken> {
-    if (this.cachedToken && this.cachedToken.expiresAt > Date.now() + refreshAheadMs) return this.cachedToken;
+    if (this.cachedToken && this.refreshAt > Date.now()) return this.cachedToken;
     this.refreshing ??= this.loadToken()
       .then(token => {
-        if (!/^[\x21-\x7e]+$/.test(token.value) || !(token.expiresAt > Date.now())) {
+        if (!/^[\x21-\x7e]+$/.test(token.value) || (token.expiresAt !== null && !(token.expiresAt > Date.now()))) {
           throw new DocumentIssue(this.accessIssue);
         }
+        this.refreshAt = token.expiresAt === null ? Date.now() + undatedReuseMs : token.expiresAt - refreshAheadMs;
         this.cachedToken = token;
         return token;
       })
@@ -241,28 +245,6 @@ export class GoogleClient {
   }
 }
 
-export async function readGoogleBody(response: Response, limit: number, code: DocumentIssueCode) {
-  const reader = response.body?.getReader();
-  if (!reader) throw new DocumentIssue(code);
-  const chunks: Uint8Array[] = [];
-  let length = 0;
-  try {
-    for (;;) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      length += chunk.value.byteLength;
-      if (length > limit) {
-        await reader.cancel().catch(() => {});
-        throw new DocumentIssue(code);
-      }
-      chunks.push(chunk.value);
-    }
-    return Buffer.concat(chunks, length);
-  } finally {
-    reader.releaseLock();
-  }
-}
-
 async function discardBody(response: Response) {
   await response.body?.cancel().catch(() => {});
 }
@@ -271,7 +253,7 @@ async function isTransientDriveRead(response: Response): Promise<boolean> {
   if (response.status === 408 || response.status === 429 || response.status >= 500) return true;
   if (response.status !== 403) return false;
   try {
-    const body = await readGoogleBody(response, maxCredentialBytes, 'source_access_unavailable');
+    const body = await readBoundedBody(response, maxCredentialBytes, 'source_access_unavailable');
     const parsed = rateLimitResponse.safeParse(JSON.parse(body.toString('utf8')));
     return (
       parsed.success &&

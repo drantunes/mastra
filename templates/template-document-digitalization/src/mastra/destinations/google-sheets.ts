@@ -28,7 +28,7 @@ const gridSchema = z.object({
   sheets: z.array(
     z.object({
       properties: z.object({
-        sheetId: z.int().nonnegative(),
+        sheetId: z.int().nonnegative().default(0),
         sheetType: z.literal('GRID'),
         gridProperties: z.object({ rowCount: z.int().positive(), columnCount: z.int().positive() }),
       }),

@@ -43,8 +43,43 @@ function minorUnits(value: JsonValue | undefined, scale: number) {
   return BigInt(whole + fraction.slice(0, scale).padEnd(scale, '0'));
 }
 
+type Line = { index: number; values: JsonObject };
+
+function lineKey({ values }: Line) {
+  return JSON.stringify(
+    Object.keys(values)
+      .sort()
+      .map(field => {
+        const value = values[field];
+        const decimal = decimalFields.get(field);
+        if (decimal) return [field, minorUnits(value, decimal.scale)?.toString() ?? value];
+        return [field, field === 'sku' ? identifier(value) : value];
+      }),
+  );
+}
+
+// Reserve exact matches first so a missing or corrected line cannot shift all later comparisons.
+function pairLines(labels: Line[], records: Line[]) {
+  if (labels.length === 1) return [records.length === 1 ? records[0] : undefined];
+  const remaining = new Set(records);
+  const groups = new Map<string, Line[]>();
+  for (const record of records.toReversed()) {
+    const key = lineKey(record);
+    const group = groups.get(key) ?? [];
+    group.push(record);
+    groups.set(key, group);
+  }
+  const matched = labels.map(label => {
+    const record = groups.get(lineKey(label))?.pop();
+    if (record) remaining.delete(record);
+    return record;
+  });
+  const rest = remaining.values();
+  return matched.map(record => record ?? rest.next().value);
+}
+
 function itemsBySku(value: JsonValue | undefined) {
-  const items = new Map<string, { index: number; values: JsonObject }[]>();
+  const items = new Map<string, Line[]>();
   let unkeyed = 0;
   if (!Array.isArray(value)) return { items, unkeyed };
   for (const [index, item] of value.entries()) {
@@ -166,22 +201,25 @@ export function evaluateLabeledDocuments(samples: readonly LabeledSample[]) {
     orderItems.unkeyed += observedItems.unkeyed;
     for (const [sku, records] of observedItems.items) {
       if (!expectedItems.has(sku)) orderItems.unexpected += records.length;
-      orderItems.duplicate += records.length - 1;
+      orderItems.duplicate += Math.max(0, records.length - (expectedItems.get(sku)?.length ?? 1));
     }
-    for (const [sku, [item]] of expectedItems) {
-      const records = observedItems.items.get(sku);
-      const observed = records?.length === 1 ? records[0] : undefined;
-      orderItems.labeled++;
-      if (observed) orderItems.matched++;
-      if (!records) orderItems.missing++;
-      for (const [field, expected] of Object.entries(item.values)) {
-        compareField(
-          field,
-          expected,
-          observed?.values[field],
-          `/items/${item.index}/${field}`,
-          observed && `/items/${observed.index}/${field}`,
-        );
+    for (const [sku, labels] of expectedItems) {
+      const records = observedItems.items.get(sku) ?? [];
+      const pairs = pairLines(labels, records);
+      orderItems.labeled += labels.length;
+      orderItems.missing += Math.max(0, labels.length - records.length);
+      for (const [index, item] of labels.entries()) {
+        const observed = pairs[index];
+        if (observed) orderItems.matched++;
+        for (const [field, expected] of Object.entries(item.values)) {
+          compareField(
+            field,
+            expected,
+            observed?.values[field],
+            `/items/${item.index}/${field}`,
+            observed && `/items/${observed.index}/${field}`,
+          );
+        }
       }
     }
   }

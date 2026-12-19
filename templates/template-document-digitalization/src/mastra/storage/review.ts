@@ -137,10 +137,11 @@ export class SqlDocumentReviewStore implements DocumentReviewStore {
 
   async saveInitialReview(revision: RevisionClaim, transition: ReviewTransition) {
     return this.sql.write(async tx => {
+      const issueCode = transition.status === 'review' ? (transition.issueCode ?? null) : null;
       const [updated] = await tx.query<{ id: string }>(
-        `UPDATE document_revisions SET status = $3, issue_code = NULL
+        `UPDATE document_revisions SET status = $3, issue_code = $4
          WHERE id = $1 AND run_id = $2 AND status = 'validation_pending' RETURNING id`,
-        [revision.id, revision.runId, transition.status],
+        [revision.id, revision.runId, transition.status, issueCode],
       );
       if (!updated) return false;
       await tx.query(

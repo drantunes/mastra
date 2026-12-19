@@ -25,7 +25,9 @@ const scanCounts = z.object({
   queued: z.int(),
   skipped: z.int(),
   failed: z.int(),
-  issues: z.array(z.object({ pipelineId: z.string(), code: z.enum(deferredSourceIssueCodes) })).optional(),
+  issues: z
+    .array(z.object({ pipelineId: z.string(), code: z.enum([...deferredSourceIssueCodes, 'source_unavailable']) }))
+    .optional(),
 });
 
 export function createDiscoverDocumentsWorkflow({
@@ -242,7 +244,10 @@ export function createDiscoverDocumentsWorkflow({
           } while (cursor !== undefined);
         } catch (error) {
           counts.failed++;
-          if (error instanceof DocumentIssue && isDeferredSourceIssue(error.code)) {
+          if (
+            error instanceof DocumentIssue &&
+            (isDeferredSourceIssue(error.code) || error.code === 'source_unavailable')
+          ) {
             (counts.issues ??= []).push({ pipelineId: pipeline.id, code: error.code });
           }
         }

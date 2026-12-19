@@ -14,6 +14,8 @@ Set `DOCUMENT_PIPELINES` to choose which fields to extract, where to read docume
 | `turso`              | `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` |
 | `neon` or `postgres` | `DATABASE_URL`                              |
 
+For [large extraction results](https://docs.reducto.ai/extract/response-format), the template accepts signed HTTPS URLs on `storage.reducto.ai` only. Allow outbound access to this host. Downloads share the request deadline, reject redirects, and stop at 32 MiB. The server sends the Reducto API key only to the API.
+
 The server initializes the document tables and Mastra workflow storage on startup. Give it permission to create tables and indexes. Use the same database across restarts and across all instances writing to a worksheet.
 
 ## Authorize operators

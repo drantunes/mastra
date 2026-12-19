@@ -102,6 +102,8 @@ export async function startGoogle(lastRow = 12) {
   };
   const replies = {
     folderAllowed: true,
+    undated: false,
+    sheetId,
     connectionAllowed: true,
     throttleNextList: false,
     incompleteNextList: false,
@@ -193,7 +195,7 @@ export async function startGoogle(lastRow = 12) {
       reply(response, 200, {
         type: 'oauth2',
         accessToken: issue('platform', service),
-        expiresAt: new Date(Date.now() + lifetime).toISOString(),
+        expiresAt: replies.undated ? null : new Date(Date.now() + lifetime).toISOString(),
       });
       return;
     }
@@ -201,7 +203,7 @@ export async function startGoogle(lastRow = 12) {
       const token = authorize(request, 'drive');
       assert.equal(request.method, 'GET');
       assert.equal(body.length, 0);
-      if (pathname === `${folderPath}/${folderId}`) {
+      if (pathname === `${folderPath}/${folderId}` || pathname === `${folderPath}/root`) {
         if (!replies.folderAllowed) reply(response, 404, { error: { message: 'private-drive-diagnostic' } });
         else reply(response, 200, { id: folderId, mimeType: 'application/vnd.google-apps.folder', trashed: false });
         return;
@@ -252,6 +254,28 @@ export async function startGoogle(lastRow = 12) {
     }
     assert.equal(host, sheetsHost);
     authorize(request, 'sheets');
+    if (request.method === 'GET' && pathname === sheetPath) {
+      const match = /^'Orders'!A(\d+):E(\d+)$/.exec(searchParams.get('ranges') ?? '');
+      assert.ok(match);
+      const startRow = Number(match[1]) - 1;
+      const end = Number(match[2]);
+      assert.ok(end - startRow <= 1000 && end <= lastRow);
+      const rowData = sheet.slice(startRow, end).map(row => ({ values: Array.from(row, cell => cell ?? {}) }));
+      reply(response, 200, {
+        spreadsheetId,
+        sheets: [
+          {
+            properties: {
+              title: 'Orders',
+              sheetId: replies.sheetId || undefined,
+              gridProperties: { rowCount: lastRow },
+            },
+            data: [{ startRow, rowData }],
+          },
+        ],
+      });
+      return;
+    }
     assert.equal(request.method, 'POST');
     const payload = JSON.parse(body.toString('utf8'));
     if ([`${sheetPath}:getByDataFilter`, `${sheetPath}/values:batchGetByDataFilter`].includes(pathname)) {
@@ -308,7 +332,7 @@ export async function startGoogle(lastRow = 12) {
         sheets: [
           {
             properties: {
-              sheetId,
+              sheetId: replies.sheetId || undefined,
               sheetType: 'GRID',
               gridProperties: { rowCount: lastRow, columnCount: headers.length },
             },
@@ -355,7 +379,7 @@ export async function startGoogle(lastRow = 12) {
   }
 
   function checkRange(range: Range) {
-    assert.equal(range.sheetId, sheetId);
+    assert.equal(range.sheetId, replies.sheetId);
     assert.ok(range.startRowIndex >= 0 && range.endRowIndex <= lastRow && range.endRowIndex > range.startRowIndex);
     assert.ok(range.startColumnIndex >= 0 && range.endColumnIndex <= headers.length);
   }

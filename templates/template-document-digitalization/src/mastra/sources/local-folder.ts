@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { constants, type BigIntStats } from 'node:fs';
 import { lstat, open, readdir, realpath, type FileHandle } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
@@ -10,6 +10,16 @@ export class LocalFolderSource implements DocumentSource {
   readonly id: string;
   private readonly pageSize: number;
   private readonly root: string;
+  private readonly cursors = new Map<
+    string,
+    {
+      files: string[];
+      offset: number;
+      dev: bigint;
+      ino: bigint;
+      expiry: NodeJS.Timeout;
+    }
+  >();
 
   constructor(id: string, root: string, { pageSize = 100 }: { pageSize?: number } = {}) {
     if (!isAbsolute(root) || !Number.isSafeInteger(pageSize) || pageSize < 1) {
@@ -20,25 +30,47 @@ export class LocalFolderSource implements DocumentSource {
     this.pageSize = pageSize;
   }
 
-  async listPage(after?: string) {
-    return this.withRoot(async (root, path, directory) => {
-      const files = (await readdir(path, { withFileTypes: true }))
-        .filter(entry => (entry.isFile() || entry.isSymbolicLink()) && (after === undefined || entry.name > after))
-        .map(entry => entry.name)
-        .sort();
-      const page = files.slice(0, this.pageSize);
-      const revisions: FileRevision[] = [];
-      for (const fileId of page) {
-        try {
-          const info = await lstat(join(path, fileId), { bigint: true });
-          revisions.push({ fileId, sourceRevision: revisionOf(directory, info) });
-        } catch (error) {
-          if (!hasCode(error, 'ENOENT')) throw error;
+  async listPage(token?: string) {
+    const cursor = token === undefined ? undefined : this.cursors.get(token);
+    if (token !== undefined) {
+      if (!cursor) throw new DocumentIssue('source_unavailable');
+      this.cursors.delete(token);
+      clearTimeout(cursor.expiry);
+    }
+    try {
+      return await this.withRoot(async (root, path, directory) => {
+        const { dev, ino } = directory;
+        if (cursor && (cursor.dev !== dev || cursor.ino !== ino)) throw new DocumentIssue('source_changed');
+        const files =
+          cursor?.files ??
+          (await readdir(path, { withFileTypes: true }))
+            .filter(entry => entry.isFile() || entry.isSymbolicLink())
+            .map(entry => entry.name)
+            .sort();
+        const offset = cursor?.offset ?? 0;
+        const page = files.slice(offset, offset + this.pageSize);
+        const revisions: FileRevision[] = [];
+        for (const fileId of page) {
+          try {
+            const info = await lstat(join(path, fileId), { bigint: true });
+            revisions.push({ fileId, sourceRevision: revisionOf(directory, info) });
+          } catch (error) {
+            if (!hasCode(error, 'ENOENT')) throw error;
+          }
         }
-      }
-      await checkRoot(root, directory);
-      return { revisions, continuationToken: files.length > page.length ? page.at(-1) : undefined };
-    });
+        await checkRoot(root, directory);
+        const next = offset + page.length;
+        if (next >= files.length) return { revisions, continuationToken: undefined };
+        const continuationToken = randomUUID();
+        // Each concurrent scan owns its snapshot. Free abandoned scans after inactivity.
+        const expiry = setTimeout(() => this.cursors.delete(continuationToken), 5 * 60_000).unref();
+        this.cursors.set(continuationToken, { files, offset: next, dev, ino, expiry });
+        return { revisions, continuationToken };
+      });
+    } catch (error) {
+      if (error instanceof DocumentIssue) throw error;
+      throw new DocumentIssue('source_unavailable');
+    }
   }
 
   async download(revision: FileRevision, limits: PipelineLimits) {

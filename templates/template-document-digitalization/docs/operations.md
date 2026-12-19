@@ -82,8 +82,10 @@ After a restart, let the next scan resume pending work or [start a scan](#start-
 
 | Issue                              | Action                                                                                                                                                   |
 | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `source_unavailable`               | Check the configured folder path and read permissions. A new scan lists the folder again.                                                                |
 | `source_access_unavailable`        | Restore the Drive connection and confirm the connected account can read and download the files.                                                          |
 | `source_retry_pending`             | Allow another scan to retry the incomplete search or read.                                                                                               |
+| `provider_invalid_response`        | Check the extraction job type, response format, and [result download limits](deployment.md#configure-the-server) before retrying.                        |
 | `provider_rejected`                | Check the Reducto key, account limits, and schema. The provider refuses requests when `DEBUG=true`.                                                      |
 | `provider_outcome_unknown`         | With a saved job ID, discovery can retrieve the existing job. If no ID was saved, confirm the outcome with Reducto before submitting the document again. |
 | `pipeline_unavailable`             | Restore the enabled pipeline, source ID, and schema version used by the pending run.                                                                     |
@@ -102,5 +104,7 @@ Resume the server, run discovery, and confirm the document reaches `completed`. 
 ## Manage retained data
 
 Back up workflow state, revisions, evidence, decisions, delivery receipts, and worksheet reservations together. Keep reservations while their worksheet is active.
+
+On a local export volume, a retry cleans up temporary directories for the same revision when the writer process has exited. Writers must share a process ID namespace for this check. Older temporary directories without a process ID become eligible after 24 hours. Stop old server versions before upgrading.
 
 Before retiring records, pause processing, move source files out of the scanned folder, and resolve pending deliveries. Check linked duplicates before removing database records and workflow runs. Apply your retention policy to exports, reconciliation copies, decision files, and backups. Manage [Reducto uploads and job results](https://docs.reducto.ai/workflows/deletion) separately.

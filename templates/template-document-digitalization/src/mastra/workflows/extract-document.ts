@@ -312,9 +312,13 @@ async function processRevision(
   if (link === 'duplicate') return { revisionId, status: 'duplicate' };
   if (link === 'stale' || signal.aborted || !(await registry.beginAttempt(claim, pipeline.provider.id))) return skipped;
 
+  if (signal.aborted) {
+    await registry.requeueUnsubmitted(claim, times()[0]);
+    return skipped;
+  }
+
   let result;
   try {
-    signal.throwIfAborted();
     result = await pipeline.provider.extract(content, pipeline.extractionSchema, {
       signal,
       async recordJobId(jobId) {

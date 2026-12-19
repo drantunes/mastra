@@ -42,7 +42,7 @@ export async function startReducto(respond?: (call: Request, calls: Request[]) =
     response.once('close', () => {
       call.responseClosed = true;
     });
-    if (request.headers.authorization !== 'Bearer reducto-test-key') {
+    if (request.headers.authorization !== (path.startsWith('/results/') ? undefined : 'Bearer reducto-test-key')) {
       response.writeHead(401).end();
       return;
     }

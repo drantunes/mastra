@@ -297,7 +297,9 @@ async function readDecision(request: Request): Promise<z.infer<typeof submission
       }
       chunks.push(value);
     }
-    const result = submission.safeParse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+    const result = submission.safeParse(
+      JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks))),
+    );
     return result.success ? result.data : undefined;
   } catch {
     return undefined;

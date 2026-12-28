@@ -56,6 +56,7 @@ export interface GoogleDriveSourceOptions extends GoogleClientOptions {
 
 export class GoogleDriveSource implements DocumentSource {
   readonly id: string;
+  readonly incrementalScope: string;
   private readonly folderId: string;
   private readonly pageSize: number;
   private readonly google: GoogleClient;
@@ -67,6 +68,7 @@ export class GoogleDriveSource implements DocumentSource {
     }
     this.id = id;
     this.folderId = folderId;
+    this.incrementalScope = JSON.stringify(['drive', folderId, options.connectionId]);
     this.pageSize = pageSize;
     this.google = new GoogleClient('drive', options);
   }
@@ -82,10 +84,12 @@ export class GoogleDriveSource implements DocumentSource {
     return folder.data;
   }
 
-  async listPage(continuationToken?: string, limits?: PipelineLimits) {
+  async listPage(continuationToken?: string, limits?: PipelineLimits, modifiedSince?: Date) {
     const folder = await this.resolveFolder();
     const params = new URLSearchParams({
-      q: `'${folder.id}' in parents and trashed = false`,
+      q:
+        `'${folder.id}' in parents and trashed = false` +
+        (modifiedSince ? ` and modifiedTime >= '${modifiedSince.toISOString()}'` : ''),
       fields: `nextPageToken,incompleteSearch,files(${fields})`,
       pageSize: String(this.pageSize),
       supportsAllDrives: 'true',

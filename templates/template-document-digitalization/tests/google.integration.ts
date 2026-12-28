@@ -73,6 +73,7 @@ function openDriveApp(
   mode: 'local' | 'platform',
   profileId: string,
   limit = 8,
+  now?: () => number,
 ) {
   const { root, env, google, reducto } = context;
   return openIntake({
@@ -80,6 +81,7 @@ function openDriveApp(
     env,
     baseURL: reducto.baseURL,
     profileId,
+    now,
     cron: '0 0 1 1 *',
     schema,
     limit,
@@ -818,4 +820,113 @@ test('reconciles_one_literal_sheet_row', async t => {
     },
     lastRow,
   );
+});
+
+test('Drive resumes a complete window across restarts and finds older arrivals on the daily scan', async t => {
+  await proof(t, async context => {
+    const { google } = context;
+    const profile = 'incremental';
+    const start = Date.parse('2026-04-01T12:00:00Z');
+    let clock = start;
+    const open = () => openDriveApp(context, 'platform', profile, 2, () => clock);
+    const old = driveFile('old', pdf('original'), { modifiedTime: '2025-01-01T00:00:00.000Z' });
+    const moved = driveFile('moved', pdf('moved'), { modifiedTime: old.metadata.modifiedTime });
+    const since = '2026-04-01T11:58:00.000Z';
+    const changed = driveFile('old', pdf('updated'), { headRevisionId: 'new-head', modifiedTime: since });
+    google.replies.pages = [[old]];
+    const first = await open();
+    try {
+      assert.equal((await first.scan()).queued, 1);
+      await awaitRevision(first, driveIdentity(old, profile), 'completed', 'success');
+    } finally {
+      await first.close();
+    }
+    const app = await open();
+    try {
+      clock += 900_000;
+      google.replies.pages = [[moved], [changed]];
+      google.replies.incompleteSecondPage = true;
+      assert.equal((await app.scan()).failed, 1);
+      google.replies.incompleteSecondPage = false;
+      clock += 900_000;
+      assert.deepEqual(await app.scan(), { scanned: 1, queued: 1, skipped: 0, failed: 0 });
+      assert.deepEqual(
+        google.calls.pages.map(page => page.since),
+        [undefined, since, since, since, since],
+      );
+      await awaitRevision(app, driveIdentity(changed, profile), 'completed', 'success');
+      clock = start + 86_400_000 - 1;
+      assert.equal((await app.scan()).scanned, 0);
+      clock++;
+      assert.deepEqual(await app.scan(), { scanned: 2, queued: 1, skipped: 1, failed: 0 });
+      await awaitRevision(app, driveIdentity(moved, profile), 'completed', 'success');
+      assert.equal((await app.scan()).scanned, 0);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+test('Drive retries an unchanged revision when the previous scan ran out of capacity', async t => {
+  await proof(t, async context => {
+    const profile = 'busy';
+    let clock = Date.now();
+    const app = await openDriveApp(context, 'platform', profile, 1, () => clock);
+    try {
+      const file = driveFile('waiting', pdf('waiting'), { modifiedTime: new Date(clock).toISOString() });
+      assert.equal((await app.scan()).failed, 0);
+      const occupied = await app.registry.reserveDispatch(
+        {
+          ...driveIdentity(driveFile('occupied', pdf('occupied')), profile),
+          runId: crypto.randomUUID(),
+          ownerToken: crypto.randomUUID(),
+          leaseExpiresAt: new Date(clock + 3600_000).toISOString(),
+        },
+        1,
+      );
+      assert.ok(occupied);
+      context.google.replies.pages = [[file]];
+      clock += 900_000;
+      assert.deepEqual(await app.scan(), { scanned: 1, queued: 0, skipped: 1, failed: 0 });
+      await app.registry.releaseCapacity(occupied);
+      clock += 900_000;
+      assert.equal((await app.scan()).queued, 1);
+      await awaitRevision(app, driveIdentity(file, profile), 'completed', 'success');
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+test('a large page of known revisions needs bounded reads and no admission transactions', async t => {
+  await testDatabaseDrivers(t, async (_, env) => {
+    const db = openDatabase(env);
+    try {
+      await migrateRegistry(db.registry);
+      const page = Array.from({ length: 501 }, (_, i) => ({ fileId: `file-${i}`, sourceRevision: 'original' }));
+      const profile = { pipelineId: 'orders', sourceId: 'incoming', schemaVersion: 'v1' };
+      await db.registry.write(async tx => {
+        for (const { fileId, sourceRevision } of page) {
+          await tx.query(
+            `INSERT INTO document_revisions
+            (id, pipeline_id, source_id, file_id, source_revision, schema_version, run_id, owner_token,
+             lease_expires_at, attempts, status, holds_capacity)
+            VALUES ($1, $2, $3, $1, $4, $5, $1, $1, 'expired', 1, 'completed', 0)`,
+            [fileId, profile.pipelineId, profile.sourceId, sourceRevision, profile.schemaVersion],
+          );
+        }
+      });
+      const reads = t.mock.method(db.registry, 'query');
+      const writes = t.mock.method(db.registry, 'write');
+      const registry = new SqlDocumentRegistry(db.registry);
+      assert.deepEqual(await registry.unseenRevisions(profile, page), []);
+      assert.equal(reads.mock.callCount(), 3);
+      assert.equal(writes.mock.callCount(), 0);
+      for (const i of [249, 250, 500]) page[i].sourceRevision = 'new';
+      assert.deepEqual(await registry.unseenRevisions(profile, page), [page[249], page[250], page[500]]);
+      assert.deepEqual(await registry.unseenRevisions({ ...profile, schemaVersion: 'v2' }, page), page);
+    } finally {
+      await db.close();
+    }
+  });
 });

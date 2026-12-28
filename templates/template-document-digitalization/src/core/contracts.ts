@@ -32,9 +32,12 @@ export interface PipelineLimits {
 
 export interface DocumentSource {
   readonly id: string;
+  /** Stable scope for sources supporting incremental listing by modification time. */
+  readonly incrementalScope?: string;
   listPage(
     continuationToken?: string,
     limits?: PipelineLimits,
+    modifiedSince?: Date,
   ): Promise<{
     readonly revisions: readonly FileRevision[];
     readonly continuationToken?: string;

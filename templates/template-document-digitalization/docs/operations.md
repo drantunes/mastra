@@ -1,6 +1,12 @@
 # Operate a document pipeline
 
-After [deployment](deployment.md), scans run every five minutes by default.
+After [deployment](deployment.md), scans run every 15 minutes by default.
+
+## How discovery works
+
+The first scan lists the entire Google Drive folder. Subsequent manual and scheduled scans request files modified since two minutes before the start of the last successful listing. The overlap covers edits near the scan boundary. The first scan at least 24 hours after the last full scan lists the entire folder again, so older files moved into the folder can take up to a day plus the scheduling delay to appear. Local folders always use full listings.
+
+The database stores the scan position separately for each pipeline, source, Drive folder and connection, schema version, and file size limit. If a page fails or processing capacity runs out, the next scan retries the same window. Discovery checks listed revisions in batches of up to 250 per page. Pending work is reconciled on every scan, even when Drive returns no files.
 
 ## Authenticate requests
 

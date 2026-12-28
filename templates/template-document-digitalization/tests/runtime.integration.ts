@@ -18,6 +18,7 @@ async function restoreF1Layout(env: NodeJS.ProcessEnv) {
   try {
     await database.registry.migrate(async tx => {
       // Keep the populated F1 records while reverting later additive schemas for the upgrade test.
+      await tx.query('DROP TABLE document_scan_checkpoints');
       await tx.query('DROP TABLE document_sheet_rows');
       await tx.query('DROP TABLE document_sheet_writer_leases');
       await tx.query('DROP TABLE document_staged_decisions');
@@ -210,7 +211,7 @@ test('reopens_runtime_and_registry_on_both_drivers', { timeout: 150_000 }, async
           assert.deepEqual(restarted.claim, { ...winner.claim, reviewEnabled: 0 });
           assert.deepEqual(
             restarted.versions,
-            [1, 2, 3, 4, 5].map(version => ({ version })),
+            [1, 2, 3, 4, 5, 6].map(version => ({ version })),
           );
           assert.equal(restarted.savedRun.status, 'suspended');
           assert.deepEqual(restarted.savedRun.steps.review.suspendPayload, { revisionId: winner.claim.id });

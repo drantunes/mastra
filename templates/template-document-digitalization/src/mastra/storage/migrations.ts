@@ -109,6 +109,13 @@ const migrations = [
     `CREATE INDEX document_revision_live_capacity ON document_revisions (pipeline_id)
      WHERE holds_capacity = 1 AND status <> 'discovered'`,
   ],
+  [
+    `CREATE TABLE document_scan_checkpoints (
+      scope TEXT PRIMARY KEY NOT NULL,
+      last_scan TEXT NOT NULL,
+      last_full_scan TEXT NOT NULL
+    )`,
+  ],
 ];
 
 export async function migrateRegistry(database: RegistryDatabase): Promise<void> {

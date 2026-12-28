@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createStep, createWorkflow } from '@mastra/core/workflows';
 import { z } from 'zod';
 import type { ResolvedPipeline } from '../../core/contracts.ts';
@@ -30,6 +30,17 @@ const scanCounts = z.object({
 });
 
 type ScanCounts = z.infer<typeof scanCounts>;
+
+const fullScanIntervalMs = 24 * 60 * 60_000;
+const overlapMs = 2 * 60_000;
+
+function revisionProfile(pipeline: ResolvedPipeline) {
+  return {
+    pipelineId: pipeline.id,
+    sourceId: pipeline.source.id,
+    schemaVersion: pipeline.documentType.version,
+  };
+}
 
 export function createDiscoverDocumentsWorkflow({
   pipelines,
@@ -117,11 +128,7 @@ export function createDiscoverDocumentsWorkflow({
     additionalClaims: readonly RevisionClaim[],
     sourceRetries: RevisionClaim[],
   ) {
-    const profile = {
-      pipelineId: pipeline.id,
-      sourceId: pipeline.source.id,
-      schemaVersion: pipeline.documentType.version,
-    };
+    const profile = revisionProfile(pipeline);
     const [now] = times();
     const due = await registry.listForReconciliation(profile, now);
     const alreadyListed = new Set(due.map(claim => claim.id));
@@ -201,19 +208,33 @@ export function createDiscoverDocumentsWorkflow({
         }
 
         try {
+          const profile = revisionProfile(pipeline);
+          const { incrementalScope } = pipeline.source;
+          const scope =
+            incrementalScope &&
+            createHash('sha256')
+              .update(JSON.stringify([profile, incrementalScope, pipeline.limits.maxBytes]))
+              .digest('hex');
+          const checkpoint = scope ? await registry.getCheckpoint(scope) : undefined;
+          const [startedAt] = times();
+          const since =
+            checkpoint && Date.parse(startedAt) - Date.parse(checkpoint.lastFullScan) < fullScanIntervalMs
+              ? new Date(Date.parse(checkpoint.lastScan) - overlapMs)
+              : undefined;
+          let complete = true;
           let cursor: string | undefined;
           const seenCursors = new Set<string>();
           do {
-            const page = await pipeline.source.listPage(cursor, pipeline.limits);
-            for (const revision of page.revisions) {
-              counts.scanned++;
+            const page = await pipeline.source.listPage(cursor, pipeline.limits, since);
+            counts.scanned += page.revisions.length;
+            const unseen = await registry.unseenRevisions(profile, page.revisions);
+            counts.skipped += page.revisions.length - unseen.length;
+            for (const revision of unseen) {
               try {
                 const claim = await registry.reserveDispatch(
                   {
                     ...revision,
-                    pipelineId: pipeline.id,
-                    sourceId: pipeline.source.id,
-                    schemaVersion: pipeline.documentType.version,
+                    ...profile,
                     runId: randomUUID(),
                     ownerToken: randomUUID(),
                     leaseExpiresAt: times()[1],
@@ -224,9 +245,12 @@ export function createDiscoverDocumentsWorkflow({
                 if (claim && (await dispatch(claim))) {
                   counts.queued++;
                 } else {
+                  // No capacity or a concurrent claim. Retry the same window next time.
+                  complete = false;
                   counts.skipped++;
                 }
               } catch {
+                complete = false;
                 counts.failed++;
               }
             }
@@ -236,6 +260,12 @@ export function createDiscoverDocumentsWorkflow({
               seenCursors.add(cursor);
             }
           } while (cursor !== undefined);
+          if (scope && complete) {
+            await registry.saveCheckpoint(scope, {
+              lastScan: startedAt,
+              lastFullScan: since && checkpoint ? checkpoint.lastFullScan : startedAt,
+            });
+          }
         } catch (error) {
           counts.failed++;
           if (

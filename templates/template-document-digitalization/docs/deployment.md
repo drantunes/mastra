@@ -7,7 +7,7 @@ Set `DOCUMENT_PIPELINES` to choose which fields to extract, where to read docume
 1. On [Mastra Platform](https://mastra.ai/docs/mastra-platform/deploy/server), enable **Persistent Server** so scheduled scans continue while the API is idle. Use remote storage because the deployment filesystem is ephemeral. On your own host, keep the server process running.
 2. Attach a [database](https://mastra.ai/docs/mastra-platform/database) to production and set `DATABASE_PROVIDER` to match. The platform supplies the connection variables below. On your own server, supply them through your secret store.
 3. Set `REDUCTO_API_KEY` from [Reducto Studio](https://studio.reducto.ai/api-keys). Each extraction sends the document to Reducto. Only place documents approved for that transfer in the input folder.
-4. Optionally set `DOCUMENT_SCAN_CRON` to change the default schedule of every five minutes (`*/5 * * * *`).
+4. Optionally set `DOCUMENT_SCAN_CRON` to change the default schedule of every 15 minutes (`*/15 * * * *`).
 
 | `DATABASE_PROVIDER`  | Connection variables                        |
 | -------------------- | ------------------------------------------- |

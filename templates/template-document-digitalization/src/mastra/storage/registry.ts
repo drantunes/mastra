@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { DocumentEvidence, ExtractionResult, JsonObject } from '../../core/contracts.ts';
+import type { DocumentEvidence, ExtractionResult, FileRevision, JsonObject } from '../../core/contracts.ts';
 import type { DeferredSourceIssueCode } from '../../core/issues.ts';
 import { SqlDocumentReviewStore, type DocumentReviewStore } from './review.ts';
 import type { SqlSession } from './sql.ts';
@@ -68,7 +68,15 @@ export interface DeliveryReceipt {
   readonly destinationReference: string | null;
 }
 
+interface ScanCheckpoint {
+  lastScan: string;
+  lastFullScan: string;
+}
+
 export interface DocumentRegistry extends DocumentReviewStore {
+  getCheckpoint(scope: string): Promise<ScanCheckpoint | undefined>;
+  saveCheckpoint(scope: string, checkpoint: ScanCheckpoint): Promise<void>;
+  unseenRevisions(profile: RevisionProfile, revisions: readonly FileRevision[]): Promise<FileRevision[]>;
   claimRevision(input: RevisionClaimInput): Promise<{ claim: RevisionClaim; acquired: boolean }>;
   findRevision(identity: RevisionIdentity): Promise<RevisionClaim | undefined>;
   getRevision(id: string): Promise<RevisionClaim | undefined>;
@@ -127,6 +135,52 @@ const receiptColumns = `revision_id AS "revisionId", destination_id AS "destinat
   destination_reference AS "destinationReference"`;
 
 export class SqlDocumentRegistry extends SqlDocumentReviewStore implements DocumentRegistry {
+  async getCheckpoint(scope: string) {
+    const [row] = await this.sql.query<ScanCheckpoint>(
+      `SELECT last_scan AS "lastScan", last_full_scan AS "lastFullScan" FROM document_scan_checkpoints WHERE scope = $1`,
+      [scope],
+    );
+    return row;
+  }
+
+  async saveCheckpoint(scope: string, checkpoint: ScanCheckpoint) {
+    // Manual and scheduled scans can finish out of order. Preserve both high-water marks.
+    await this.sql.query(
+      `INSERT INTO document_scan_checkpoints (scope, last_scan, last_full_scan) VALUES ($1, $2, $3)
+       ON CONFLICT (scope) DO UPDATE SET
+         last_scan = CASE WHEN excluded.last_scan > document_scan_checkpoints.last_scan
+           THEN excluded.last_scan ELSE document_scan_checkpoints.last_scan END,
+         last_full_scan = CASE WHEN excluded.last_full_scan > document_scan_checkpoints.last_full_scan
+           THEN excluded.last_full_scan ELSE document_scan_checkpoints.last_full_scan END`,
+      [scope, checkpoint.lastScan, checkpoint.lastFullScan],
+    );
+  }
+
+  async unseenRevisions(profile: RevisionProfile, revisions: readonly FileRevision[]) {
+    const unseen: FileRevision[] = [];
+    // Bound parameter counts for SQLite and return only page offsets, in source order.
+    const batchSize = 250;
+    for (let start = 0; start < revisions.length; start += batchSize) {
+      const batch = revisions.slice(start, start + batchSize);
+      const args = [profile.pipelineId, profile.sourceId, profile.schemaVersion];
+      const values = batch.map(({ fileId, sourceRevision }, i) => {
+        args.push(fileId, sourceRevision);
+        return `(${i}, $${args.length - 1}, $${args.length})`;
+      });
+      const rows = await this.sql.query<{ idx: number }>(
+        `WITH candidates(idx, file_id, source_revision) AS (VALUES ${values.join(',')})
+         SELECT idx FROM candidates c WHERE NOT EXISTS (
+           SELECT 1 FROM document_revisions r
+           WHERE r.pipeline_id = $1 AND r.source_id = $2 AND r.schema_version = $3
+             AND r.file_id = c.file_id AND r.source_revision = c.source_revision
+         ) ORDER BY idx`,
+        args,
+      );
+      for (const { idx } of rows) unseen.push(batch[idx]!);
+    }
+    return unseen;
+  }
+
   async claimRevision(input: RevisionClaimInput): Promise<{ claim: RevisionClaim; acquired: boolean }> {
     const inserted = await this.insertRevision(this.sql, input, 'discovered');
     if (inserted) return { claim: inserted, acquired: true };
@@ -147,8 +201,8 @@ export class SqlDocumentRegistry extends SqlDocumentReviewStore implements Docum
     return inserted;
   }
 
-  async findRevision(identity: RevisionIdentity, sql: SqlSession = this.sql): Promise<RevisionClaim | undefined> {
-    const [claim] = await sql.query<RevisionClaim>(
+  async findRevision(identity: RevisionIdentity): Promise<RevisionClaim | undefined> {
+    const [claim] = await this.sql.query<RevisionClaim>(
       `SELECT ${revisionColumns} FROM document_revisions
        WHERE pipeline_id = $1 AND source_id = $2 AND file_id = $3 AND source_revision = $4 AND schema_version = $5`,
       revisionKey(identity),
@@ -166,7 +220,7 @@ export class SqlDocumentRegistry extends SqlDocumentReviewStore implements Docum
 
   async reserveDispatch(input: RevisionClaimInput, limit: number, nextSourceRetry?: WorkerFence) {
     return this.sql.write(async tx => {
-      if (await this.findRevision(input, tx)) return undefined;
+      // The unique constraint and ON CONFLICT protect against races after the batch read.
       const priority = await prioritizedSourceRetry(tx, input);
       if (!(await hasCapacity(tx, input.pipelineId, priority ? limit - 1 : limit))) return undefined;
       const inserted = await this.insertRevision(tx, input, 'dispatching');

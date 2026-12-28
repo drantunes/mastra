@@ -45,6 +45,7 @@ interface Write {
   data: { dataFilter: { gridRange: Range }; majorDimension: 'ROWS'; values: Literal[][] }[];
 }
 interface DriveMetadata {
+  modifiedTime?: string;
   id: string;
   headRevisionId: string;
   mimeType: string;
@@ -107,6 +108,7 @@ export async function startGoogle(lastRow = 12) {
     connectionAllowed: true,
     throttleNextList: false,
     incompleteNextList: false,
+    incompleteSecondPage: false,
     expireNextConnectCredential: false,
     rejectNextMediaToken: false,
     rejectNextMediaFile: new Set<string>(),
@@ -114,7 +116,7 @@ export async function startGoogle(lastRow = 12) {
   };
   const calls = {
     credentials: [] as Token[],
-    pages: [] as { continuation: string | null; mode: Mode }[],
+    pages: [] as { continuation: string | null; mode: Mode; since?: string }[],
     media: [] as { fileId: string; tokenId: number; status: number; mode: Mode }[],
     writes: [] as Write[],
     gridResponseBytes: [] as number[],
@@ -209,24 +211,32 @@ export async function startGoogle(lastRow = 12) {
         return;
       }
       if (pathname === folderPath) {
-        assert.equal(searchParams.get('q'), `'${folderId}' in parents and trashed = false`);
+        const query = searchParams.get('q')!;
+        const since = query.match(/ and modifiedTime >= '([^']+)'$/)?.[1];
+        assert.equal(
+          query,
+          `'${folderId}' in parents and trashed = false` + (since ? ` and modifiedTime >= '${since}'` : ''),
+        );
         const continuation = searchParams.get('pageToken');
         assert.ok(continuation === null || continuation === pageToken);
-        calls.pages.push({ continuation, mode: token.mode });
+        calls.pages.push({ continuation, mode: token.mode, since });
         if (replies.throttleNextList) {
           replies.throttleNextList = false;
           response.setHeader('Retry-After', '0');
           reply(response, 429, { error: { message: 'private-rate-limit-diagnostic' } });
           return;
         }
-        if (replies.incompleteNextList) {
+        if (replies.incompleteNextList || (continuation && replies.incompleteSecondPage)) {
           replies.incompleteNextList = false;
           reply(response, 200, { incompleteSearch: true, files: replies.pages[0]?.map(({ metadata }) => metadata) });
           return;
         }
         const next = continuation === null && replies.pages.length > 1;
         reply(response, 200, {
-          files: replies.pages[continuation === null ? 0 : 1]?.map(({ metadata }) => metadata) ?? [],
+          files:
+            replies.pages[continuation === null ? 0 : 1]
+              ?.map(({ metadata }) => metadata)
+              .filter(file => !since || !file.modifiedTime || file.modifiedTime >= since) ?? [],
           ...(next && { nextPageToken: pageToken }),
         });
         return;

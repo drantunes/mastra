@@ -10,7 +10,7 @@ export async function initializeRuntime(
   configuration: DocumentConfiguration | ((database: RegistryDatabase) => DocumentConfiguration),
   {
     env = process.env,
-    cron = env.DOCUMENT_SCAN_CRON?.trim() || '*/5 * * * *',
+    cron = env.DOCUMENT_SCAN_CRON?.trim() || '*/15 * * * *',
     now,
   }: { env?: NodeJS.ProcessEnv; cron?: string; now?: () => number } = {},
 ) {

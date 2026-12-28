@@ -3,20 +3,21 @@ import { documentConfiguration, usesLocalWorkOrders } from '../config/pipelines.
 import { createDocumentServer } from './server.ts';
 import { initializeRuntime } from './runtime.ts';
 
-async function startMastra() {
-  const cron = usesLocalWorkOrders() && !process.env.DOCUMENT_SCAN_CRON?.trim() ? '* * * * *' : undefined;
-  const { database, pipelines, registry, workflows } = await initializeRuntime(documentConfiguration, { cron });
-  try {
-    const { storage } = database;
-    return new Mastra({
-      storage,
-      workflows,
-      server: createDocumentServer({ storage, pipelines, registry, workflows }),
-    });
-  } catch (error) {
-    await database.close().catch(() => {});
-    throw error;
-  }
+const cron = usesLocalWorkOrders() && !process.env.DOCUMENT_SCAN_CRON?.trim() ? '* * * * *' : undefined;
+const { database, pipelines, registry, workflows } = await initializeRuntime(documentConfiguration, { cron });
+
+try {
+  const { storage } = database;
+  const config = {
+    storage,
+    workflows,
+    server: createDocumentServer({ storage, pipelines, registry, workflows }),
+  };
+  // Use var so the CLI can recognize the exported instance while construction stays inside the try block.
+  var mastra = new Mastra(config);
+} catch (error) {
+  await database.close().catch(() => {});
+  throw error;
 }
 
-export const mastra = await startMastra();
+export { mastra };

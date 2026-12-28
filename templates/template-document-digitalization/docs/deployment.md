@@ -156,7 +156,7 @@ npx mastra env list --project "$PROJECT_ID"
 npx mastra deploy --project "$PROJECT_ID" --env staging --env-file .env.server
 ```
 
-Confirm that `staging` exists or substitute the intended environment. Omitting `--env` targets production. Check the project name and variable names before confirming the deployment. Open Studio, sign in and check for `discover-documents` and `extract-document`. Run an empty scan and check that `failed` is zero before adding documents. A successful deployment alone does not verify Google permissions. If the CLI warns about the entry point when building the asynchronous Mastra instance, verify that the build completes and both workflows are available before proceeding.
+Confirm that `staging` exists or substitute the intended environment. Omitting `--env` targets production. Check the project name and variable names before confirming the deployment. Open Studio, sign in and check for `discover-documents` and `extract-document`. Run an empty scan and check that `failed` is zero before adding documents. A successful deployment alone does not verify Google permissions.
 
 On a self-hosted server, provide the environment variables to the server process, run `npm run build`, then run `npm start` under a process manager.
 

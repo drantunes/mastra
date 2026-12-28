@@ -602,7 +602,10 @@ test('skill schemas accept supported aliases without conflicting or out-of-scope
       assert.ok(schema.safeParse({ [key]: 'factory-triage', path: 'file' }).success);
       assert.equal(schema.safeParse({ [key]: 'other', path: 'file' }).success, false);
     }
-    assert.equal(schema.safeParse({ name: 'factory-build', skillName: 'factory-review', path: 'file' }).success, false);
+    assert.equal(
+      schema.safeParse({ name: 'factory-build', skillName: 'observability-review', path: 'file' }).success,
+      false,
+    );
     assert.equal(schema.safeParse({ path: 'file' }).success, false);
   }
 });

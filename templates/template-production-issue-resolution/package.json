@@ -13,6 +13,7 @@
     "predev": "npm run build:sandbox",
     "prebuild": "npm run build:sandbox",
     "pretest:investigation": "npm run build:sandbox",
+    "migrate": "node scripts/migrate.mjs",
     "setup": "npm ci && node scripts/setup.mjs",
     "format": "oxfmt .",
     "format:check": "oxfmt --check .",

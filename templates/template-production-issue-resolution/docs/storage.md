@@ -17,6 +17,21 @@ When the selector is blank, one complete managed attachment wins over a partial 
 
 The application uses one Factory storage backend for project data and Mastra agent state. Drivers provide the transactions used by project and board writes.
 
+## Factory migrations
+
+Run these commands from the template root after setup and on each Factory upgrade. Use the same environment and credential encryption key as the server. Check the target database and back up existing data before applying migrations.
+
+```sh
+npm run migrate -- --status
+npm run migrate -- --dry-run
+npm run migrate
+npm run migrate -- --status
+```
+
+The first two commands inspect the selected store. The third applies pending Factory migrations across its projects. Run it once per database and confirm every entry shows `done`. The command closes storage without starting the server or intake workers. Server startup reports pending migrations.
+
+For automation, append `--json` to the arguments after `--`. An apply exit code of 2 means work remains. Inspect blocked entries and retry after their prerequisites finish. Exit code 3 means another runner holds the lease. Wait for it to finish and check status again.
+
 ## Local operator and credentials
 
 The default origin is `http://127.0.0.1:4111`. `HOST` may select `localhost` or `::1`; `PORT` may select another port. Open the exact configured origin. Other hostnames are refused. Local project and provider mutations require that exact `Origin`. A dedicated GitHub App can return through the signed OAuth callback in a top-level browser navigation. Local OAuth state signing derives a separate key from the persisted Factory encryption key.

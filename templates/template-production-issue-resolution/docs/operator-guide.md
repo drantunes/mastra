@@ -54,6 +54,8 @@ Before triggering the incident, select [direct remediation](observability.md#exe
 | **Review verified change**   | An independent reviewer checks the diff and reruns verification on the same SHA before opening a pull request.        |
 | **Human review**             | Match the pull request head to the verified SHA. Request changes or merge through your repository's normal process.   |
 
+The reviewer calls `factory_report_outcome` with a reason and the full tested `headSha`. A `request-changes` outcome returns the card to **Building** under the existing authorization. After `approve`, the same reviewer calls `source_control_create_change_request` before ending the run. Factory can advance to **Human review** only when the open pull request matches the verified commit and the current review session. A new verification attempt invalidates the earlier approval.
+
 If new evidence supersedes the report during approval, building or review, move the card back to **Investigating**. A new report requires fresh approval. If verification stops, record the failure and distinguish any manual follow-up from the Factory run.
 
 ## Run the optional demo

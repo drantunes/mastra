@@ -1,3 +1,4 @@
+import { reportedPhaseOutcome } from '@mastra/factory/boards/phase-outcomes';
 import type { FactoryAuthUser } from '@mastra/factory/auth';
 import { Hono } from 'hono';
 import assert from 'node:assert/strict';
@@ -121,13 +122,13 @@ test('native_publication_requires_a_current_reviewer_verification', { timeout: 1
   const execution = executionAt(reviewRoot);
   const failedExecution = executionAt(reviewRoot, { FIXTURE_FAIL_REVIEW: '1' });
   let reviewer = await enterReview(builder);
-  const approve = (findings = 'Checked the checkout quantity boundary.'): Promise<{ verdict: string }> =>
-    reviewer.call('factory_record_review_verdict', { verdict: 'approve', reviewedHeadSha: head, findings }, execution);
-  const requestChanges = (findings: string): Promise<{ verdict: string }> =>
-    reviewer.call('factory_record_review_verdict', {
-      verdict: 'request changes',
-      reviewedHeadSha: head,
-      findings,
+  const approve = (findings = 'Checked the checkout quantity boundary.'): Promise<{ outcome: string }> =>
+    reviewer.call('factory_report_outcome', { outcome: 'approve', headSha: head, reason: findings }, execution);
+  const requestChanges = (findings: string): Promise<{ outcome: string }> =>
+    reviewer.call('factory_report_outcome', {
+      outcome: 'request-changes',
+      headSha: head,
+      reason: findings,
     });
   const publish = (): Promise<{ url: string; existing?: boolean }> =>
     reviewer.call('source_control_create_change_request', { title: 'Fix checkout quantity boundary' }, execution);
@@ -157,7 +158,7 @@ test('native_publication_requires_a_current_reviewer_verification', { timeout: 1
   const holdNativeVerdict = async (
     findings: string,
     holdAfterUpdate: boolean,
-    record: () => Promise<{ verdict: string }>,
+    record: () => Promise<{ outcome: string }>,
     during: () => Promise<void>,
   ) => {
     const workItems = runtime.ctx.runtime!.workItems;
@@ -165,7 +166,8 @@ test('native_publication_requires_a_current_reviewer_verification', { timeout: 1
     const entered = latch();
     const release = latch();
     workItems.update = async input => {
-      if (input.patch.metadata?.selfReviewFindings !== findings) return update.call(workItems, input);
+      if ((input.patch.metadata?.phaseOutcome as { reason?: string } | undefined)?.reason !== findings)
+        return update.call(workItems, input);
       if (holdAfterUpdate) {
         const result = await update.call(workItems, input);
         entered.resolve();
@@ -201,9 +203,25 @@ test('native_publication_requires_a_current_reviewer_verification', { timeout: 1
   const buildingEvidence = (await stored())!.verification;
   assert.equal(buildingEvidence?.bindingId, builder.binding.id);
   assert.equal((await reviewer.call('observability_verify', {}, execution)).commit, head);
-  assert.equal((await approve()).verdict, 'approve');
-  const verdictSchema = reviewer.tools.factory_record_review_verdict.outputSchema;
-  assert.equal(verdictSchema.safeParse({ verdict: 'approve', reviewedHeadSha: head, reviewedAt: 42 }).success, false);
+  assert.equal((await approve()).outcome, 'approve');
+  await assert.rejects(
+    reviewer.call('factory_report_outcome', { outcome: 'approve', reason: 'Missing SHA' }, execution),
+    /headSha/,
+  );
+  await assert.rejects(
+    reviewer.call(
+      'factory_report_outcome',
+      { outcome: 'human_review', headSha: head, reason: 'Skip approval' },
+      execution,
+    ),
+    /outcome/,
+  );
+  await assert.rejects(
+    reviewer.call('source_control_create_change_request', { title: 'Wrong head', headSha: 'a'.repeat(40) }, execution),
+    /verified commit/,
+  );
+  assert.equal((await stored())!.reviewPublication, undefined);
+  assert.equal(providerPosts, 0);
   const firstReceipt = (await stored())!.reviewVerification;
   assert.equal(firstReceipt?.bindingId, reviewer.binding.id);
   await assert.rejects(reviewer.call('observability_verify', {}, failedExecution), /did not pass/);
@@ -220,18 +238,18 @@ test('native_publication_requires_a_current_reviewer_verification', { timeout: 1
   assert.equal(
     (
       await reviewer.call(
-        'factory_record_review_verdict',
+        'factory_report_outcome',
         {
-          verdict: 'request changes',
-          reviewedHeadSha: head,
-          findings,
+          outcome: 'request-changes',
+          headSha: head,
+          reason: findings,
         },
         execution,
       )
-    ).verdict,
-    'request changes',
+    ).outcome,
+    'request-changes',
   );
-  assert.equal((await card()).metadata?.selfReviewFindings, findings);
+  assert.equal(reportedPhaseOutcome(await card(), 'review')?.reason, findings);
   await runtime.completeInvokedPhase();
   assert.equal(
     (
@@ -305,13 +323,13 @@ test('native_publication_requires_a_current_reviewer_verification', { timeout: 1
         true,
         () => approve(heldApproval),
         async () => {
-          assert.equal((await card()).metadata?.selfReviewFindings, heldApproval);
+          assert.equal(reportedPhaseOutcome(await card(), 'review')?.reason, heldApproval);
           await assert.rejects(requestChanges('A competing revision request.'), /Review verdict is in progress/);
           await assert.rejects(publish(), /Review verdict is in progress/);
           assert.equal(providerPosts, 0);
         },
       )
-    ).verdict,
+    ).outcome,
     'approve',
   );
   expectedPost = 'deny';
@@ -358,16 +376,16 @@ test('native_publication_requires_a_current_reviewer_verification', { timeout: 1
         false,
         () => requestChanges(deniedFindings),
         async () => {
-          assert.equal((await card()).metadata?.selfReviewVerdict, 'approve');
+          assert.equal(reportedPhaseOutcome(await card(), 'review')?.outcome, 'approve');
           await assert.rejects(approve(), /Review verdict is in progress/);
           await assert.rejects(publish(), /Review verdict is in progress/);
           assert.equal(providerPosts, 1);
         },
       )
-    ).verdict,
-    'request changes',
+    ).outcome,
+    'request-changes',
   );
-  assert.equal((await card()).metadata?.selfReviewFindings, deniedFindings);
+  assert.equal(reportedPhaseOutcome(await card(), 'review')?.reason, deniedFindings);
   assert.equal((await stored())!.reviewPublication, undefined);
   assert.equal(historyReads, 2);
   await assert.rejects(reviewer.call('observability_verify', {}, failedExecution), /did not pass/);

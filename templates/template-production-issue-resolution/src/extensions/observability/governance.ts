@@ -42,7 +42,6 @@ const buildTools = new Set([
   'source_control_push_branch',
   'source_control_create_change_request',
   'source_control_get_change_request',
-  'factory_record_review_verdict',
 ]);
 
 /** Recheck the active session and incident before each privileged tool call or board move. */
@@ -144,11 +143,11 @@ export class ObservabilityGovernance {
   }
 
   async allowed(bound: Bound, name: string) {
+    if (name === 'factory_report_outcome' && bound.card.stages[0] === 'review') return this.buildAuthorized(bound);
     if (buildTools.has(name)) {
       if (!(await this.buildAuthorized(bound))) return false;
       const stage = bound.card.stages[0];
-      if (name === 'factory_record_review_verdict' || name === 'source_control_create_change_request')
-        return stage === 'review';
+      if (name === 'source_control_create_change_request') return stage === 'review';
       if (name === 'source_control_push_branch') return stage === 'building';
       return stage === 'building' || stage === 'review';
     }

@@ -483,18 +483,18 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   );
   await assert.rejects(
     reviewer.call(
-      'factory_record_review_verdict',
-      { verdict: 'approve', reviewedHeadSha: 'a'.repeat(40), findings: 'Wrong revision' },
+      'factory_report_outcome',
+      { outcome: 'approve', headSha: 'a'.repeat(40), reason: 'Wrong revision' },
       execution,
     ),
     /verified commit/,
   );
   await reviewer.call(
-    'factory_record_review_verdict',
+    'factory_report_outcome',
     {
-      verdict: 'request changes',
-      reviewedHeadSha: verified.commit,
-      findings: 'Check the boundary regression in the independent suite.',
+      outcome: 'request-changes',
+      headSha: verified.commit,
+      reason: 'Check the boundary regression in the independent suite.',
     },
     execution,
   );
@@ -529,11 +529,11 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   reviewer = await runtime.bind(await reread(), 'review');
   await reviewer.call('observability_verify', {}, execution);
   await reviewer.call(
-    'factory_record_review_verdict',
+    'factory_report_outcome',
     {
-      verdict: 'approve',
-      reviewedHeadSha: verified.commit,
-      findings: 'The committed regression fails before the repair and passes afterward.',
+      outcome: 'approve',
+      headSha: verified.commit,
+      reason: 'The committed regression fails before the repair and passes afterward.',
     },
     execution,
   );
@@ -614,8 +614,8 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
   const nextReview = await runtime.bind(await card(), 'review');
   await nextReview.call('observability_verify', {}, execution);
   await nextReview.call(
-    'factory_record_review_verdict',
-    { verdict: 'approve', reviewedHeadSha: revised.commit, findings: 'Inspected the updated checkout.' },
+    'factory_report_outcome',
+    { outcome: 'approve', headSha: revised.commit, reason: 'Inspected the updated checkout.' },
     execution,
   );
   await assert.rejects(
@@ -673,15 +673,15 @@ test('remediation_respects_all_three_policies', { timeout: 120000 }, async t => 
     /Current review/,
   );
   await sameReviewer.call(
-    'factory_record_review_verdict',
-    { verdict: 'request changes', reviewedHeadSha: revised.commit, findings: 'Coverage under review.' },
+    'factory_report_outcome',
+    { outcome: 'request-changes', headSha: revised.commit, reason: 'Coverage under review.' },
     execution,
   );
   assert.equal((await handoff()).status, 'rejected');
   await sameReviewer.call('observability_verify', {}, execution);
   await sameReviewer.call(
-    'factory_record_review_verdict',
-    { verdict: 'approve', reviewedHeadSha: revised.commit, findings: 'Confirmed the relevant coverage.' },
+    'factory_report_outcome',
+    { outcome: 'approve', headSha: revised.commit, reason: 'Confirmed the relevant coverage.' },
     execution,
   );
   assert.equal((await handoff()).status, 'rejected', 'The open PR must be reconciled during this visit');

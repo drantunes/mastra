@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { cp, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout } from 'node:timers/promises';
 import { test } from 'node:test';
+import { promisify } from 'node:util';
 import type { ChildProcess } from 'node:child_process';
 import type { TestContext } from 'node:test';
 
@@ -238,6 +239,27 @@ async function restartJourney(t: TestContext, provider: string, configured: Node
   await server.request(`/web/factory/projects/${other.id}/boards`, 'POST', operator);
   const originalBoards = await server.request(`/web/factory/projects/${other.id}/boards`);
   await stop(server.child);
+
+  if (provider === 'local' || provider === 'postgres') {
+    const migrate = async (...args: string[]) => {
+      const script = fileURLToPath(new URL('../scripts/migrate.mjs', import.meta.url));
+      const { stdout } = await promisify(execFile)(executable, [script, '--json', ...args], {
+        cwd: root,
+        env: environment(root, port, configured),
+        signal: t.signal,
+      });
+      return JSON.parse(stdout);
+    };
+    const preview = await migrate('--dry-run');
+    assert.equal(preview.mode, 'dry-run');
+    const status = await migrate('--status');
+    if (provider === 'local') assert.ok(status.entries.some((entry: { status: string }) => entry.status === 'pending'));
+    assert.equal((await migrate()).complete, true);
+    const migrated = await migrate('--status');
+    assert.ok(migrated.entries.length > 0);
+    assert.ok(migrated.entries.every((entry: { status: string }) => entry.status === 'done'));
+    assert.equal((await migrate()).complete, true);
+  }
 
   server = await start(
     root,

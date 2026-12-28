@@ -19,7 +19,7 @@ export function loadProjectEnvironment(): string {
 export async function prepareFactory(factory: MastraFactory) {
   if (!skipDotenv()) return factory.prepare();
 
-  // Factory 0.33 doesn't expose the Code SDK's disableEnvFile option. During server
+  // Factory 0.35 doesn't expose the Code SDK's disableEnvFile option. During server
   // config extraction the SDK would load the working directory's .env into the CLI.
   const file = resolve('.env');
   const original = process.loadEnvFile;

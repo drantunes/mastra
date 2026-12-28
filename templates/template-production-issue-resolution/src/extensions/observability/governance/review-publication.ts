@@ -3,13 +3,14 @@ import type { ToolExecutionContext } from '@mastra/core/tools';
 import { randomUUID } from 'node:crypto';
 import type { Bound, ReviewLease } from '../../../core/contracts/governance-contracts.ts';
 import type { Connection } from '../../../core/contracts/observability-config-contracts.ts';
-import { reviewVerdictOutputSchema } from '../../../core/contracts/tool-input-contracts.ts';
+import { reviewOutcomeResultSchema } from '../../../core/contracts/tool-input-contracts.ts';
 import { githubRepository } from '../../../helpers/github-repository.ts';
 import type { ObservabilityGovernance } from '../governance.ts';
 import { verifyHead } from './commit-verification.ts';
 import { currentReportFor, recheckReviewBinding } from './investigation-evidence.ts';
 import { changeScope, findPublishedChange, readPublishedChange } from './published-change.ts';
 import {
+  matchesReviewOutcome,
   approvedReview,
   currentReviewVerification,
   publicationPending,
@@ -49,13 +50,12 @@ function renewReviewLease(governance: ObservabilityGovernance, bound: Bound, ope
 export async function recordReviewVerdict(
   governance: ObservabilityGovernance,
   bound: Bound,
-  input: { verdict: 'approve' | 'request changes'; reviewedHeadSha: string },
+  input: { outcome: 'approve' | 'request-changes'; headSha: string },
   execution: ToolExecutionContext,
   record: () => Promise<unknown>,
 ) {
-  const { verdict } = input;
-  const head = input.reviewedHeadSha.toLowerCase();
-  const approving = verdict === 'approve';
+  const { outcome, headSha: head } = input;
+  const approving = outcome === 'approve';
   const previous = await currentReportFor(governance, bound);
   if (previous.verification?.commit !== head) throw new Error('Review must cover the verified commit');
   if (verdictInProgress(previous)) throw new Error(verdictPending);
@@ -101,15 +101,9 @@ export async function recordReviewVerdict(
   const heartbeat = renewReviewLease(governance, reviewer, 'reviewVerdict', token);
   let completed = false;
   try {
-    const result = reviewVerdictOutputSchema.parse(await record());
+    const result = reviewOutcomeResultSchema.parse(await record());
     const latest = await recheckReviewBinding(governance, reviewer, execution.requestContext);
-    if (
-      result?.verdict !== verdict ||
-      result.reviewedHeadSha !== head ||
-      latest.card.metadata?.selfReviewVerdict !== verdict ||
-      latest.card.metadata.selfReviewedHeadSha !== head ||
-      latest.card.metadata.selfReviewedAt !== result.reviewedAt
-    )
+    if (result.outcome !== outcome || !matchesReviewOutcome(latest.card, latest.binding.id, head, outcome))
       throw new Error('The current native verdict does not match the recorded verdict');
     await governance.store.updateInvestigation(
       latest.connection,
@@ -147,7 +141,12 @@ export async function recordReviewVerdict(
       },
     );
     completed = true;
-    return result;
+    return approving
+      ? {
+          ...result,
+          note: 'Call source_control_create_change_request on this verified head before ending the run. Human review requires a confirmed open change request.',
+        }
+      : result;
   } finally {
     clearInterval(heartbeat);
     if (!completed) await changeReviewLease(governance, reviewer, 'reviewVerdict', token).catch(() => {});
@@ -158,9 +157,12 @@ export async function publishChange(
   governance: ObservabilityGovernance,
   bound: Bound,
   execution: ToolExecutionContext,
-  create: () => Promise<{ url?: unknown }>,
+  create: (head: string) => Promise<{ url?: unknown }>,
+  requestedHead?: string,
 ) {
   const head = await verifyHead(governance, bound, execution, true);
+  if (requestedHead !== undefined && requestedHead !== head)
+    throw new Error('Change request must use the verified commit');
   const reviewer = await recheckReviewBinding(governance, bound, execution.requestContext);
   const scope = changeScope(reviewer, head);
   const previous = await currentReportFor(governance, reviewer);
@@ -181,10 +183,7 @@ export async function publishChange(
       const receipt = currentReviewVerification(reviewer, reviewer.binding.id, report);
       if (!receipt || !report || receipt.commit !== head) throw new Error(reviewVerificationRequired);
       if (!approvedReview(report, receipt)) throw new Error('Current review must approve this revision');
-      if (
-        reviewer.card.metadata?.selfReviewVerdict !== 'approve' ||
-        reviewer.card.metadata?.selfReviewedHeadSha !== head
-      )
+      if (!matchesReviewOutcome(reviewer.card, reviewer.binding.id, head, 'approve'))
         throw new Error('Native self-review must approve the tested commit');
       if (report.reviewPublication) throw new Error(publicationPending);
       return {
@@ -218,7 +217,7 @@ export async function publishChange(
       // A takeover can reconcile the same approved SHA if the caller loses the response.
       uncertain = true;
     }
-    const published = known ? { url: known.url, headSha: head, existing: true } : await create();
+    const published = known ? { url: known.url, headSha: head, existing: true } : await create(head);
     if (typeof published?.url !== 'string') throw new Error('Change request scope mismatch');
     const confirmed = known ?? (await readPublishedChange(governance, active, scope, published.url));
     const { url } = confirmed;
@@ -235,8 +234,7 @@ export async function publishChange(
           latestHead !== head ||
           currentReviewVerification(latest, latest.binding.id, report)?.attemptId !== receipt.attemptId ||
           !approvedReview(report, receipt) ||
-          latest.card.metadata?.selfReviewVerdict !== 'approve' ||
-          latest.card.metadata.selfReviewedHeadSha !== head
+          !matchesReviewOutcome(latest.card, latest.binding.id, head, 'approve')
         )
           throw new Error('Verified report changed');
         return {

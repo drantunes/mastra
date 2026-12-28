@@ -9,7 +9,13 @@ import { disposition } from '../issue-reconciliation.ts';
 import { createApprovalDispatcher } from './board-transitions.ts';
 import { recordDisposition } from './incident-disposition.ts';
 import { changeScope, readPublishedChange } from './published-change.ts';
-import { approvedReview, currentReviewVerification, verdictInProgress, verdictPending } from './review-policy.ts';
+import {
+  matchesReviewOutcome,
+  approvedReview,
+  currentReviewVerification,
+  verdictInProgress,
+  verdictPending,
+} from './review-policy.ts';
 
 /** Apply incident policy before delegating each move to the native Factory dispatcher. */
 export function createObservabilityBoardEngine(
@@ -321,8 +327,7 @@ export function createObservabilityBoardEngine(
           verdictInProgress(report) ||
           report.reviewPublication ||
           request.ingress.type !== 'agent' ||
-          card.metadata?.selfReviewVerdict !== 'approve' ||
-          card.metadata.selfReviewedHeadSha !== receipt.commit ||
+          !matchesReviewOutcome(card, receipt.bindingId, receipt.commit, 'approve') ||
           !approvedReview(report, receipt) ||
           report.changeRequest?.reviewBindingId !== receipt.bindingId ||
           report.changeRequest.closed ||

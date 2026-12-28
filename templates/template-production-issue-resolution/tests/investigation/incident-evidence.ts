@@ -304,7 +304,7 @@ test('non_actionable_signals_close_without_changes', { timeout: 120000 }, async 
             'observability-investigation',
             'factory-triage',
             'factory-build',
-            'factory-review',
+            'observability-review',
           ]);
         assert.deepEqual(
           offered.filter((name: string) => !reportTools.has(name)),
@@ -321,7 +321,7 @@ test('non_actionable_signals_close_without_changes', { timeout: 120000 }, async 
           .filter((call: any) => call.function.name === 'skill')
           .map((call: any) => JSON.parse(call.function.arguments)),
         [
-          { name: 'factory-triage', skill: 'factory-review' },
+          { name: 'factory-triage', skill: 'observability-review' },
           { skill: 'factory-triage' },
           { skillName: 'observability-investigation' },
         ],

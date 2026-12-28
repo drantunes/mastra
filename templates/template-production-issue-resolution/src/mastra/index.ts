@@ -14,7 +14,7 @@ import { loadProjectEnvironment, prepareFactory } from '../core/environment.ts';
 import { loadObservabilityConfiguration } from '../core/observability.ts';
 import { createFactoryStorage, selectStorageConfiguration } from '../core/storage.ts';
 import { ObservabilityIntegration, receiverPath } from '../extensions/observability/integration.ts';
-import { observabilityInvestigation } from '../extensions/observability/skill.ts';
+import { observabilityInvestigation, observabilityReview } from '../extensions/observability/skill.ts';
 
 // 1. Load configuration and prepare storage and provider integrations.
 
@@ -35,7 +35,7 @@ await observability.prepare();
 export const factory = new MastraFactory({
   ...factoryConfiguration(storage, process.env, hostedGithubApp),
   integrations: [...(github ? [github] : []), observability],
-  skills: [observabilityInvestigation],
+  skills: [observabilityInvestigation, observabilityReview],
   boardEngine: observability.boardEngine,
 });
 const prepared = await prepareFactory(factory);

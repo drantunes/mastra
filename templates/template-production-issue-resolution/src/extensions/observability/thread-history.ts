@@ -1,7 +1,7 @@
 import type { MessageList } from '@mastra/core/agent';
 
 /** Keep the input batch handed to observational memory in transcript order.
- * Core 1.88 drains its input Set in insertion order. A temporal-gap signal is
+ * Core 1.91 drains its input Set in insertion order. A temporal-gap signal is
  * inserted later than its target but has an earlier transcript timestamp.
  * Adapt only the current incident run. Leave storage validation and IDs intact.
  */

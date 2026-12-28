@@ -4,7 +4,11 @@ import { createTool, type ToolExecutionContext } from '@mastra/core/tools';
 import { getFactoryAuthOrgId, getFactoryAuthUserFromContext } from '@mastra/factory/auth';
 import { findSessionRunBinding } from '@mastra/factory/rules/binding-context';
 import type { Bound } from '../../../core/contracts/governance-contracts.ts';
-import { reviewVerdictOutputSchema, scopedSkillSchemas } from '../../../core/contracts/tool-input-contracts.ts';
+import {
+  reviewOutcomeSchema,
+  reviewOutcomeResultSchema,
+  scopedSkillSchemas,
+} from '../../../core/contracts/tool-input-contracts.ts';
 import { githubRepository } from '../../../helpers/github-repository.ts';
 import type { ObservabilityGovernance } from '../governance.ts';
 import { preserveInputHistoryOrder } from '../thread-history.ts';
@@ -96,18 +100,21 @@ export function createToolProcessors(governance: ObservabilityGovernance): {
               });
               continue;
             }
+            const reviewing = name === 'factory_report_outcome' && bound.card.stages[0] === 'review';
             tools[name] = tool.execute
               ? {
                   ...tool,
-                  ...(name === 'factory_record_review_verdict' ? { outputSchema: reviewVerdictOutputSchema } : {}),
+                  ...(reviewing ? { inputSchema: reviewOutcomeSchema, outputSchema: reviewOutcomeResultSchema } : {}),
                   execute: async (input: any, execution: ToolExecutionContext) => {
                     const current = await governance.bound(execution.requestContext);
                     if (!(await governance.allowed(current, name)))
                       throw new Error('Observability tool no longer authorized');
-                    if (name === 'factory_record_review_verdict')
-                      return recordReviewVerdict(governance, current, input, execution, () =>
-                        tool.execute!(input, execution),
+                    if (name === 'factory_report_outcome' && current.card.stages[0] === 'review') {
+                      const decision = reviewOutcomeSchema.parse(input);
+                      return recordReviewVerdict(governance, current, decision, execution, () =>
+                        tool.execute!(decision, execution),
                       );
+                    }
                     if (name.startsWith('source_control_')) {
                       if (
                         (input.repository &&
@@ -120,8 +127,12 @@ export function createToolProcessors(governance: ObservabilityGovernance): {
                         repository: githubRepository(current.incident.application!.repository),
                       };
                       if (name === 'source_control_create_change_request')
-                        return publishChange(governance, current, execution, () =>
-                          tool.execute!(sourceInput, execution),
+                        return publishChange(
+                          governance,
+                          current,
+                          execution,
+                          head => tool.execute!({ ...sourceInput, headSha: head }, execution),
+                          input.headSha,
                         );
                       await verifyHead(governance, current, execution);
                       return tool.execute!(sourceInput, execution);

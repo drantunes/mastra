@@ -37,7 +37,7 @@ import { createFactoryStorage } from '../../src/core/storage.ts';
 import { ObservabilityIntegration } from '../../src/extensions/observability/integration.ts';
 import { providerRegistry } from '../../src/extensions/observability/providers/index.ts';
 import { githubRequest } from '../../src/extensions/observability/repository.ts';
-import { observabilityInvestigation } from '../../src/extensions/observability/skill.ts';
+import { observabilityInvestigation, observabilityReview } from '../../src/extensions/observability/skill.ts';
 import { HandoffWorker } from '../../src/extensions/observability/workers/handoff-worker.ts';
 import { PollingWorker } from '../../src/extensions/observability/workers/polling-worker.ts';
 import { cleanupStack } from './cleanup.ts';
@@ -144,7 +144,7 @@ async function startInvestigationRuntime(
     tools: {},
     integrations: [github, integration],
     sandbox: () => new LocalSandbox({ workingDirectory: root, env: { PATH: process.env.PATH } }),
-    skills: [observabilityInvestigation],
+    skills: [observabilityInvestigation, observabilityReview],
     boardEngine: context => {
       const intercept = options.transition;
       boardContext = intercept

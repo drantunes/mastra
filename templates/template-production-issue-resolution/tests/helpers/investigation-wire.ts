@@ -72,7 +72,7 @@ export function investigationModel(request: WireRequest, checkScopedSkills = fal
   const steps = [
     ...(checkScopedSkills
       ? [
-          { name: 'skill', args: () => ({ name: 'factory-triage', skill: 'factory-review' }) },
+          { name: 'skill', args: () => ({ name: 'factory-triage', skill: 'observability-review' }) },
           { name: 'skill', args: () => ({ skill: 'factory-triage' }) },
           { name: 'skill', args: () => ({ skillName: 'observability-investigation' }) },
           { name: 'skill_read', args: () => ({ name: 'observability-investigation', path: 'references/missing.md' }) },

@@ -45,7 +45,7 @@ export const checkoutInputSchema = z
     'Explicit changed files and commit message required',
   );
 
-const skillName = z.enum(['observability-investigation', 'factory-triage', 'factory-build', 'factory-review']);
+const skillName = z.enum(['observability-investigation', 'factory-triage', 'factory-build', 'observability-review']);
 const aliases = { name: skillName.optional(), skill: skillName.optional(), skillName: skillName.optional() };
 const oneSkill = (input: z.infer<z.ZodObject<typeof aliases>>) =>
   new Set([input.name, input.skill, input.skillName].filter(Boolean)).size === 1;
@@ -57,8 +57,18 @@ export const scopedSkillSchemas = {
     .refine(oneSkill, 'Specify one allowed skill'),
 };
 
-export const reviewVerdictOutputSchema = z.looseObject({
-  verdict: z.enum(['approve', 'request changes']),
-  reviewedHeadSha: z.string().min(1),
-  reviewedAt: z.string().min(1),
+export const reviewOutcomeSchema = z
+  .object({
+    outcome: z.enum(['approve', 'request-changes']),
+    headSha: z
+      .string()
+      .regex(/^[a-f0-9]{40}$/i)
+      .toLowerCase(),
+    reason: z.string().trim().min(1).max(1000),
+    details: z.string().trim().min(1).max(20000).optional(),
+  })
+  .strict();
+export const reviewOutcomeResultSchema = z.looseObject({
+  status: z.literal('reported'),
+  outcome: reviewOutcomeSchema.shape.outcome,
 });

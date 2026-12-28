@@ -1,3 +1,5 @@
+import type { Card } from '@mastra/factory';
+import { reportedPhaseOutcome } from '@mastra/factory/boards/phase-outcomes';
 import { isDeepStrictEqual } from 'node:util';
 import type { Bound } from '../../../core/contracts/governance-contracts.ts';
 import type { Investigation, ReviewVerification } from '../../../core/contracts/investigation-contracts.ts';
@@ -39,4 +41,21 @@ export function approvedReview(report: Investigation, receipt: ReviewVerificatio
 
 export function verdictInProgress(report?: Investigation) {
   return (report?.reviewVerdict?.leaseUntil ?? 0) > Date.now();
+}
+
+/** Factory stamps the active phase visit. Earlier visits cannot authorize publication or rework. */
+export function matchesReviewOutcome(
+  card: Card,
+  bindingId: string,
+  head: string,
+  decision: 'approve' | 'request-changes',
+) {
+  const stamp = reportedPhaseOutcome(card, 'review');
+  return (
+    stamp?.source === 'reported' &&
+    stamp.bindingId === bindingId &&
+    stamp.headSha === head &&
+    stamp.outcome === decision &&
+    stamp.to === (decision === 'approve' ? 'human-review' : 'building')
+  );
 }

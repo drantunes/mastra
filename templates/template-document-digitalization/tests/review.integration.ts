@@ -435,6 +435,172 @@ journey('rejects_once_without_export', async ({ app, revision, request, reviewPa
   await noExport(app, revision, exportRoot);
 });
 
+journey(
+  'Studio Form binds decisions to the displayed review without manual versions or JSON corrections',
+  async ({ app, revision, request, reviewPath, exportRoot, provider }) => {
+    const base = '/api/workflows/extract-document';
+    const headers = { 'x-mastra-client-type': 'studio' };
+    const recent = async () => {
+      const page = await request(base + '/runs?limit=20&offset=0&summary=true', { headers });
+      assert.equal(page.status, 200);
+      return (await page.json()).runs[0].runId;
+    };
+    const resume = (id: string, resumeData: object, token = mayaToken) =>
+      request(base + '/resume-stream?runId=' + id, {
+        token,
+        headers,
+        body: { step: ['extract-claimed-revision'], resumeData, perStep: false },
+      });
+    const workflow = await (await request(base, { headers })).json();
+    const schema = JSON.parse(workflow.allSteps['extract-claimed-revision'].resumeSchema).json;
+    assert.deepEqual(Object.keys(schema.properties), ['decision', 'confirmedValue', 'field']);
+    const first = await recent();
+    assert.equal(first, revision.runId);
+    const correct = { decision: 'Confirm or correct', confirmedValue: citedDate };
+    for (const denied of [
+      {},
+      { decision: correct.decision },
+      { ...correct, field: 'ticket' },
+      { ...correct, operatorId: 'other' },
+      { ...correct, reviewVersion: 0 },
+      { ...correct, decision: 'Reject document' },
+    ]) {
+      assert.equal((await resume(first, denied)).status, 400);
+    }
+    assert.deepEqual(await app.registry.listReviewDecisions(revision.id), []);
+    const invalid = await resume(first, { ...correct, confirmedValue: '2025-06-31', field: 'effectiveDate' });
+    assert.equal(invalid.status, 200);
+    assert.match(await invalid.text(), /workflow-step-suspended/);
+    await waitForState(app, revision, 'review', 'suspended');
+    await noExport(app, revision, exportRoot);
+    assert.equal((await resume(first, correct)).status, 409);
+    const current = await recent();
+    assert.notEqual(current, first);
+    const lookup = await request(base + '/create-run?runId=' + current, { headers, body: {} });
+    assert.equal((await lookup.json()).runId, current);
+    const detail = await (await request(base + '/runs/' + current, { headers })).json();
+    assert.equal(detail.runId, revision.runId);
+    const payload = detail.steps['extract-claimed-revision'].suspendPayload['Review effective date'];
+    assert.equal(payload.decisions.length, 1);
+    assert.equal(payload.original.evidence['/effectiveDate'][0].text, excerpt);
+    assert.equal(payload.review.values.effectiveDate, '2025-06-31');
+    const fixed = await resume(current, correct, theoToken);
+    assert.equal(fixed.status, 200);
+    assert.match(await fixed.text(), /workflow-finish/);
+    await waitForState(app, revision, 'completed', 'success');
+    const saved = await (await request(reviewPath)).json();
+    assert.equal(saved.review.values.effectiveDate, citedDate);
+    assert.equal(saved.original.values.effectiveDate, initialDate);
+    assert.deepEqual(
+      saved.decisions.map((d: { operatorId: string }) => d.operatorId),
+      ['maya', 'theo'],
+    );
+    assert.equal(provider.calls.filter(call => call.path === '/extract').length, 1);
+    assert.equal((await resume(current, correct)).status, 409);
+  },
+);
+
+journey(
+  'Studio rejects a document without exporting or requiring correction fields',
+  async ({ app, revision, request, exportRoot }) => {
+    const response = await request('/api/workflows/extract-document/resume-stream?runId=' + revision.runId, {
+      body: {
+        step: ['extract-claimed-revision'],
+        resumeData: { decision: 'Reject document', field: '', confirmedValue: '' },
+      },
+    });
+    assert.equal(response.status, 200);
+    await response.text();
+    await waitForState(app, revision, 'rejected', 'success');
+    await noExport(app, revision, exportRoot);
+    assert.equal((await app.registry.listReviewDecisions(revision.id))[0]?.action, 'reject');
+  },
+);
+
+journey(
+  'Studio resumes the same suspended extraction with an authenticated, versioned decision',
+  async ({ app, revision, request, reviewPath, exportRoot, provider }) => {
+    const base = '/api/workflows/extract-document';
+    const query = '?runId=' + revision.runId;
+    const resume = (resumeData: object, token = mayaToken) =>
+      request(base + '/resume-stream' + query, {
+        token,
+        body: {
+          step: ['extract-claimed-revision'],
+          resumeData,
+          perStep: false,
+          requestContext: { operatorId: 'untrusted' },
+        },
+      });
+    for (const route of ['/create-run', '/resume-stream']) {
+      for (const suffix of ['', query + '&runId=' + randomUUID()]) {
+        const ambiguous = await request(base + route + suffix, { body: {} });
+        assert.equal(ambiguous.status, 400);
+        assert.deepEqual(await ambiguous.json(), { error: 'existing_run_required' });
+      }
+    }
+    const lookup = await request(base + '/create-run' + query, { body: {} });
+    assert.equal(lookup.status, 200);
+    assert.equal((await lookup.json()).runId, revision.runId);
+    assert.equal((await request(base + '/create-run?runId=' + randomUUID(), { body: {} })).status, 404);
+    const detail = await request(base + '/runs/' + revision.runId);
+    assert.equal(detail.headers.get('cache-control'), 'no-store');
+    const payload = (await detail.json()).steps['extract-claimed-revision'].suspendPayload;
+    assert.equal(payload.reviewVersion, 0);
+    assert.equal(payload.review.issues[0].path, '/effectiveDate');
+    assert.equal(payload.original.evidence['/effectiveDate'][0].text, excerpt);
+    const correct = {
+      action: 'correct',
+      reviewVersion: 0,
+      corrections: [{ path: '/effectiveDate', value: citedDate }],
+    };
+    for (const denied of [
+      { ...correct, operatorId: 'forged' },
+      { decisionId: randomUUID() },
+      { ...correct, corrections: [{ path: '/ticket', value: 'x' }] },
+    ]) {
+      assert.equal((await resume(denied)).status, 400);
+    }
+    assert.equal(
+      (await request(base + '/resume-stream' + query, { body: { step: ['other'], resumeData: correct } })).status,
+      400,
+    );
+    assert.equal((await resume({ ...correct, reviewVersion: 1 })).status, 409);
+    assert.deepEqual(await app.registry.listReviewDecisions(revision.id), []);
+    const invalid = await resume({ ...correct, corrections: [{ path: '/effectiveDate', value: 'not-a-date' }] });
+    assert.equal(invalid.status, 200);
+    const suspended = await invalid.text();
+    assert.match(suspended, /workflow-step-suspended/);
+    await waitForState(app, revision, 'review', 'suspended');
+    await noExport(app, revision, exportRoot);
+    assert.equal((await resume(correct)).status, 409);
+    const fixed = await resume({ ...correct, reviewVersion: 1 }, theoToken);
+    assert.equal(fixed.status, 200);
+    const chunks = (await fixed.text())
+      .split('\x1e')
+      .filter(Boolean)
+      .map(value => JSON.parse(value));
+    assert.ok(chunks.some(c => c.type === 'workflow-finish' && c.payload.workflowStatus === 'success'));
+    await waitForState(app, revision, 'completed', 'success');
+    const saved = await (await request(reviewPath)).json();
+    assert.equal(saved.runId, revision.runId);
+    assert.equal(saved.original.values.effectiveDate, initialDate);
+    assert.deepEqual(
+      saved.decisions.map((d: { operatorId: string }) => d.operatorId),
+      ['maya', 'theo'],
+    );
+    assert.equal(saved.review.values.effectiveDate, citedDate);
+    assert.equal(provider.calls.filter(call => call.path === '/extract').length, 1);
+    assert.equal((await resume({ ...correct, reviewVersion: 2 })).status, 409);
+    const store = await app.database.storage.getStore('workflows');
+    const snapshot = JSON.stringify(
+      await store?.getWorkflowRunById({ workflowName: DOCUMENT_WORKFLOW_ID, runId: revision.runId }),
+    );
+    for (const secret of [excerpt, providerValue, citedDate, 'not-a-date', 'untrusted'])
+      assert.ok(!snapshot.includes(secret));
+  },
+);
+
 journey('protects_evidence_and_direct_resume', async ({ app, revision, request, reviewPath, exportRoot }) => {
   const native = `/api/workflows/${DOCUMENT_WORKFLOW_ID}`;
   const runQuery = `?runId=${revision.runId}`;
@@ -461,6 +627,12 @@ journey('protects_evidence_and_direct_resume', async ({ app, revision, request, 
       const body = await denied.text();
       assert.equal(body.includes(excerpt) || body.includes(providerValue) || body.includes(revision.id), false);
     }
+  }
+
+  for (const path of [native + '/create-run', native + '/resume-stream', native + '/runs/' + revision.runId]) {
+    const denied = await request(path + runQuery, { method: 'PUT' });
+    assert.equal(denied.status, 403);
+    assert.deepEqual(await denied.json(), { error: 'document_route_required' });
   }
 
   const signedRead = await request(`${native}/runs/${revision.runId}`);
@@ -1001,6 +1173,8 @@ journey(
   async ({ app, request, revision, reviewPath, deniedTokens }) => {
     const path = reviewPath + '/decision';
     const body = decision(revision, 'reject');
+    const studioPath = '/api/workflows/extract-document/resume-stream?runId=' + revision.runId;
+    const studioBody = { step: ['extract-claimed-revision'], resumeData: { decision: 'Acknowledge warnings' } };
     const login = await request('/api/auth/sso/login', { token: null });
     assert.equal(login.status, 200);
     assert.equal(new URL((await login.json()).url).searchParams.get('organization_id'), 'org_documents');
@@ -1012,6 +1186,7 @@ journey(
     for (const token of ['sk_viewer', 'sk_member', 'sk_readonly']) {
       assert.equal((await request(reviewPath, { token })).status, 200);
       assert.equal((await request(path, { token, body })).status, 403);
+      assert.equal((await request(studioPath, { token, body: studioBody })).status, 403);
       if (token !== 'sk_member')
         assert.equal((await request('/document-scans', { token, method: 'POST' })).status, 403);
     }
@@ -1032,13 +1207,39 @@ journey(
       403,
     );
     assert.equal(
-      (await request(path, { token: null, headers: { cookie, 'sec-fetch-site': 'same-origin' }, body })).status,
+      (
+        await request(studioPath, {
+          token: null,
+          headers: { cookie, 'sec-fetch-site': 'cross-site' },
+          body: studioBody,
+        })
+      ).status,
+      403,
+    );
+    assert.deepEqual(await app.registry.listReviewDecisions(revision.id), []);
+    const stream = await request(studioPath, {
+      token: null,
+      headers: { cookie, 'sec-fetch-site': 'same-origin' },
+      body: studioBody,
+    });
+    assert.equal(stream.status, 200);
+    assert.match(await stream.text(), /workflow-step-suspended/);
+    await waitForSuspension(app, revision, 'review_required');
+    assert.equal((await app.registry.getReview(revision.id))?.version, 1);
+    assert.equal(
+      (
+        await request(path, {
+          token: null,
+          headers: { cookie, 'sec-fetch-site': 'same-origin' },
+          body: decision(revision, 'reject', 1),
+        })
+      ).status,
       202,
     );
     await waitForState(app, revision, 'rejected', 'success');
     assert.deepEqual(
       (await app.registry.listReviewDecisions(revision.id)).map(d => d.operatorId),
-      ['user_platform_admin'],
+      ['user_platform_admin', 'user_platform_admin'],
     );
   },
   validation,

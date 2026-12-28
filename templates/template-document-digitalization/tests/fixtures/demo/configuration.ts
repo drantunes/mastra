@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { jsonPointer } from '../core/json.ts';
+import { jsonPointer } from '../../../src/core/json.ts';
 import type {
   DocumentConfiguration,
   DocumentDestination,
@@ -13,7 +13,7 @@ import type {
   PipelineDefinition,
   ResolvedPipeline,
   ValidationIssue,
-} from '../core/contracts.ts';
+} from '../../../src/core/contracts.ts';
 
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const calendarDate = z.iso.date();

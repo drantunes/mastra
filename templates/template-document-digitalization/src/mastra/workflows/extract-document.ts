@@ -19,7 +19,14 @@ import {
   type StorageSuspension,
 } from './document-state.ts';
 
-const resumeSchema = z.strictObject({ decisionId: z.uuid().optional() }).optional();
+// Studio renders the public fields. The server stages the decision, so only
+// an opaque decisionId (or no data during recovery) reaches the engine.
+export const reviewForm = z.strictObject({
+  decision: z.enum(['Confirm or correct', 'Acknowledge warnings', 'Reject document']),
+  confirmedValue: z.string().optional(),
+  field: z.string().optional(),
+});
+const resumeSchema = reviewForm.partial().catchall(z.uuid()).optional();
 
 const workInput = z.strictObject({ revisionId: z.uuid(), leaseVersion: z.int().positive() });
 const workOutput = z.object({
@@ -42,6 +49,8 @@ export function createExtractDocumentWorkflow({
 }) {
   const extract = createStep({
     id: extractStepId,
+    description:
+      'Check the source before confirming a value. Use YYYY-MM-DD for dates. Leave Field blank for a single issue. If validation pauses again, reopen from Recent runs.',
     inputSchema: workInput,
     outputSchema: workOutput,
     suspendSchema,
@@ -82,7 +91,12 @@ export function createExtractDocumentWorkflow({
         if (!pipeline?.enabled || !matchesPipeline(revision, pipeline)) {
           return parkDocument({ reason: 'validation_unavailable', revisionId });
         }
-        const reviewed = await advanceReview(registry, pipeline, revision, resumeData?.decisionId);
+        const reviewed = await advanceReview(
+          registry,
+          pipeline,
+          revision,
+          z.uuid().optional().parse(resumeData?.decisionId),
+        );
         return 'reason' in reviewed ? parkDocument(reviewed) : reviewed;
       } catch {
         // The interrupted read or write may have committed on the application database.

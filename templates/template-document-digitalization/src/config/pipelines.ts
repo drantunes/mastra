@@ -1,4 +1,5 @@
-import { isAbsolute, resolve } from 'node:path';
+import { mkdirSync } from 'node:fs';
+import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { z } from 'zod';
 import type { DocumentConfiguration, DocumentType } from '../core/contracts.ts';
 import { GoogleSheetsDestination } from '../mastra/destinations/google-sheets.ts';
@@ -50,7 +51,21 @@ const pipeline = z
 
 type Profile = z.infer<typeof pipeline>;
 
+export function usesLocalWorkOrders(): boolean {
+  return process.env.MASTRA_DEV === 'true' && !isMastraPlatform() && !process.env.DOCUMENT_PIPELINES?.trim();
+}
+
 function readProfiles(): Profile[] {
+  if (usesLocalWorkOrders()) {
+    // mastra dev can point MASTRA_PROJECT_ROOT at the generated .mastra directory.
+    const base = resolve(process.env.MASTRA_PROJECT_ROOT || process.cwd());
+    const root = resolve(basename(base) === '.mastra' ? dirname(base) : base, 'work-orders');
+    const source = resolve(root, 'incoming');
+    const destination = resolve(root, 'exports');
+    for (const folder of [source, destination]) mkdirSync(folder, { recursive: true, mode: 0o700 });
+    return [pipeline.parse({ id: 'work-orders', source, destination, fields: ['ticketNumber'] })];
+  }
+
   const raw = process.env.DOCUMENT_PIPELINES?.trim();
   if (!raw) return [];
   let input: unknown;

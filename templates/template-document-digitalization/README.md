@@ -1,41 +1,44 @@
 # Document Digitalization
 
-Turn PDFs and images from Google Drive or a server folder into Google Sheets rows or JSON files. Reducto extracts fields and citations. Mastra validates each record and pauses for review when a field fails a check.
+Extract names, dates, amounts, and other details from old paper records scanned as PDFs or images. Reducto reads each page and returns the fields you choose with citations. Mastra checks the values, pauses for review when a check fails, and saves validated records as JSON files or rows in Google Sheets.
 
 <a class="inline-block mt-3" href="https://projects.mastra.ai/~/projects/create/https:/github.com/mastra-ai/template-document-digitalization" aria-label="Deploy to Mastra Platform"><img src="https://svgbutton.com/v1/button.svg?paddingX=2&paddingY=2" alt="Deploy to Mastra Platform" width="114" height="38" /></a>
 
 ## Why we built this
 
-We built this template to help teams turn scans of printed documents and old paper records into accurate, structured data. A single misread digit can change a date or an invoice total, so reviewers can check flagged values against the original page before export.
+Scanning old documents preserves the pages, but getting the information you need from them can still take hours. Whether you’re looking for dates in contracts, totals on invoices, or names in archived forms, you may have to open hundreds of files and copy each value by hand. We built this template so you can choose which details to extract across a collection and check flagged values against the original scans before export.
 
 ## Prerequisites
 
-- **[Reducto API key](https://studio.reducto.ai/api-keys)**. Set `REDUCTO_API_KEY` for document extraction.
-- **[Database](https://mastra.ai/docs/mastra-platform/database)**. Attach a database and set `DATABASE_PROVIDER` to `turso`, `neon`, or `postgres`.
-- **[Google connections](https://mastra.ai/docs/mastra-platform/connect)**. Grant read access to Drive and edit access to Sheets. Self-hosted servers can use [persistent folders](https://github.com/mastra-ai/mastra/blob/main/templates/template-document-digitalization/docs/deployment.md#use-server-folders) instead.
-- **[Operator access](https://github.com/mastra-ai/mastra/blob/main/templates/template-document-digitalization/docs/deployment.md#authorize-operators)**. On Mastra Platform, set `MASTRA_ORGANIZATION_ID` and `MASTRA_PLATFORM_STUDIO_AUTH=disabled` to use the template's Mastra sign-in. On your own server, configure JWT access with `DOCUMENT_OPERATOR_AUTH`.
+- **[Reducto API key](https://studio.reducto.ai/api-keys)**: set `REDUCTO_API_KEY` for document extraction. This is the only credential you need for the local walkthrough. The server sends files in the input folder to Reducto, so use documents approved for upload.
 
 ## Quickstart 🚀
 
 1. **Create the project**
-   - Use the deploy button above or run `npx create-mastra@latest document-digitalization --template document-digitalization --no-install`.
-   - For the CLI install, run `cd document-digitalization`, then `npm ci`.
-2. **Configure the deployment**
-   - Set the credentials in your deployment environment or run `cp .env.example .env` and fill in the values.
-   - Set [`DOCUMENT_PIPELINES`](https://github.com/mastra-ai/mastra/blob/main/templates/template-document-digitalization/docs/deployment.md#register-the-pipeline) to a JSON array with your input folder, destination, and fields. The default `[]` leaves scanning inactive.
-3. **Process a document**
-   - Deploy the configured server and add a work order PDF to the input folder. After the next scan, check Sheets for the ticket number or [review flagged fields](https://github.com/mastra-ai/mastra/blob/main/templates/template-document-digitalization/docs/operations.md#review-a-document).
+   - Run `npx create-mastra@latest document-digitalization --template document-digitalization`, then `cd document-digitalization`.
+2. **Add your API key**
+   - Run `cp .env.example .env` and fill in the key from [Prerequisites](#prerequisites).
+3. **Start the local server**
+   - Run `npm run dev`. Wait for the server to create `work-orders/incoming` and `work-orders/exports` in the project directory.
+4. **Read a work order**
+   - In a second terminal, run `cp samples/maintenance-work-order.pdf work-orders/incoming/` from the project directory.
+   - Every minute, `discover-documents` checks the folder and starts `extract-document` for new files.
+   - Open `work-orders/exports/<revision-id>/document.json` and compare `values.ticketNumber` with the ticket printed on the PDF. It should read `MW-4186`.
 
 ## Try it out
 
-- [Start a scan](https://github.com/mastra-ai/mastra/blob/main/templates/template-document-digitalization/docs/operations.md#start-a-scan) to process new files before the next scheduled scan.
-- Correct a flagged ticket number and check the original value in the review history.
-- Look for `duplicate` when the same pipeline processes an identical file under the same schema version.
+- Copy the same PDF into the input folder under a different name. The workflow marks the copy as `duplicate` and writes no second export.
+- With [local operator access](https://github.com/mastra-ai/mastra/blob/main/templates/template-document-digitalization/docs/operations.md#authenticate-requests), [start a scan](https://github.com/mastra-ai/mastra/blob/main/templates/template-document-digitalization/docs/operations.md#start-a-scan) and check the returned run ID in [Mastra Studio](http://127.0.0.1:4111) under **Workflows → discover-documents → Recent runs**.
+- Add a work order with a missing ticket number. The export pauses. In Studio, open **Workflows → extract-document → Recent runs**, select the suspended run, and [check the original page](https://github.com/mastra-ai/mastra/blob/main/templates/template-document-digitalization/docs/operations.md#resume-in-studio). If you can confirm the number, enter it in **Form** and select **Resume** to revalidate the record.
 
 ## Customization
 
-- Add `"equipmentSerialNumber"` to `fields` and add the corresponding worksheet header.
-- Set [field rules](https://github.com/mastra-ai/mastra/blob/main/templates/template-document-digitalization/docs/deployment.md#choose-fields-and-validation-rules) to flag unexpected ticket formats for review.
+- Ask your coding agent, “Our older work orders list an equipment serial number below the ticket. Extract it as `equipmentSerialNumber` and flag unreadable values for review. Explore the code and propose a plan before making changes.”
+- Set [`DOCUMENT_PIPELINES`](https://github.com/mastra-ai/mastra/blob/main/templates/template-document-digitalization/docs/deployment.md#register-the-pipeline) to choose folders, fields, and [validation rules](https://github.com/mastra-ai/mastra/blob/main/templates/template-document-digitalization/docs/deployment.md#choose-fields-and-validation-rules) for your own records. An explicit list replaces the local example. Set it to `[]` to disable all pipelines. Custom pipelines run every 15 minutes unless you set `DOCUMENT_SCAN_CRON`.
+
+## Deployment
+
+Follow the [deployment guide](https://github.com/mastra-ai/mastra/blob/main/templates/template-document-digitalization/docs/deployment.md) to deploy the template on Mastra Platform or host it on your own server.
 
 ## About Mastra templates
 

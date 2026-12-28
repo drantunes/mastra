@@ -1,7 +1,7 @@
 import { z } from 'zod';
-import type { JsonObject, JsonValue } from '../src/core/contracts.ts';
-import type { ExtractionAttempt, RevisionClaim } from '../src/mastra/storage/registry.ts';
-import { expectedExamples, type LabeledExample } from '../tests/fixtures/demo/expected.ts';
+import type { JsonObject, JsonValue } from '../../../src/core/contracts.ts';
+import type { ExtractionAttempt, RevisionClaim } from '../../../src/mastra/storage/registry.ts';
+import { expectedExamples, type LabeledExample } from './expected.ts';
 
 type Sample = { revision: RevisionClaim; attempt: ExtractionAttempt };
 type LabeledSample = { label: LabeledExample; attempt: ExtractionAttempt; initialReview: boolean };

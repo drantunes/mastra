@@ -14,7 +14,7 @@ test('runs_custom_profile_without_demo', async t => {
     const root = join(directory, 'maintenance');
     const name = 'maintenance-work-order.pdf';
     await mkdir(root);
-    await copyFile(new URL(`./fixtures/${name}`, import.meta.url), join(root, name));
+    await copyFile(new URL(`../samples/${name}`, import.meta.url), join(root, name));
     const source = localSource(root, 'maintenance-inbox');
     const [file] = (await source.listPage()).revisions;
     const profileId = 'maintenance-inspections';

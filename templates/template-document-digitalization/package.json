@@ -9,7 +9,6 @@
   },
   "scripts": {
     "setup": "node scripts/setup.mjs",
-    "demo": "node scripts/demo.ts",
     "dev": "mastra dev",
     "build": "mastra build",
     "start": "mastra start",
@@ -25,7 +24,6 @@
     "@libsql/client": "^0.18.0",
     "@libsql/core": "^0.18.0",
     "@mastra/auth-studio": "latest",
-    "@mastra/connect": "latest",
     "@mastra/core": "latest",
     "@mastra/libsql": "latest",
     "@mastra/pg": "latest",

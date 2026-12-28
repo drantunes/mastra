@@ -103,13 +103,11 @@ export async function startGoogle(lastRow = 12) {
   };
   const replies = {
     folderAllowed: true,
-    undated: false,
     sheetId,
     connectionAllowed: true,
     throttleNextList: false,
     incompleteNextList: false,
     incompleteSecondPage: false,
-    expireNextConnectCredential: false,
     rejectNextMediaToken: false,
     rejectNextMediaFile: new Set<string>(),
     pages: [] as DriveFile[][],
@@ -157,8 +155,9 @@ export async function startGoogle(lastRow = 12) {
 
   async function dispatch(request: IncomingMessage, response: ServerResponse) {
     const url = new URL(request.url!, 'http://127.0.0.1');
-    const { pathname, searchParams } = url;
-    const host = request.headers['x-fixture-provider'];
+    let { pathname } = url;
+    const { searchParams } = url;
+    let host = request.headers['x-fixture-provider'];
     const body = await buffer(request);
     if (host === tokenHost) {
       assert.equal(`${request.method} ${pathname}`, 'POST /token');
@@ -183,23 +182,18 @@ export async function startGoogle(lastRow = 12) {
       return;
     }
     if (host === connectHost) {
-      assert.equal(request.method, 'GET');
       assert.equal(request.headers.authorization, `Bearer ${platformKey}`);
       assert.equal(request.headers['x-mastra-project-id'], 'fixture-project');
-      const service = pathname === `/v2/connections/${driveConnection}/credentials` ? 'drive' : 'sheets';
-      assert.equal(pathname, `/v2/connections/${service === 'drive' ? driveConnection : sheetsConnection}/credentials`);
-      if (!replies.connectionAllowed) {
-        reply(response, 404, { detail: 'private-connect-diagnostic' });
+      if (!replies.connectionAllowed || pathname.endsWith('/credentials')) {
+        reply(response, 403, { detail: 'private-connect-diagnostic' });
         return;
       }
-      const lifetime = replies.expireNextConnectCredential ? -60_000 : 3_600_000;
-      replies.expireNextConnectCredential = false;
-      reply(response, 200, {
-        type: 'oauth2',
-        accessToken: issue('platform', service),
-        expiresAt: replies.undated ? null : new Date(Date.now() + lifetime).toISOString(),
-      });
-      return;
+      const service = pathname.startsWith(`/v2/connections/${driveConnection}/proxy/`) ? 'drive' : 'sheets';
+      const prefix = `/v2/connections/${service === 'drive' ? driveConnection : sheetsConnection}/proxy`;
+      assert.ok(pathname.startsWith(prefix + '/'));
+      pathname = pathname.slice(prefix.length);
+      host = service === 'drive' ? driveHost : sheetsHost;
+      request.headers.authorization = `Bearer ${issue('platform', service)}`;
     }
     if (host === driveHost) {
       const token = authorize(request, 'drive');

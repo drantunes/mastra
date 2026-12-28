@@ -195,8 +195,13 @@ test('invalid environment configuration stops startup instead of ignoring fields
     return registerPipelines(fromEnvironment(db));
   }
   assert.equal(load('').size, 0);
+  process.env.MASTRA_DEV = 'true';
   assert.equal(load('[]').size, 0);
   assert.throws(() => load('[invalid'), /DOCUMENT_PIPELINES/);
+  process.env.MASTRA_PLATFORM_REGION = 'us';
+  assert.equal(load('').size, 0);
+  delete process.env.MASTRA_PLATFORM_REGION;
+  delete process.env.MASTRA_DEV;
   const profile = { id: 'archive', source: '/incoming', destination: '/exports', fields: ['title'] };
   const configure = (changes: object) => load(JSON.stringify([{ ...profile, ...changes }]));
   assert.throws(() => configure({}), /REDUCTO_API_KEY/);

@@ -170,12 +170,11 @@ test('live evidence rejects duplicate and stray cells beyond the delivery range'
   }
 });
 
-test('Drive root uses its canonical parent and reuses undated credentials until a 401', async t => {
+test('Drive proxy reads the canonical root and retries a rejected media request', async t => {
   const google = await startGoogle();
   t.after(() => google.close());
   const file = driveFile('file', pdf('root'));
   google.replies.pages = [[file]];
-  google.replies.undated = true;
   const source = () =>
     new GoogleDriveSource(driveSourceId, {
       folderId: 'root',
@@ -187,10 +186,13 @@ test('Drive root uses its canonical parent and reuses undated credentials until 
   const [revision] = (await drive.listPage()).revisions;
   const limits = { maxBytes: 1000, maxConcurrentRuns: 1 };
   assert.deepEqual((await drive.download(revision, limits)).bytes, file.bytes);
-  assert.equal(google.calls.credentials.length, 1);
+  assert.equal(google.calls.media.length, 1);
   google.replies.rejectNextMediaToken = true;
   await drive.download(revision, limits);
-  assert.equal(google.calls.credentials.length, 2);
+  assert.deepEqual(
+    google.calls.media.map(call => call.status),
+    [200, 401, 200],
+  );
   file.metadataAfterMedia = { parents: ['other'] };
   await assert.rejects(source().download(revision, limits), { code: 'source_changed' });
 });
@@ -221,7 +223,6 @@ test('reads_private_paginated_drive_in_both_modes', async t => {
       try {
         const paidBefore = reducto.calls.length;
         google.replies.rejectNextMediaToken = true;
-        if (mode === 'platform') google.replies.expireNextConnectCredential = true;
         google.replies.throttleNextList = true;
         assert.deepEqual(await app.scan(), { scanned: 2, queued: 2, skipped: 0, failed: 0 });
         await Promise.all(

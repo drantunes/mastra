@@ -1,30 +1,24 @@
 import { constants } from 'node:fs';
-import { copyFile, mkdir, mkdtemp } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { copyFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
-import { pathToFileURL } from 'node:url';
 import { Mastra } from '@mastra/core';
-import type { ResolvedPipeline } from '../src/core/contracts.ts';
-import { createDemoConfiguration, evaluateDemoRecord } from '../src/config/demo.ts';
-import { LocalJsonDestination } from '../src/mastra/destinations/local-json.ts';
-import { LocalFolderSource } from '../src/mastra/sources/local-folder.ts';
-import { initializeRuntime } from '../src/mastra/runtime.ts';
-import type { RevisionIdentity } from '../src/mastra/storage/registry.ts';
-import { DOCUMENT_WORKFLOW_ID, SCAN_WORKFLOW_ID } from '../src/mastra/workflows/index.ts';
-import { createDemoProvider } from '../tests/fixtures/demo/provider.ts';
-import { reportDemoQuality } from './demo-quality.ts';
+import type { ResolvedPipeline } from '../../../src/core/contracts.ts';
+import { createDemoConfiguration, evaluateDemoRecord } from './configuration.ts';
+import { LocalJsonDestination } from '../../../src/mastra/destinations/local-json.ts';
+import { LocalFolderSource } from '../../../src/mastra/sources/local-folder.ts';
+import { initializeRuntime } from '../../../src/mastra/runtime.ts';
+import type { RevisionIdentity } from '../../../src/mastra/storage/registry.ts';
+import { DOCUMENT_WORKFLOW_ID, SCAN_WORKFLOW_ID } from '../../../src/mastra/workflows/index.ts';
+import { createDemoProvider } from './provider.ts';
+import { reportDemoQuality } from './quality.ts';
 
 const agreementFiles = ['harbor-maintenance-agreement.pdf', 'orchard-service-agreement.pdf', 'summit-scan.png'];
 const orderFiles = ['northstar-purchase-order.pdf'];
 const duplicateFile = 'harbor-maintenance-agreement-copy.pdf';
 
 async function copyExample(name: string, folder: string) {
-  await copyFile(
-    new URL(`../tests/fixtures/demo/${name}`, import.meta.url),
-    join(folder, name),
-    constants.COPYFILE_EXCL,
-  );
+  await copyFile(new URL(`./${name}`, import.meta.url), join(folder, name), constants.COPYFILE_EXCL);
 }
 
 export async function runDemo(workspace: string, env: NodeJS.ProcessEnv, fixture = createDemoProvider()) {
@@ -155,35 +149,4 @@ function revisionIdentity(pipeline: ResolvedPipeline, file: Pick<RevisionIdentit
     sourceId: pipeline.source.id,
     schemaVersion: pipeline.documentType.version,
   };
-}
-
-if (import.meta.main) {
-  process.env.MASTRA_TELEMETRY_DISABLED = '1';
-  const workspace = await mkdtemp(join(tmpdir(), 'document-digitalization-demo-'));
-  console.log(`Demo workspace: ${workspace}`);
-  const result = await runDemo(workspace, {
-    DATABASE_PROVIDER: 'local',
-    MASTRA_STORAGE_URL: pathToFileURL(join(workspace, 'documents.db')).href,
-  });
-  console.log(
-    JSON.stringify(
-      {
-        storage: result.storage,
-        extractions: result.submitted.length,
-        documents: result.originals.map(({ revision, disposition, issues }) => ({
-          file: revision.fileId,
-          revisionId: revision.id,
-          disposition,
-          ...(issues.length ? { issues } : {}),
-        })),
-        duplicate: {
-          file: result.duplicate.fileId,
-          canonicalRevisionId: result.duplicate.canonicalRevisionId,
-        },
-        quality: result.quality,
-      },
-      null,
-      2,
-    ),
-  );
 }

@@ -44,10 +44,6 @@ export function openDatabase(env: NodeJS.ProcessEnv = process.env): DatabaseReso
       ? preparePostgresConnectionString(postgresUrl)
       : undefined;
 
-  if (!explicit && validTurso && postgresConnectionString) {
-    throw new Error('Both Turso and PostgreSQL are configured. Set DATABASE_PROVIDER explicitly.');
-  }
-
   let provider = explicit;
   if (!provider) {
     // Complete credentials take precedence over stale or partial configuration for the other driver.
@@ -85,9 +81,7 @@ export function openDatabase(env: NodeJS.ProcessEnv = process.env): DatabaseReso
   }
 
   if (isMastraPlatform(env) || (!provider && env.NODE_ENV === 'production' && env.MASTRA_DEV !== 'true')) {
-    throw new Error(
-      'Configure Turso or PostgreSQL with DATABASE_PROVIDER and the managed database connection variables.',
-    );
+    throw new Error('Configure Turso or PostgreSQL with the managed database connection variables.');
   }
 
   const root = env.MASTRA_PROJECT_ROOT || process.cwd();

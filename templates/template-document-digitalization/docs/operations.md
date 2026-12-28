@@ -1,6 +1,6 @@
 # Operate a document pipeline
 
-After [deployment](deployment.md), scans run every 15 minutes by default.
+After [deployment](deployment.md), the default schedule is every 15 minutes while the server is running. On a serverless deployment, start a manual scan for predictable timing.
 
 ## How discovery works
 
@@ -12,6 +12,7 @@ The database stores the scan position separately for each pipeline, source, Driv
 
 For the commands below, set `SERVER_URL` to your server's HTTPS origin without a trailing slash. Set `OPERATOR_TOKEN` to your own token without the `Bearer` prefix.
 
+- **Local development**. For manual scans and reviews on the loopback interface, generate a token with `openssl rand -hex 32`. Set `DOCUMENT_OPERATOR_TOKENS='{"local":"YOUR_TOKEN"}'` in `.env` with that value and restart `npm run dev`. Use `http://127.0.0.1:4111` as `SERVER_URL` on the default port and the generated value as `OPERATOR_TOKEN`. For Studio, [add the same token to the request headers](#resume-in-studio). Scheduled scans work without a token.
 - **Mastra Platform**. Create a [Mastra access token](https://mastra.ai/docs/mastra-platform/access-tokens) under **Organization settings → API Keys**. In a browser, you can use your signed-in Studio session for requests from the same origin. Send POST requests with `Content-Type: application/json`.
 - **Self-hosted servers**. Obtain a JWT access token for the document API from your configured identity provider.
 
@@ -45,9 +46,30 @@ curl -fsS "$SERVER_URL/api/workflows/extract-document/runs" \
 | `skipped`   | Revisions already claimed or deferred because the pipeline is at capacity      |
 | `failed`    | Discovery or recovery failures. Check `issues` for source errors when present. |
 
-A completed scan can still have documents awaiting extraction, review, or delivery. Check the individual `extract-document` runs for their outcomes. A `duplicate` links to identical content in the same pipeline and schema version. It produces no additional export.
+Check `failed` and `issues` even when discovery says `success`. A completed scan can still have documents awaiting extraction, review, or delivery. In the extraction runs response, find `snapshot.context.input.revisionId` and check `snapshot.status` and `snapshot.result`. Check the individual `extract-document` runs for their outcomes. A `duplicate` links to identical content in the same pipeline and schema version. It produces no additional export.
 
 ## Review a document
+
+### Resume in Studio
+
+1. Connect to Studio for your environment.
+   - **Local development**. Configure a [local operator token](#authenticate-requests). In [Mastra Studio](http://127.0.0.1:4111), add an `Authorization` header with the value `Bearer YOUR_TOKEN`, replacing `YOUR_TOKEN` with the generated token.
+   - **Mastra Platform**. Sign in as an organization admin or owner.
+2. Open **Workflows → extract-document → Recent runs**, select the suspended extraction, and expand **The step is asking**. Check that the reason is `review_required`. Compare the flagged values with the source citations and previous decisions. For other pauses, see [recovery](#recover-interrupted-processing).
+3. Under **Your response**, keep **Form** selected. Choose a **Decision** and fill in the relevant fields below. Studio uses the selected run and your authenticated operator identity. The form requires no JSON or version number.
+
+   | Decision                 | What to enter                                                                                                          |
+   | ------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
+   | **Confirm or correct**   | Enter the text in **Confirmed Value**, for example `2025-06-16`. Leave **Field** blank when only one field is flagged. |
+   | **Acknowledge warnings** | Leave both text boxes blank. Errors still block export.                                                                |
+   | **Reject document**      | Leave both text boxes blank. The document ends as `rejected` without an export.                                        |
+
+4. Select **Resume**. Check the document status and verify the destination after `completed`. A rejected document also ends the workflow successfully.
+5. If validation pauses again or the review has changed, select the latest suspended entry in **Recent runs** before responding. Studio may show a suffix such as `~1` on the link. It identifies the review you opened and prevents an old tab from submitting a new decision. The workflow keeps its original run ID.
+
+When several fields are flagged, enter one field name in **Field** (for example `effectiveDate`) or use the exact nested path from the issue. Correct one text value per submission. For multiple corrections in a single decision or non-string values, use the API below with the original run ID.
+
+### Submit a decision by API
 
 For a run suspended with `review_required`, set `REVISION_ID` to the document's `revisionId`. Retrieve its values, citations, and decision history.
 
@@ -89,7 +111,7 @@ After a restart, let the next scan resume pending work or [start a scan](#start-
 | Issue                              | Action                                                                                                                                                   |
 | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `source_unavailable`               | Check the configured folder path and read permissions. A new scan lists the folder again.                                                                |
-| `source_access_unavailable`        | Restore the Drive connection and confirm the connected account can read and download the files.                                                          |
+| `source_access_unavailable`        | Check the Drive connection ID, OAuth file permissions and folder access. Reconnect Drive if consent only covered sign-in.                                |
 | `source_retry_pending`             | Allow another scan to retry the incomplete search or read.                                                                                               |
 | `provider_invalid_response`        | Check the extraction job type, response format, and [result download limits](deployment.md#configure-the-server) before retrying.                        |
 | `provider_rejected`                | Check the Reducto key, account limits, and schema. The provider refuses requests when `DEBUG=true`.                                                      |

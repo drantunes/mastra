@@ -1,6 +1,5 @@
 import { Buffer } from 'node:buffer';
 import { setTimeout } from 'node:timers/promises';
-import { credential } from '@mastra/connect';
 import { JWT } from 'google-auth-library';
 import { z } from 'zod';
 import { readBoundedBody } from '../../core/response.ts';
@@ -54,6 +53,7 @@ export class GoogleClient {
   private readonly issue: 'source_unavailable' | 'destination_unavailable';
   private readonly accessIssue: 'source_access_unavailable' | 'destination_unavailable';
   private readonly fetch: typeof globalThis.fetch;
+  private readonly proxy?: { base: string; headers: Record<string, string> };
   private readonly loadToken: () => Promise<AccessToken>;
   private cachedToken?: AccessToken;
   private refreshAt = 0;
@@ -86,47 +86,37 @@ export class GoogleClient {
       const body = response.ok ? await readBoundedBody(response, maxCredentialBytes, this.accessIssue) : null;
       return new Response(body, { status: response.status, headers: response.headers });
     };
-    this.loadToken = isMastraPlatform(env)
-      ? async () => {
-          const id = connectionId?.trim();
-          const accessToken = env.MASTRA_PLATFORM_ACCESS_TOKEN?.trim() || env.MASTRA_PLATFORM_SECRET_KEY?.trim();
-          if (!id || !accessToken) throw new DocumentIssue(this.accessIssue);
-          const region = env.MASTRA_PLATFORM_REGION?.trim().toLowerCase();
-          const baseUrl =
-            region === 'us' || region === 'eu'
-              ? `https://integrations.${region}.mastra.ai`
-              : 'https://integrations.mastra.ai';
-          const options = {
-            client: {
-              accessToken,
-              baseUrl,
-              orgId: env.MASTRA_ORG_ID,
-              projectId: env.MASTRA_PROJECT_ID,
-              fetch: credentialFetch,
-            },
-          };
-          let result = await credential(id, options);
-          if (result.type === 'oauth2' && result.expiresAt !== null && Date.parse(result.expiresAt) <= Date.now()) {
-            result = await credential(id, options);
-          }
-          if (result.type !== 'oauth2') throw new DocumentIssue(this.accessIssue);
-          return {
-            value: result.accessToken,
-            expiresAt: result.expiresAt === null ? null : Date.parse(result.expiresAt),
-          };
-        }
-      : async () => {
-          const account = serviceAccount.parse(JSON.parse(env.DOCUMENT_GOOGLE_SERVICE_ACCOUNT_JSON ?? 'null'));
-          const jwt = new JWT({
-            email: account.client_email,
-            key: account.private_key,
-            keyId: account.private_key_id,
-            scopes: [services[service].scope],
-            transporterOptions: { fetchImplementation: credentialFetch, retry: false },
-          });
-          const result = await jwt.authorize();
-          return { value: result.access_token ?? '', expiresAt: result.expiry_date ?? 0 };
-        };
+    if (isMastraPlatform(env)) {
+      const id = connectionId?.trim();
+      const region = env.MASTRA_PLATFORM_REGION?.trim().toLowerCase();
+      const host = region === 'us' || region === 'eu' ? `integrations.${region}.mastra.ai` : 'integrations.mastra.ai';
+      // Keep OAuth credentials inside Connect. Stream binary media through the same proxy as JSON.
+      this.proxy = {
+        base: `https://${host}/v2/connections/${encodeURIComponent(id ?? '')}/proxy`,
+        headers: {
+          ...(env.MASTRA_PROJECT_ID && { 'x-mastra-project-id': env.MASTRA_PROJECT_ID }),
+          ...(env.MASTRA_ORG_ID && { 'x-organization-id': env.MASTRA_ORG_ID }),
+        },
+      };
+      this.loadToken = async () => {
+        const value = env.MASTRA_PLATFORM_ACCESS_TOKEN?.trim() || env.MASTRA_PLATFORM_SECRET_KEY?.trim();
+        if (!id || id === '.' || id === '..' || !value) throw new DocumentIssue(this.accessIssue);
+        return { value, expiresAt: null };
+      };
+    } else {
+      this.loadToken = async () => {
+        const account = serviceAccount.parse(JSON.parse(env.DOCUMENT_GOOGLE_SERVICE_ACCOUNT_JSON ?? 'null'));
+        const jwt = new JWT({
+          email: account.client_email,
+          key: account.private_key,
+          keyId: account.private_key_id,
+          scopes: [services[service].scope],
+          transporterOptions: { fetchImplementation: credentialFetch, retry: false },
+        });
+        const result = await jwt.authorize();
+        return { value: result.access_token ?? '', expiresAt: result.expiry_date ?? 0 };
+      };
+    }
   }
 
   async request(path: string, options: GoogleRequestOptions = {}): Promise<Response> {
@@ -213,9 +203,14 @@ export class GoogleClient {
   }
 
   private send(url: URL, token: AccessToken, json?: object) {
-    return this.fetch(url, {
+    const target = this.proxy ? new URL(this.proxy.base + url.pathname + url.search) : url;
+    return this.fetch(target, {
       method: json ? 'POST' : 'GET',
-      headers: { Authorization: `Bearer ${token.value}`, ...(json && { 'Content-Type': 'application/json' }) },
+      headers: {
+        ...this.proxy?.headers,
+        Authorization: `Bearer ${token.value}`,
+        ...(json && { 'Content-Type': 'application/json' }),
+      },
       body: json && JSON.stringify(json),
     });
   }

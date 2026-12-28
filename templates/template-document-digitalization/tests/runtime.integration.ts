@@ -240,39 +240,21 @@ test('only encrypted Turso endpoints qualify as a configured remote database', (
       /Invalid Turso connection/,
     );
   }
-  // A second valid backend forces selection to stop before opening a network connection.
-  for (const scheme of ['libsql', 'https', 'wss']) {
-    assert.throws(
-      () =>
-        openDatabase({
-          DATABASE_URL: 'postgresql://db.invalid/db',
-          TURSO_DATABASE_URL: scheme + '://db.invalid',
-          TURSO_AUTH_TOKEN: 'fixture',
-        }),
-      /Both Turso and PostgreSQL/,
-    );
-  }
 });
 
-test('rejects_ambiguous_storage_before_dispatch', async t => {
-  await scratch(t, async directory => {
-    const result = await start<{ error: string; providerCalls: number }>(
-      directory,
-      {
-        ...fileStorage(directory),
-        DATABASE_URL: 'postgres://document-test:local-password@db.invalid/document-test',
-        TURSO_DATABASE_URL: 'libsql://db.invalid',
-        TURSO_AUTH_TOKEN: 'local-turso-token',
-      },
-      'reject',
-    );
-
-    assert.deepEqual(result, {
-      error: 'Both Turso and PostgreSQL are configured. Set DATABASE_PROVIDER explicitly.',
-      providerCalls: 0,
+test('defaults to Turso when both remote databases are configured', async () => {
+  for (const scheme of ['libsql', 'https', 'wss']) {
+    const database = openDatabase({
+      DATABASE_URL: 'postgresql://db.invalid/db',
+      TURSO_DATABASE_URL: scheme + '://db.invalid',
+      TURSO_AUTH_TOKEN: 'fixture',
     });
-    await assert.rejects(stat(join(directory, 'documents.db')), { code: 'ENOENT' });
-  });
+    try {
+      assert.equal(database.provider, 'turso');
+    } finally {
+      await database.close();
+    }
+  }
 });
 
 test('rejects_unsupported_extraction_schema', async t => {

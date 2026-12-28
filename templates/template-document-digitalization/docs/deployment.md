@@ -4,8 +4,8 @@ Set `DOCUMENT_PIPELINES` to choose which fields to extract, where to read docume
 
 ## Configure the server
 
-1. On [Mastra Platform](https://mastra.ai/docs/mastra-platform/deploy/server), enable **Persistent Server** so scheduled scans continue while the API is idle. Use remote storage because the deployment filesystem is ephemeral. On your own host, keep the server process running.
-2. Attach a [database](https://mastra.ai/docs/mastra-platform/database) to production and set `DATABASE_PROVIDER` to match. The platform supplies the connection variables below. On your own server, supply them through your secret store.
+1. On [Mastra Platform](https://mastra.ai/docs/mastra-platform/deploy/server), use manual scans on a serverless deployment. Enable **Persistent Server** if you need scheduled scans to continue while the API is idle. Use remote storage because the deployment filesystem is ephemeral. On your own host, keep the server process running.
+2. Attach a [database](https://mastra.ai/docs/mastra-platform/database) to the target environment. Turso is the default when both connections are available. Set `DATABASE_PROVIDER` only to override automatic selection. The platform supplies the connection variables below. On your own server, supply them through your secret store.
 3. Set `REDUCTO_API_KEY` from [Reducto Studio](https://studio.reducto.ai/api-keys). Each extraction sends the document to Reducto. Only place documents approved for that transfer in the input folder.
 4. Optionally set `DOCUMENT_SCAN_CRON` to change the default schedule of every 15 minutes (`*/15 * * * *`).
 
@@ -68,9 +68,27 @@ Each operator obtains an access token for this API from the provider and [sends 
 
 If you use [server folders](#use-server-folders) for both input and output, skip this section.
 
-1. On Mastra Platform, create Google OAuth connections in [Mastra Connect](https://mastra.ai/docs/mastra-platform/connect) and copy their IDs. If the deployment lacks `MASTRA_PLATFORM_ACCESS_TOKEN`, supply a platform access token as `MASTRA_PLATFORM_SECRET_KEY`. See [system environment variables](https://mastra.ai/docs/mastra-platform/system-environment-variables).
-2. Keep the resources private. Grant the Drive identity read and download access to the folder and the Sheets identity edit access to the spreadsheet.
-3. Copy `folderId` and `spreadsheetId` from the resource URLs. Use the worksheet's numeric `gid` for `sheetId`.
+Keep the resources private. Grant read and download access to the Drive folder and edit access to the spreadsheet. Copy `folderId` and `spreadsheetId` from the resource URLs. Use the worksheet's numeric `gid` for `sheetId`.
+
+### Find the connection IDs on Mastra Platform
+
+This template uses `connectionId` only with [Mastra Connect](https://mastra.ai/docs/mastra-platform/connect) on Mastra Platform. Drive and Sheets each require a separate OAuth connection, even for the same Google account.
+
+1. If the connections aren't linked to your project yet, sign in with `npx mastra auth login`. From the linked project directory, run `npx mastra connect add google-drive` and `npx mastra connect add google-sheet`. Grant Drive file access during consent.
+2. In your terminal, export `MASTRA_PROJECT_ID` and `MASTRA_ORGANIZATION_ID` for that project and `MASTRA_PLATFORM_ACCESS_TOKEN` with a [Mastra access token](https://mastra.ai/docs/mastra-platform/access-tokens). Run this command with `curl` and `jq` to list the project's active Google connections.
+
+   ```sh
+   curl -fsS "https://integrations.mastra.ai/v2/projects/$MASTRA_PROJECT_ID/connections" \
+     -H "Authorization: Bearer $MASTRA_PLATFORM_ACCESS_TOKEN" \
+     -H "x-organization-id: $MASTRA_ORGANIZATION_ID" |
+     jq '.connections[] | select(.status == "active" and (.integrationId == "google-drive" or .integrationId == "google-sheet")) | {integrationId, displayName, accountLabel, id}'
+   ```
+
+3. Choose the account with access to each resource. In [`DOCUMENT_PIPELINES`](#register-the-pipeline), copy the `id` from the `google-drive` entry into `source.connectionId` and the `id` from the `google-sheet` entry into `destination.connectionId`.
+
+If the deployment lacks `MASTRA_PLATFORM_ACCESS_TOKEN`, supply a platform access token as `MASTRA_PLATFORM_SECRET_KEY`. See [system environment variables](https://mastra.ai/docs/mastra-platform/system-environment-variables).
+
+### Use a service account on your own server
 
 On your own server, enable the Drive and Sheets APIs and share the resources with a dedicated service account. Store its key JSON in `DOCUMENT_GOOGLE_SERVICE_ACCOUNT_JSON` and omit both `connectionId` properties.
 
@@ -95,7 +113,7 @@ Set `DOCUMENT_PIPELINES` in the deployment environment to a JSON array. Each ent
 
 1. Choose a unique, stable `id` such as `work-orders`. Use a different ID for each input folder. List the fields you need in `fields`, in the order you want them exported. The template generates the extraction schema, validation rules, and column mapping.
 2. In a dedicated worksheet, enter `revision_id`, `schema_version`, and `source_reference` in A1 through C1. From D1 onward, enter one header per field, starting with `ticketNumber` for this example. Reserve rows 2 through 1,000 for delivery.
-3. Save and restart the server. Each scan processes all configured pipelines. Leave `DOCUMENT_PIPELINES` empty or set it to `[]` to register none.
+3. Save and restart the server. Each scan processes all configured pipelines. Set `DOCUMENT_PIPELINES=[]` to register none. Only `npm run dev` outside Mastra Platform uses the built-in work order pipeline when this variable is unset or blank.
 
 ### Choose fields and validation rules
 
@@ -122,14 +140,24 @@ Finish pending reviews and deliveries before changing a pipeline. When changing 
 On a self-hosted server, use absolute directory paths as `source` and `destination`. In a private `.env` file, put the JSON on one line inside single quotes.
 
 ```dotenv
-DOCUMENT_PIPELINES='[{"id":"archive","source":"/srv/documents/incoming","destination":"/srv/documents/exports","fields":["documentNumber","issueDate"]}]'
+DOCUMENT_PIPELINES='[{"id":"work-orders","source":"/srv/documents/incoming","destination":"/srv/documents/exports","fields":["ticketNumber"]}]'
 ```
 
 Keep the directories separate and persistent. Restrict input writes to trusted producers and export writes to the server account. Move complete files into the input directory with an atomic rename. The exporter writes each validated record to `<export-directory>/<revision-id>/document.json`.
 
 ## Start processing
 
-- **Mastra Platform**. Deploy the configured project from your connected repository or run `npx mastra deploy` from the project directory. Check the target project and the environment file before uploading.
-- **Self-hosted server**. Provide the environment variables to the server process, run `npm run build`, then run `npm start` under a process manager.
+For an existing Mastra Platform project, set `PROJECT_ID` to the project ID and run these commands from the template directory. Use a private `.env.server` copied from `.env.example`. Fill in `REDUCTO_API_KEY`, `DOCUMENT_PIPELINES`, `MASTRA_ORGANIZATION_ID` and `MASTRA_PLATFORM_STUDIO_AUTH=disabled`. Leave attached database credentials to the platform. A file pulled from the platform contains comments for write-only secrets. Those comments do not supply the Reducto key.
+
+```sh
+npm ci
+npx mastra auth login
+npx mastra env list --project "$PROJECT_ID"
+npx mastra deploy --project "$PROJECT_ID" --env staging --env-file .env.server
+```
+
+Confirm that `staging` exists or substitute the intended environment. Omitting `--env` targets production. Check the project name and variable names before confirming the deployment. Open Studio, sign in and check for `discover-documents` and `extract-document`. Run an empty scan and check that `failed` is zero before adding documents. A successful deployment alone does not verify Google permissions. If the CLI warns about the entry point when building the asynchronous Mastra instance, verify that the build completes and both workflows are available before proceeding.
+
+On a self-hosted server, provide the environment variables to the server process, run `npm run build`, then run `npm start` under a process manager.
 
 Place PDFs, PNGs, JPEGs, GIFs, or TIFFs directly in the input folder. The Drive adapter skips shortcuts and Google-native documents. Wait for the next scheduled scan or [start a scan](operations.md#start-a-scan). For each completed document, match its revision ID to the row in column A or the JSON export directory.

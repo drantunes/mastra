@@ -11,14 +11,14 @@ import {
   createDemoConfiguration,
   evaluateDemoRecord,
   selectAgreementCitationContext,
-} from '../src/config/demo.ts';
+} from './fixtures/demo/configuration.ts';
 import { registerPipelines } from '../src/config/registry.ts';
 import { LocalJsonDestination } from '../src/mastra/destinations/local-json.ts';
 import { ReductoProvider } from '../src/mastra/providers/reducto.ts';
 import { LocalFolderSource } from '../src/mastra/sources/local-folder.ts';
 import { correctValues } from '../src/mastra/workflows/review.ts';
-import { evaluateLabeledDocuments } from '../scripts/demo-quality.ts';
-import { runDemo } from '../scripts/demo.ts';
+import { evaluateLabeledDocuments } from './fixtures/demo/quality.ts';
+import { runDemo } from './fixtures/demo/run.ts';
 import { verifyAgreementRow } from '../scripts/live-evidence.ts';
 import { testDatabaseDrivers } from './fixtures/database.ts';
 import { expectedDuplicate, expectedExamples } from './fixtures/demo/expected.ts';

@@ -46,6 +46,7 @@ export type ReviewTransition =
   | { status: 'validated'; values: JsonObject; issues: readonly ValidationIssue[]; destinationId: string };
 
 export interface DocumentReviewStore {
+  reviewVersions(runIds: string[]): Promise<Map<string, number>>;
   getReview(revisionId: string): Promise<ReviewRecord | undefined>;
   listReviewDecisions(revisionId: string): Promise<ReviewDecision[]>;
   getStagedDecision(revisionId: string): Promise<StagedDecision | undefined>;
@@ -63,6 +64,21 @@ export class SqlDocumentReviewStore implements DocumentReviewStore {
 
   constructor(sql: RegistryDatabase) {
     this.sql = sql;
+  }
+
+  async reviewVersions(runIds: string[]) {
+    const versions = new Map<string, number>();
+    for (let offset = 0; offset < runIds.length; offset += 500) {
+      const ids = runIds.slice(offset, offset + 500);
+      const rows = await this.sql.query<{ runId: string; version: number }>(
+        `SELECT r.run_id AS "runId", d.review_version AS version
+         FROM document_revisions r JOIN document_review_records d ON r.id = d.revision_id
+         WHERE r.status = 'review' AND r.run_id IN (${ids.map((_, i) => '$' + (i + 1)).join(', ')})`,
+        ids,
+      );
+      for (const row of rows) versions.set(row.runId, row.version);
+    }
+    return versions;
   }
 
   async getReview(revisionId: string): Promise<ReviewRecord | undefined> {

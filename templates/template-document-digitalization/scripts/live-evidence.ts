@@ -12,7 +12,7 @@ import type { ReviewRecord } from '../src/mastra/storage/review.ts';
 import { findSheetRow } from '../src/mastra/storage/sheet-rows.ts';
 import { DOCUMENT_WORKFLOW_ID, SCAN_WORKFLOW_ID } from '../src/mastra/workflows/index.ts';
 import { expectedExamples } from '../tests/fixtures/demo/expected.ts';
-import { evaluateLabeledDocuments } from './demo-quality.ts';
+import { evaluateLabeledDocuments } from '../tests/fixtures/demo/quality.ts';
 
 export const identifier = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
 export const instant = z.iso.datetime();

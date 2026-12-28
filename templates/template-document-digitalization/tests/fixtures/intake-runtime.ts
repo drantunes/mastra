@@ -47,6 +47,7 @@ export async function openIntake({
   schemaVersion = version,
   profileId = pipelineId,
   limit = 2,
+  maxBytes = 1_000,
   otherSource,
   providerTimeout = 15_000,
   destination: configuredDestination = new LocalJsonDestination('future-archive', join(dirname(root), 'exports')),
@@ -66,6 +67,7 @@ export async function openIntake({
   schemaVersion?: string;
   profileId?: string;
   limit?: number;
+  maxBytes?: number;
   otherSource?: DocumentSource;
   providerTimeout?: number;
   destination?: DocumentDestination | ((database: RegistryDatabase) => DocumentDestination);
@@ -89,7 +91,7 @@ export async function openIntake({
         provider: provider.id,
         validators: validators.map(validator => validator.id),
         destination: destination.id,
-        limits: { maxBytes: 1_000, maxConcurrentRuns: limit },
+        limits: { maxBytes, maxConcurrentRuns: limit },
       };
       return {
         sources: [source, ...(otherSource ? [otherSource] : [])],

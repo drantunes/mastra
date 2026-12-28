@@ -29,7 +29,7 @@ Scanning old documents preserves the pages, but getting the information you need
 
 - Copy the same PDF into the input folder under a different name. The workflow marks the copy as `duplicate` and writes no second export.
 - With [local operator access](https://github.com/mastra-ai/mastra/blob/main/templates/template-document-digitalization/docs/operations.md#authenticate-requests), [start a scan](https://github.com/mastra-ai/mastra/blob/main/templates/template-document-digitalization/docs/operations.md#start-a-scan) and check the returned run ID in [Mastra Studio](http://127.0.0.1:4111) under **Workflows → discover-documents → Recent runs**.
-- Add a work order with a missing ticket number. The export pauses. In Studio, open **Workflows → extract-document → Recent runs**, select the suspended run, and [check the original page](https://github.com/mastra-ai/mastra/blob/main/templates/template-document-digitalization/docs/operations.md#resume-in-studio). If you can confirm the number, enter it in **Form** and select **Resume** to revalidate the record.
+- Copy `samples/maintenance-work-order-review.pdf` into the input folder. The ticket number is blank, so the export should pause for review. In Studio, open **Workflows → extract-document → Recent runs**, select the suspended run, and [check the original page](https://github.com/mastra-ai/mastra/blob/main/templates/template-document-digitalization/docs/operations.md#resume-in-studio). For this exercise, imagine the maintenance log confirms `MW-4187`. Enter it in **Confirmed Value** and select **Resume** to revalidate the record.
 
 ## Customization
 

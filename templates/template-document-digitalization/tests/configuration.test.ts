@@ -194,12 +194,17 @@ test('invalid environment configuration stops startup instead of ignoring fields
     process.env.DOCUMENT_PIPELINES = raw;
     return registerPipelines(fromEnvironment(db));
   }
+  const warnings = t.mock.method(console, 'warn', () => {});
+  assert.equal(load('[]').size, 0);
+  assert.equal(warnings.mock.callCount(), 0);
   assert.equal(load('').size, 0);
+  assert.match(warnings.mock.calls[0]?.arguments.join(' ') ?? '', /DOCUMENT_PIPELINES/);
   process.env.MASTRA_DEV = 'true';
   assert.equal(load('[]').size, 0);
   assert.throws(() => load('[invalid'), /DOCUMENT_PIPELINES/);
   process.env.MASTRA_PLATFORM_REGION = 'us';
   assert.equal(load('').size, 0);
+  assert.equal(warnings.mock.callCount(), 2);
   delete process.env.MASTRA_PLATFORM_REGION;
   delete process.env.MASTRA_DEV;
   const profile = { id: 'archive', source: '/incoming', destination: '/exports', fields: ['title'] };

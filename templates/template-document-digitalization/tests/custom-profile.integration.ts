@@ -41,7 +41,16 @@ test('runs_custom_profile_without_demo', async t => {
         : undefined,
     );
     try {
-      const app = await openIntake({ root, env, source, baseURL: server.baseURL, schema, profileId, schemaVersion });
+      const app = await openIntake({
+        root,
+        env,
+        source,
+        baseURL: server.baseURL,
+        schema,
+        profileId,
+        schemaVersion,
+        maxBytes: 10_000_000,
+      });
       try {
         assert.equal(app.database.provider, driver);
         assert.deepEqual([...app.pipelines.keys()], [profileId]);

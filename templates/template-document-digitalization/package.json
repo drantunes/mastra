@@ -1,14 +1,13 @@
 {
   "name": "template-document-digitalization",
   "version": "1.0.0",
-  "description": "Configure document digitalization pipelines with replaceable adapters and persistent workflow state.",
+  "description": "Extract structured data from scanned documents with Reducto, review flagged values against the original pages, and export validated records to JSON or Google Sheets.",
   "private": true,
   "type": "module",
   "engines": {
     "node": "^22.22.0 || ^24.11.0"
   },
   "scripts": {
-    "setup": "node scripts/setup.mjs",
     "dev": "mastra dev",
     "build": "mastra build",
     "start": "mastra start",

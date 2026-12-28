@@ -161,3 +161,11 @@ Confirm that `staging` exists or substitute the intended environment. Omitting `
 On a self-hosted server, provide the environment variables to the server process, run `npm run build`, then run `npm start` under a process manager.
 
 Place PDFs, PNGs, JPEGs, GIFs, or TIFFs directly in the input folder. The Drive adapter skips shortcuts and Google-native documents. Wait for the next scheduled scan or [start a scan](operations.md#start-a-scan). For each completed document, match its revision ID to the row in column A or the JSON export directory.
+
+### Verify the first delivery
+
+An empty scan can return `failed: 0` even when no pipelines are registered. If the server warns that `DOCUMENT_PIPELINES` is missing, set it and restart. Use `[]` to intentionally disable scanning.
+
+1. For the work order example, upload `samples/maintenance-work-order.pdf` to the configured Drive folder or copy it into the server input folder. This sends the sample to Reducto on the next scan.
+2. Check that `extract-document` completes. Find the revision ID in column A of the worksheet or in `<revision-id>/document.json`. Confirm that `ticketNumber` is `MW-4186`.
+3. Scan again without changing the file. Confirm that the same revision still has a single row or JSON export.

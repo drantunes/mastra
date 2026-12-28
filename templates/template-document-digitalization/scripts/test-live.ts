@@ -2,6 +2,7 @@ import { lstat, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { openDatabase } from '../src/mastra/storage/database.ts';
 import { SqlDocumentRegistry } from '../src/mastra/storage/registry.ts';
@@ -40,8 +41,8 @@ async function signedEvidence(path: string, secret: string) {
   return snapshot;
 }
 
-async function readLocalOrder({ workspace, revisionId }: z.infer<typeof planSchema>['localOrder'], secret: string) {
-  const storage = join(workspace, 'documents.db');
+async function readLocalOrder({ workspace, revisionId }: z.infer<typeof planSchema>['localOrder']) {
+  const storage = join(workspace, '.mastra', 'mastra.db');
   requireCheck((await lstat(storage)).isFile(), 'local_order_database_required');
   const database = openDatabase({ DATABASE_PROVIDER: 'local', MASTRA_STORAGE_URL: pathToFileURL(storage).href });
   try {
@@ -49,33 +50,35 @@ async function readLocalOrder({ workspace, revisionId }: z.infer<typeof planSche
     const [revision, attempt, receipt] = await Promise.all([
       registry.getRevision(revisionId),
       registry.getAttempt(revisionId),
-      registry.findReceipt(revisionId, 'order-archive'),
+      registry.findReceipt(revisionId, 'work-orders'),
     ]);
     const reference = `${revisionId}/document.json`;
     requireCheck(
       revision?.status === 'completed' &&
-        revision.pipelineId === 'purchase-orders' &&
+        revision.pipelineId === 'work-orders' &&
+        revision.fileId === 'maintenance-work-order.pdf' &&
         revision.schemaVersion === 'v1' &&
         attempt?.status === 'completed' &&
-        attempt.providerId === 'demo-fixtures' &&
+        attempt.providerId === 'reducto' &&
         attempt.providerJobId &&
         receipt?.status === 'confirmed' &&
         receipt.destinationReference === reference &&
         receipt.attempts === 1,
       'local_order_confirmed_receipt_not_observed',
     );
-    const document = await readJson(join(workspace, 'exports', reference));
+    const document = await readJson(join(workspace, 'work-orders', 'exports', reference));
     requireCheck(
-      fingerprint(secret, document) ===
-        fingerprint(secret, {
+      typeof attempt.values?.ticketNumber === 'string' &&
+        attempt.values.ticketNumber.trim() === 'MW-4186' &&
+        isDeepStrictEqual(document, {
           revisionId,
           schemaVersion: revision.schemaVersion,
           source: { fileId: revision.fileId, sourceRevision: revision.sourceRevision },
-          values: attempt.values,
+          values: { ticketNumber: 'MW-4186' },
         }),
       'local_order_artifact_mismatch',
     );
-    return { revisionId, extraction: 'deterministic_fixture', artifacts: 1, confirmedReceipts: 1 };
+    return { revisionId, extraction: attempt.providerId, artifacts: 1, confirmedReceipts: 1 };
   } finally {
     await database.close();
   }
@@ -203,7 +206,7 @@ async function collect() {
     'managed_builds_do_not_match',
   );
 
-  const localOrder = await readLocalOrder(plan.localOrder, secret);
+  const localOrder = await readLocalOrder(plan.localOrder);
   const targets = [];
   for (const { family, target, before, after } of configured) {
     const { snapshot, quality } = await readLiveEvidence(family, target, 'final', secret);
@@ -241,7 +244,16 @@ async function sanitized<T>(check: () => Promise<T>) {
 }
 
 process.env.MASTRA_TELEMETRY_DISABLED = '1';
-if (process.argv[2] === 'capture') {
+if (process.argv[2] === 'local') {
+  try {
+    const revisionId = z.uuid().safeParse(process.argv[3]).data;
+    requireCheck(revisionId && process.argv.length === 4, 'local_revision_id_required');
+    console.log(JSON.stringify(await readLocalOrder({ workspace: process.cwd(), revisionId })));
+  } catch (error) {
+    console.error(JSON.stringify({ status: 'pending', reason: pendingReason(error) }));
+    process.exitCode = 1;
+  }
+} else if (process.argv[2] === 'capture') {
   try {
     await capture();
   } catch (error) {

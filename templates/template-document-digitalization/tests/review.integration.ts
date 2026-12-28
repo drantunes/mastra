@@ -248,6 +248,7 @@ journey(
     assert.equal(initial.status, 200);
     assert.equal(initial.headers.get('cache-control'), 'no-store');
     const initialEvidence = await initial.json();
+    assert.deepEqual(initialEvidence.source, { fileId: fileName, sourceRevision: revision.sourceRevision });
     assert.equal(initialEvidence.original.values.effectiveDate, initialDate);
     assert.equal(initialEvidence.original.evidence['/effectiveDate'][0].text, excerpt);
     assert.equal(initialEvidence.review.issues[0].code, 'date_citation_mismatch');
@@ -481,6 +482,7 @@ journey(
     const detail = await (await request(base + '/runs/' + current, { headers })).json();
     assert.equal(detail.runId, revision.runId);
     const payload = detail.steps['extract-claimed-revision'].suspendPayload['Review effective date'];
+    assert.deepEqual(payload.source, { fileId: fileName, sourceRevision: revision.sourceRevision });
     assert.equal(payload.decisions.length, 1);
     assert.equal(payload.original.evidence['/effectiveDate'][0].text, excerpt);
     assert.equal(payload.review.values.effectiveDate, '2025-06-31');

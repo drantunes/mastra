@@ -67,7 +67,12 @@ function readProfiles(): Profile[] {
   }
 
   const raw = process.env.DOCUMENT_PIPELINES?.trim();
-  if (!raw) return [];
+  if (!raw) {
+    console.warn(
+      'No document pipelines configured. Set DOCUMENT_PIPELINES to start processing or [] to disable scanning.',
+    );
+    return [];
+  }
   let input: unknown;
   try {
     input = JSON.parse(raw);

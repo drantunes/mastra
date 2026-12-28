@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { parseEnv } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { parseEnv, promisify } from 'node:util';
 import { until } from './fixtures/intake-runtime.ts';
 import { extraction, startReducto } from './fixtures/reducto-server.ts';
 
@@ -51,6 +53,16 @@ test('the sample work order exports a ticket with just a Reducto key in the exam
     async () => (await readdir(exports)).find(id => !id.startsWith('.')),
     'work order export',
   );
-  const record = JSON.parse(await readFile(join(exports, revision, 'document.json'), 'utf8'));
+  const artifact = join(exports, revision, 'document.json');
+  const record = JSON.parse(await readFile(artifact, 'utf8'));
   assert.deepEqual(record.values, { ticketNumber: 'MW-4186' });
+
+  const script = fileURLToPath(new URL('../scripts/test-live.ts', import.meta.url));
+  const verify = () => promisify(execFile)(process.execPath, [script, 'local', revision], { cwd: root });
+  const { stdout } = await verify();
+  assert.equal(JSON.parse(stdout).revisionId, revision);
+  record.values.ticketNumber = 'MW-4187';
+  await writeFile(artifact, JSON.stringify(record));
+  await assert.rejects(verify(), { stderr: /local_order_artifact_mismatch/ });
+  assert.equal(reducto.calls.filter(call => call.path === '/extract').length, 1);
 });

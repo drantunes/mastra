@@ -25,6 +25,7 @@ export function createReviewService({ registry, storage, pipelines, workflows }:
     return {
       revisionId: revision.id,
       runId: revision.runId,
+      source: { fileId: revision.fileId, sourceRevision: revision.sourceRevision },
       status: revision.status,
       ...(revision.issueCode && { issueCode: revision.issueCode }),
       original:

@@ -70,7 +70,12 @@ export function createStudioMiddleware(auth: DocumentAuth, runtime: DocumentRunt
     if (payload?.reason !== 'review_required' || detail.status !== 'suspended') return;
     const record = await reviews.readReview(payload.revisionId);
     if (!record?.review || record.runId !== detail.runId || record.review.version !== payload.reviewVersion) return;
-    Object.assign(payload, { original: record.original, review: record.review, decisions: record.decisions });
+    Object.assign(payload, {
+      source: record.source,
+      original: record.original,
+      review: record.review,
+      decisions: record.decisions,
+    });
     if (isStudioRequest(c.req.raw)) {
       const fields = [...new Set(record.review.issues.map(issue => issue.path.slice(1)))];
       const label =

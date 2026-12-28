@@ -55,7 +55,9 @@ Check `failed` and `issues` even when discovery says `success`. A completed scan
 1. Connect to Studio for your environment.
    - **Local development**. Configure a [local operator token](#authenticate-requests). In [Mastra Studio](http://127.0.0.1:4111), add an `Authorization` header with the value `Bearer YOUR_TOKEN`, replacing `YOUR_TOKEN` with the generated token.
    - **Mastra Platform**. Sign in as an organization admin or owner.
-2. Open **Workflows → extract-document → Recent runs**, select the suspended extraction, and expand **The step is asking**. Check that the reason is `review_required`. Compare the flagged values with the source citations and previous decisions. For other pauses, see [recovery](#recover-interrupted-processing).
+2. Open **Workflows → extract-document → Recent runs**, select the suspended extraction, and expand **The step is asking**. Check that the reason is `review_required`. For other pauses, see [recovery](#recover-interrupted-processing).
+   - Use `source.fileId` to locate the original. For a local folder, open that filename in the input directory. For Google Drive, open `https://drive.google.com/open?id=FILE_ID` with the file ID and an account that can read it.
+   - Check that you're reviewing the same version. `source.sourceRevision` identifies the local file revision or the Drive revision ID at intake. Compare the flagged values with the original page, citations, and previous decisions.
 3. Under **Your response**, keep **Form** selected. Choose a **Decision** and fill in the relevant fields below. Studio uses the selected run and your authenticated operator identity. The form requires no JSON or version number.
 
    | Decision                 | What to enter                                                                                                          |

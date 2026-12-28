@@ -7,13 +7,11 @@ import { pathToFileURL } from 'node:url';
 import { Mastra } from '@mastra/core';
 import type { ResolvedPipeline } from '../src/core/contracts.ts';
 import { createDemoConfiguration, evaluateDemoRecord } from '../src/config/demo.ts';
-import { registerPipelines } from '../src/config/registry.ts';
 import { LocalJsonDestination } from '../src/mastra/destinations/local-json.ts';
 import { LocalFolderSource } from '../src/mastra/sources/local-folder.ts';
-import { openDatabase } from '../src/mastra/storage/database.ts';
-import { migrateRegistry } from '../src/mastra/storage/migrations.ts';
-import { SqlDocumentRegistry, type RevisionIdentity } from '../src/mastra/storage/registry.ts';
-import { createDocumentWorkflows, DOCUMENT_WORKFLOW_ID, SCAN_WORKFLOW_ID } from '../src/mastra/workflows/index.ts';
+import { initializeRuntime } from '../src/mastra/runtime.ts';
+import type { RevisionIdentity } from '../src/mastra/storage/registry.ts';
+import { DOCUMENT_WORKFLOW_ID, SCAN_WORKFLOW_ID } from '../src/mastra/workflows/index.ts';
 import { createDemoProvider } from '../tests/fixtures/demo/provider.ts';
 import { reportDemoQuality } from './demo-quality.ts';
 
@@ -52,14 +50,9 @@ export async function runDemo(workspace: string, env: NodeJS.ProcessEnv, fixture
       destination: new LocalJsonDestination('order-archive', archive),
     },
   });
-  const pipelines = registerPipelines(configuration);
-  const database = openDatabase(env);
+  const { database, pipelines, registry, workflows } = await initializeRuntime(configuration, { env });
   let close = database.close;
   try {
-    await migrateRegistry(database.registry);
-    await database.storage.init();
-    const registry = new SqlDocumentRegistry(database.registry);
-    const workflows = createDocumentWorkflows({ pipelines, registry, storage: database.storage, cron: '*/5 * * * *' });
     const mastra = new Mastra({ workflows, storage: database.storage, logger: false });
     close = () =>
       mastra.shutdown().catch(async error => {

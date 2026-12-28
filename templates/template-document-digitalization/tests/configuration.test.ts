@@ -207,6 +207,9 @@ test('invalid environment configuration stops startup instead of ignoring fields
   assert.throws(() => configure({ fields: [{ name: 'title', pattern: '[' }] }), /pattern/);
   assert.throws(() => configure({ fields: [{ name: 'title', typo: true }] }), /fields/);
   assert.throws(() => configure({ maxConcurrentRuns: 0 }), /maxConcurrentRuns/);
+  const codes = configure({ fields: [{ name: 'ticket', pattern: '^PO ' }] }).get('archive')!;
+  assert.equal(codes.documentType.schema.safeParse({ ticket: 'PO 42' }).success, true);
+  assert.equal(codes.documentType.schema.safeParse({ ticket: 'PO42' }).success, false);
 
   process.env.MASTRA_PLATFORM_REGION = 'us';
   assert.throws(() => configure({}), /Drive and Sheets/);

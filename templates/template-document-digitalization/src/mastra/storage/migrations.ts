@@ -105,6 +105,10 @@ const migrations = [
       PRIMARY KEY (spreadsheet_id, sheet_id)
     )`,
   ],
+  [
+    `CREATE INDEX document_revision_live_capacity ON document_revisions (pipeline_id)
+     WHERE holds_capacity = 1 AND status <> 'discovered'`,
+  ],
 ];
 
 export async function migrateRegistry(database: RegistryDatabase): Promise<void> {

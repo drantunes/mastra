@@ -12,6 +12,7 @@ import type {
 } from '../../core/contracts.ts';
 import { checkReductoExtractionSchema } from '../../core/reducto-schema.ts';
 import { readBoundedBody } from '../../core/response.ts';
+import { pointerSegment } from '../../core/json.ts';
 import { DocumentIssue } from '../../core/issues.ts';
 
 const mimeExtensions = new Map([
@@ -25,7 +26,7 @@ const mimeExtensions = new Map([
 const jobReference = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/);
 const jobSchema = z.object({
   type: z.literal('Extract').nullish(),
-  status: z.enum(['Pending', 'Idle', 'Completed', 'Failed']),
+  status: z.enum(['Pending', 'Idle', 'InProgress', 'Completing', 'Completed', 'Failed']),
   result: z.unknown().optional(),
 });
 const resultOrigin = 'https://storage.reducto.ai';
@@ -45,6 +46,7 @@ const citationSchema = z.object({
   confidence: z.enum(['high', 'low']).nullish(),
   granular_confidence: z.object({ extract_confidence: unitRange.nullish() }).nullish(),
 });
+const citationsSchema = z.array(citationSchema).nullish();
 const envelopeSchema = z.object({
   job_id: jobReference.nullish(),
   response_type: z.enum(['extract', 'v3_extract']).optional(),
@@ -282,7 +284,7 @@ function unwrap(
   }
   if (!isJsonObject(value)) return value;
   if (isCitationWrapper(value)) {
-    const citations = z.array(citationSchema).nullish().safeParse(value.citations);
+    const citations = citationsSchema.safeParse(value.citations);
     if (!citations.success) throw new DocumentIssue('provider_invalid_response');
     if (citations.data?.length) {
       (evidence[path] ??= []).push(
@@ -317,7 +319,7 @@ function unwrapObject(
   return Object.fromEntries(
     Object.entries(value).map(([key, field]) => [
       key,
-      unwrap(field, `${path}/${key.replaceAll('~', '~0').replaceAll('/', '~1')}`, evidence, selectCitationContext),
+      unwrap(field, `${path}/${pointerSegment(key)}`, evidence, selectCitationContext),
     ]),
   );
 }
@@ -336,5 +338,5 @@ function isObject<T>(value: T): value is T & Record<string, unknown> {
 }
 
 function isJsonObject(value: JsonValue): value is JsonObject {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+  return isObject(value);
 }

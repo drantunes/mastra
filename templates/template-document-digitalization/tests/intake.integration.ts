@@ -14,7 +14,7 @@ import { ReductoProvider } from '../src/mastra/providers/reducto.ts';
 import { openDatabase } from '../src/mastra/storage/database.ts';
 import { SqlDocumentRegistry } from '../src/mastra/storage/registry.ts';
 import type { RevisionClaim, RevisionIdentity, RevisionStatus } from '../src/mastra/storage/registry.ts';
-import { deferredDocumentRuns, nativeState } from '../src/mastra/workflows/extract-document.ts';
+import { deferredDocumentRuns, nativeState } from '../src/mastra/workflows/document-state.ts';
 import { DOCUMENT_WORKFLOW_ID, SCAN_WORKFLOW_ID } from '../src/mastra/workflows/index.ts';
 import { testDatabaseDrivers } from './fixtures/database.ts';
 import { identity, localSource, openIntake, pdf, pipelineId, until } from './fixtures/intake-runtime.ts';
@@ -1153,10 +1153,25 @@ test('only valid unfinished extraction jobs may remain pending', async () => {
       ]) {
         await assert.rejects(provider.retrieve('job'), { code: 'provider_invalid_response' });
       }
-      for (response of [{ status: 'Idle' }, { status: 'Pending', type: 'Extract' }])
+      for (response of [
+        { status: 'Idle' },
+        { status: 'Pending', type: 'Extract' },
+        { status: 'InProgress', type: 'Extract' },
+        { status: 'Completing', type: 'Extract' },
+      ])
         assert.equal(await provider.retrieve('job'), undefined);
     },
     () => response,
+  );
+});
+
+test('a failed job of another type cannot settle a paid extraction', async () => {
+  await withReducto(
+    async server => {
+      const provider = new ReductoProvider('reducto', { apiKey: 'reducto-test-key', baseURL: server.baseURL });
+      await assert.rejects(provider.retrieve('unexpected-job'), { message: 'provider_invalid_response' });
+    },
+    () => ({ type: 'Parse', status: 'Failed' }),
   );
 });
 

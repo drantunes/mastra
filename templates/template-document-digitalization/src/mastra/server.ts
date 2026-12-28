@@ -14,8 +14,7 @@ import type { ResolvedPipeline } from '../core/contracts.ts';
 import { isMastraPlatform, type DatabaseResources } from './storage/database.ts';
 import type { DocumentRegistry } from './storage/registry.ts';
 import { type createDocumentWorkflows, DOCUMENT_WORKFLOW_ID, SCAN_WORKFLOW_ID } from './workflows/index.ts';
-import { reconcileReview } from './workflows/discover-documents.ts';
-import { canReconcileReview, matchesPipeline, nativeState } from './workflows/extract-document.ts';
+import { canReconcileReview, matchesPipeline, nativeState, reconcileReview } from './workflows/document-state.ts';
 import { correctValues } from './workflows/review.ts';
 
 const tokenFormat = /^[A-Za-z0-9._~-]{32,512}$/;
@@ -39,14 +38,24 @@ const binding = {
   runId: z.uuid(),
   reviewVersion: z.int().nonnegative(),
 };
+const correctionPath = z
+  .string()
+  .max(1024)
+  .regex(/^(?:\/(?:[^~/]|~[01])*)+$/);
 const submission = z.discriminatedUnion('action', [
   z.strictObject({
     ...binding,
     action: z.literal('correct'),
     corrections: z
-      .array(z.strictObject({ path: z.string().max(1024), value: z.json() }))
+      .array(z.strictObject({ path: correctionPath, value: z.json() }))
       .min(1)
-      .max(50),
+      .max(50)
+      .refine(corrections => {
+        const paths = corrections.map(({ path }) => path);
+        return (
+          new Set(paths).size === paths.length && !paths.some(path => paths.some(other => other.startsWith(path + '/')))
+        );
+      }, 'Correction paths must be unique and must not overlap.'),
   }),
   z.strictObject({ ...binding, action: z.literal('acknowledge') }),
   z.strictObject({ ...binding, action: z.literal('reject') }),

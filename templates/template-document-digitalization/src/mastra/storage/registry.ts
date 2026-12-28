@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { DocumentEvidence, ExtractionResult, JsonObject } from '../../core/contracts.ts';
 import type { DeferredSourceIssueCode } from '../../core/issues.ts';
 import { SqlDocumentReviewStore, type DocumentReviewStore } from './review.ts';
-import type { RegistryDatabase, SqlSession } from './sql.ts';
+import type { SqlSession } from './sql.ts';
 
 export type RevisionStatus =
   | 'discovered'
@@ -127,10 +127,6 @@ const receiptColumns = `revision_id AS "revisionId", destination_id AS "destinat
   destination_reference AS "destinationReference"`;
 
 export class SqlDocumentRegistry extends SqlDocumentReviewStore implements DocumentRegistry {
-  constructor(sql: RegistryDatabase) {
-    super(sql);
-  }
-
   async claimRevision(input: RevisionClaimInput): Promise<{ claim: RevisionClaim; acquired: boolean }> {
     const inserted = await this.insertRevision(this.sql, input, 'discovered');
     if (inserted) return { claim: inserted, acquired: true };

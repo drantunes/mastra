@@ -6,15 +6,14 @@ import { deferredSourceIssueCodes, DocumentIssue, isDeferredSourceIssue } from '
 import type { DatabaseResources } from '../storage/database.ts';
 import type { DocumentRegistry, RevisionClaim } from '../storage/registry.ts';
 import {
-  canReconcileReview,
+  reconcileReview,
   extractStepId,
   isUnfinishedWork,
   matchesPipeline,
   nativeState,
   deferredDocumentRuns,
-  type createExtractDocumentWorkflow,
-} from './extract-document.ts';
-
+} from './document-state.ts';
+import type { createExtractDocumentWorkflow } from './extract-document.ts';
 import { isReviewPhase } from './review.ts';
 
 export const SCAN_WORKFLOW_ID = 'discover-documents';
@@ -29,6 +28,8 @@ const scanCounts = z.object({
     .array(z.object({ pipelineId: z.string(), code: z.enum([...deferredSourceIssueCodes, 'source_unavailable']) }))
     .optional(),
 });
+
+type ScanCounts = z.infer<typeof scanCounts>;
 
 export function createDiscoverDocumentsWorkflow({
   pipelines,
@@ -56,28 +57,63 @@ export function createDiscoverDocumentsWorkflow({
     }
   }
 
+  async function resumeExtraction(runId: string) {
+    const run = await extractDocument.createRun({ runId });
+    await run.resumeAsync({ step: extractStepId });
+  }
+
   async function recover(
     claim: RevisionClaim,
     limit: number,
-    resume: boolean,
-    counts: z.infer<typeof scanCounts>,
-    sourceRetry = false,
+    mode: 'dispatch' | 'resume' | 'retry-source',
+    counts: ScanCounts,
   ) {
-    const recovered = await registry.reserveRecovery(claim, ...times(), limit, sourceRetry);
+    const recovered = await registry.reserveRecovery(claim, ...times(), limit, mode === 'retry-source');
     if (!recovered) return false;
-    if (resume) {
-      const run = await extractDocument.createRun({ runId: recovered.runId });
-      await run.resumeAsync({ step: extractStepId });
-    } else if (!(await dispatch(recovered))) {
-      return false;
+    if (mode === 'dispatch') {
+      if (!(await dispatch(recovered))) return false;
+    } else {
+      await resumeExtraction(recovered.runId);
     }
     counts.queued++;
     return true;
   }
 
+  async function releaseInactiveClaim(claim: RevisionClaim, now: string) {
+    if (!claim.holdsCapacity) return;
+    const { status } = await nativeState(storage, claim.runId);
+    if (status === 'owned') return;
+    if (status === 'missing' || status === 'pre-start') {
+      if (claim.status !== 'dispatching' || claim.workerVersion !== 0 || claim.leaseExpiresAt > now) return;
+    }
+    // Keep the old revision and any paid attempt for the restored profile.
+    await registry.releaseCapacity(claim);
+  }
+
+  async function reconcileExtraction(pipeline: ResolvedPipeline, claim: RevisionClaim) {
+    const state = await nativeState(storage, claim.runId);
+    if (state.status === 'storage-deferred' && state.revisionId === claim.id) {
+      return resumeExtraction(claim.runId);
+    }
+    const providerDeferred = state.status === 'provider-deferred' && state.revisionId === claim.id;
+    if (claim.holdsCapacity && (state.status === 'terminal' || providerDeferred)) {
+      await registry.releaseCapacity(claim);
+    }
+    if (claim.status === 'failed' && providerDeferred) return resumeExtraction(claim.runId);
+    if (claim.status !== 'held') return;
+    const window = times();
+    if (claim.leaseExpiresAt > window[0]) return;
+    const recovered = await reconcileHeld(registry, pipeline, claim, window);
+    if (recovered?.status === 'validation_pending') {
+      await reconcileReview({ storage, registry, revision: recovered, extractDocument });
+    } else if (recovered?.status === 'failed' && providerDeferred) {
+      await resumeExtraction(recovered.runId);
+    }
+  }
+
   async function reconcile(
     pipeline: ResolvedPipeline,
-    counts: z.infer<typeof scanCounts>,
+    counts: ScanCounts,
     additionalClaims: readonly RevisionClaim[],
     sourceRetries: RevisionClaim[],
   ) {
@@ -92,58 +128,15 @@ export function createDiscoverDocumentsWorkflow({
     for (const claim of [...due, ...additionalClaims.filter(revision => !alreadyListed.has(revision.id))]) {
       try {
         if (!matchesPipeline(claim, pipeline)) {
-          if (claim.holdsCapacity) {
-            const { status: state } = await nativeState(storage, claim.runId);
-            const dormantDispatch =
-              isUnprocessedDispatch(claim) &&
-              claim.leaseExpiresAt <= now &&
-              (state === 'missing' || state === 'pre-start');
-            if (
-              state === 'terminal' ||
-              state === 'suspended' ||
-              state === 'dispatch-deferred' ||
-              state === 'provider-deferred' ||
-              state === 'review-deferred' ||
-              state === 'storage-deferred' ||
-              state === 'source-deferred' ||
-              dormantDispatch
-            ) {
-              // Preserve the old revision and any paid attempt for the restored profile.
-              await registry.releaseCapacity(claim);
-            }
-          }
+          await releaseInactiveClaim(claim, now);
           continue;
         }
-        const status = claim.status;
-        if (isReviewPhase(status)) {
+        if (isReviewPhase(claim.status)) {
           await reconcileReview({ storage, registry, revision: claim, extractDocument });
           continue;
         }
-        if (status === 'duplicate' || status === 'failed' || status === 'extracted' || status === 'held') {
-          const native = await nativeState(storage, claim.runId);
-          const state = native.status;
-          if (state === 'storage-deferred' && native.revisionId === claim.id) {
-            const run = await extractDocument.createRun({ runId: claim.runId });
-            await run.resumeAsync({ step: extractStepId });
-            continue;
-          }
-          const providerDeferred = state === 'provider-deferred' && native.revisionId === claim.id;
-          if (claim.holdsCapacity && (state === 'terminal' || providerDeferred)) {
-            await registry.releaseCapacity(claim);
-          }
-          if (status === 'failed' && providerDeferred) {
-            const run = await extractDocument.createRun({ runId: claim.runId });
-            await run.resumeAsync({ step: extractStepId });
-          }
-          if (status === 'held' && claim.leaseExpiresAt <= times()[0]) {
-            const recovered = await reconcileHeld(registry, pipeline, claim, times());
-            if (recovered?.status === 'validation_pending') {
-              await reconcileReview({ storage, registry, revision: recovered, extractDocument });
-            } else if (recovered?.status === 'failed' && providerDeferred) {
-              const run = await extractDocument.createRun({ runId: recovered.runId });
-              await run.resumeAsync({ step: extractStepId });
-            }
-          }
+        if (!isUnfinishedWork(claim) && claim.status !== 'discovered') {
+          await reconcileExtraction(pipeline, claim);
           continue;
         }
         const native = await nativeState(storage, claim.runId);
@@ -154,7 +147,7 @@ export function createDiscoverDocumentsWorkflow({
           if (
             'sourceRetryPriority' in claim &&
             claim.sourceRetryPriority === 1 &&
-            (await recover(claim, pipeline.limits.maxConcurrentRuns, true, counts, true))
+            (await recover(claim, pipeline.limits.maxConcurrentRuns, 'retry-source', counts))
           ) {
             continue;
           }
@@ -165,7 +158,8 @@ export function createDiscoverDocumentsWorkflow({
           isUnfinishedWork(claim) &&
           (state === 'dispatch-deferred' || (state === 'storage-deferred' && native.revisionId === claim.id));
         const abandoned = (state === 'missing' || state === 'pre-start') && claim.status !== 'processing';
-        if (deferred || abandoned) await recover(claim, pipeline.limits.maxConcurrentRuns, deferred, counts);
+        if (deferred || abandoned)
+          await recover(claim, pipeline.limits.maxConcurrentRuns, deferred ? 'resume' : 'dispatch', counts);
         // Running and waiting use Mastra's native lease and recovery loop.
       } catch {
         counts.failed++;
@@ -178,7 +172,7 @@ export function createDiscoverDocumentsWorkflow({
     inputSchema: scanInput,
     outputSchema: scanCounts,
     execute: async () => {
-      const counts: z.infer<typeof scanCounts> = { scanned: 0, queued: 0, skipped: 0, failed: 0 };
+      const counts: ScanCounts = { scanned: 0, queued: 0, skipped: 0, failed: 0 };
       const deferredClaims = new Map<string, RevisionClaim[]>();
       try {
         for await (const { runId, revisionId, reason } of deferredDocumentRuns(storage)) {
@@ -253,7 +247,7 @@ export function createDiscoverDocumentsWorkflow({
         }
         for (const claim of sourceRetries) {
           try {
-            await recover(claim, pipeline.limits.maxConcurrentRuns, true, counts, true);
+            await recover(claim, pipeline.limits.maxConcurrentRuns, 'retry-source', counts);
           } catch {
             counts.failed++;
           }
@@ -298,42 +292,4 @@ async function reconcileHeld(
     }
     throw new DocumentIssue('provider_outcome_unknown');
   }
-}
-
-function isUnprocessedDispatch(claim: RevisionClaim) {
-  return claim.status === 'dispatching' && claim.workerVersion === 0;
-}
-
-export async function reconcileReview({
-  storage,
-  registry,
-  revision,
-  extractDocument,
-}: {
-  storage: DatabaseResources['storage'];
-  registry: DocumentRegistry;
-  revision: RevisionClaim;
-  extractDocument: ReturnType<typeof createExtractDocumentWorkflow>;
-}) {
-  const state = await nativeState(storage, revision.runId);
-  if (state.status === 'owned') return;
-  if (revision.holdsCapacity) await registry.releaseCapacity(revision);
-  if (!canReconcileReview(state, revision.id)) {
-    if (revision.status === 'completed' || revision.status === 'rejected') return;
-    await registry.flagReviewReconciliation(revision);
-    throw new DocumentIssue('workflow_reconciliation_required');
-  }
-
-  const staged = revision.status === 'review' ? await registry.getStagedDecision(revision.id) : undefined;
-  if (
-    state.status === 'review-deferred' &&
-    !staged &&
-    revision.status === 'review' &&
-    state.suspension.reason === 'review_required'
-  ) {
-    const review = await registry.getReview(revision.id);
-    if (review?.version === state.suspension.reviewVersion) return;
-  }
-  const run = await extractDocument.createRun({ runId: revision.runId });
-  await run.resumeAsync({ step: extractStepId, resumeData: staged ? { decisionId: staged.id } : {} });
 }

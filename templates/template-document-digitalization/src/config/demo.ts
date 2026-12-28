@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { jsonPointer } from '../core/json.ts';
 import type {
   DocumentConfiguration,
   DocumentDestination,
@@ -189,12 +190,7 @@ function blocker(code: string, path: string, evidencePaths: readonly string[] = 
 }
 
 function schemaIssues(error: z.ZodError): ValidationIssue[] {
-  return error.issues.map(issue =>
-    blocker(
-      'invalid_field',
-      issue.path.map(segment => '/' + String(segment).replaceAll('~', '~0').replaceAll('/', '~1')).join(''),
-    ),
-  );
+  return error.issues.map(issue => blocker('invalid_field', jsonPointer(issue.path)));
 }
 
 function missingCitations(evidence: DocumentEvidence, paths: readonly string[]): ValidationIssue[] {

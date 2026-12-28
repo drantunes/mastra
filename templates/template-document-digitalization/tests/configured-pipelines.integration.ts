@@ -3,6 +3,10 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { documentConfiguration } from '../src/config/pipelines.ts';
+import { registerPipelines } from '../src/config/registry.ts';
+import { openDatabase } from '../src/mastra/storage/database.ts';
+import { SqlDocumentRegistry } from '../src/mastra/storage/registry.ts';
 import { fileStorage } from './fixtures/database.ts';
 import { driveFile, folderId, sheetId, spreadsheetId, startGoogle } from './fixtures/google-server.ts';
 import { pdf, until } from './fixtures/intake-runtime.ts';
@@ -61,15 +65,18 @@ test('configured folders and Google pipelines scan and deliver without editing t
 
   const { mastra } = await import('../src/mastra/index.ts');
   t.after(() => mastra.shutdown());
-  const { documentRuntime: runtime } = await import('../src/mastra/runtime.ts');
-  const scan = await runtime.workflows['discover-documents'].createRun();
+  const database = openDatabase();
+  t.after(() => database.close());
+  const registry = new SqlDocumentRegistry(database.registry);
+  const pipelines = registerPipelines(documentConfiguration(database.registry));
+  const scan = await mastra.getWorkflow('discover-documents').createRun();
   const result = await scan.start({ inputData: {} });
   assert.equal(result.status, 'success');
   assert.deepEqual(result.result, { scanned: 2, queued: 2, skipped: 0, failed: 0 });
-  for (const profile of runtime.pipelines.values()) {
+  for (const profile of pipelines.values()) {
     const [file] = (await profile.source.listPage()).revisions;
     const row = await until(async () => {
-      const revision = await runtime.registry.findRevision({
+      const revision = await registry.findRevision({
         ...file,
         pipelineId: profile.id,
         sourceId: profile.source.id,

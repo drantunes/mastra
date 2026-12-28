@@ -60,7 +60,6 @@ function lineKey({ values }: Line) {
 
 // Reserve exact matches first so a missing or corrected line cannot shift all later comparisons.
 function pairLines(labels: Line[], records: Line[]) {
-  if (labels.length === 1) return [records.length === 1 ? records[0] : undefined];
   const remaining = new Set(records);
   const groups = new Map<string, Line[]>();
   for (const record of records.toReversed()) {
@@ -74,6 +73,8 @@ function pairLines(labels: Line[], records: Line[]) {
     if (record) remaining.delete(record);
     return record;
   });
+  // A single label needs an exact match when multiple records share its SKU.
+  if (labels.length === 1 && records.length > 1) return matched;
   const rest = remaining.values();
   return matched.map(record => record ?? rest.next().value);
 }

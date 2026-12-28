@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { jsonPointer } from '../core/json.ts';
 import type {
   DocumentConfiguration,
   DocumentType,
@@ -7,7 +8,7 @@ import type {
   ResolvedPipeline,
 } from '../core/contracts.ts';
 
-const identifier = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/);
+export const identifier = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/);
 const typeReference = z.object({ id: identifier, version: identifier });
 const pipelineFields = z.object({
   id: identifier,
@@ -145,7 +146,7 @@ function extractionMappingError(
   path: (string | number)[],
   message: string,
 ): PipelineConfigurationError {
-  const location = ['#', ...path.map(segment => String(segment).replaceAll('~', '~0').replaceAll('/', '~1'))].join('/');
+  const location = '#' + jsonPointer(path);
   return new PipelineConfigurationError(
     `Pipeline "${pipelineId}" cannot convert ${location}: ${message}. Configure an explicit extractionSchema.`,
   );

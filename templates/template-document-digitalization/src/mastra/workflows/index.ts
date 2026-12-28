@@ -2,7 +2,8 @@ import type { ResolvedPipeline } from '../../core/contracts.ts';
 import type { DatabaseResources } from '../storage/database.ts';
 import type { DocumentRegistry } from '../storage/registry.ts';
 import { createDiscoverDocumentsWorkflow, SCAN_WORKFLOW_ID } from './discover-documents.ts';
-import { createExtractDocumentWorkflow, DOCUMENT_WORKFLOW_ID } from './extract-document.ts';
+import { createExtractDocumentWorkflow } from './extract-document.ts';
+import { DOCUMENT_WORKFLOW_ID } from './document-state.ts';
 
 export { DOCUMENT_WORKFLOW_ID, SCAN_WORKFLOW_ID };
 
@@ -12,13 +13,13 @@ export function createDocumentWorkflows({
   pipelines,
   registry,
   storage,
-  cron = process.env.DOCUMENT_SCAN_CRON?.trim() || '*/5 * * * *',
+  cron,
   now = Date.now,
 }: {
   pipelines: ReadonlyMap<string, ResolvedPipeline>;
   registry: DocumentRegistry;
   storage: DatabaseResources['storage'];
-  cron?: string;
+  cron: string;
   now?: () => number;
 }) {
   const times = () => {

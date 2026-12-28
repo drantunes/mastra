@@ -26,6 +26,7 @@ async function restoreF1Layout(env: NodeJS.ProcessEnv) {
       await tx.query('ALTER TABLE document_review_decisions DROP COLUMN issue_code');
       await tx.query('DROP INDEX document_revision_dispatch');
       await tx.query('DROP INDEX document_source_retry_turn');
+      await tx.query('DROP INDEX document_revision_live_capacity');
       await tx.query('DROP TABLE document_content_claims');
       for (const column of [
         'lease_version',
@@ -207,7 +208,10 @@ test('reopens_runtime_and_registry_on_both_drivers', { timeout: 150_000 }, async
 
           assert.equal(restarted.provider, provider);
           assert.deepEqual(restarted.claim, { ...winner.claim, reviewEnabled: 0 });
-          assert.deepEqual(restarted.versions, [{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }]);
+          assert.deepEqual(
+            restarted.versions,
+            [1, 2, 3, 4, 5].map(version => ({ version })),
+          );
           assert.equal(restarted.savedRun.status, 'suspended');
           assert.deepEqual(restarted.savedRun.steps.review.suspendPayload, { revisionId: winner.claim.id });
           assert.equal(restarted.resumed.status, 'success');

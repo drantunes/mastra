@@ -20,9 +20,9 @@ if (install.error || install.status !== 0) throw new Error('npm ci failed.');
 
 process.chdir(fileURLToPath(root));
 loadEnvFile(envFile);
-const { documentRuntime } = await import('../src/mastra/runtime.ts');
-await documentRuntime.close();
+const { initializeRuntime } = await import('../src/mastra/runtime.ts');
+const { documentConfiguration } = await import('../src/config/pipelines.ts');
+const { database } = await initializeRuntime(documentConfiguration);
+await database.close();
 
-console.log(
-  `Setup complete. Initialized document storage with provider "${documentRuntime.provider}". Run npm run dev.`,
-);
+console.log(`Setup complete. Initialized document storage with provider "${database.provider}". Run npm run dev.`);

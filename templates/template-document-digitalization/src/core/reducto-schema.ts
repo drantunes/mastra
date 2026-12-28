@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { pointerSegment } from './json.ts';
 import type { JsonObject } from './contracts.ts';
 
 const fieldType = z.enum(['object', 'array', 'string', 'number', 'integer', 'boolean', 'null']);
@@ -63,7 +64,7 @@ export function checkReductoExtractionSchema(schema: JsonObject): readonly strin
         if (issue.code === 'unrecognized_keys') {
           problems.push(...issue.keys.map(key => `${path}/${pointerSegment(key)} uses an unsupported keyword`));
         } else {
-          const location = [path, ...issue.path.map(key => pointerSegment(String(key)))].join('/');
+          const location = [path, ...issue.path.map(pointerSegment)].join('/');
           problems.push(`${location} has an invalid schema value`);
         }
       }
@@ -193,8 +194,4 @@ function conflictingEnumKeyword(
     if (exclusiveMaximum !== undefined && value >= exclusiveMaximum) return 'exclusiveMaximum';
   }
   return undefined;
-}
-
-function pointerSegment(value: string): string {
-  return value.replaceAll('~', '~0').replaceAll('/', '~1');
 }

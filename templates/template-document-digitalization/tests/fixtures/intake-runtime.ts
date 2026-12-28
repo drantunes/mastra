@@ -11,15 +11,13 @@ import type {
   DocumentValidator,
   FileRevision,
 } from '../../src/core/contracts.ts';
-import { registerPipelines } from '../../src/config/registry.ts';
+import { initializeRuntime } from '../../src/mastra/runtime.ts';
 import { ReductoProvider } from '../../src/mastra/providers/reducto.ts';
 import { LocalJsonDestination } from '../../src/mastra/destinations/local-json.ts';
 import { LocalFolderSource } from '../../src/mastra/sources/local-folder.ts';
-import { openDatabase } from '../../src/mastra/storage/database.ts';
 import type { RegistryDatabase } from '../../src/mastra/storage/sql.ts';
-import { migrateRegistry } from '../../src/mastra/storage/migrations.ts';
-import { SqlDocumentRegistry, type RevisionIdentity } from '../../src/mastra/storage/registry.ts';
-import { createDocumentWorkflows, DOCUMENT_WORKFLOW_ID, SCAN_WORKFLOW_ID } from '../../src/mastra/workflows/index.ts';
+import type { RevisionIdentity } from '../../src/mastra/storage/registry.ts';
+import { DOCUMENT_WORKFLOW_ID, SCAN_WORKFLOW_ID } from '../../src/mastra/workflows/index.ts';
 
 export const pipelineId = 'work-orders';
 export const sourceId = 'local-input';
@@ -79,31 +77,35 @@ export async function openIntake({
   logger?: Config['logger'];
 }) {
   const provider = new ReductoProvider('reducto', { apiKey: 'reducto-test-key', baseURL, timeout: providerTimeout });
-  const database = openDatabase(env);
-  const destination =
-    typeof configuredDestination === 'function' ? configuredDestination(database.registry) : configuredDestination;
-  const profile = {
-    id: profileId,
-    enabled: true,
-    source: source.id,
-    documentType: { id: 'work-order', version: schemaVersion },
-    provider: provider.id,
-    validators: validators.map(validator => validator.id),
-    destination: destination.id,
-    limits: { maxBytes: 1_000, maxConcurrentRuns: limit },
-  };
-  const pipelines = registerPipelines({
-    sources: [source, ...(otherSource ? [otherSource] : [])],
-    providers: [provider],
-    validators,
-    destinations: [destination],
-    documentTypes: [{ id: 'work-order', version: schemaVersion, schema, extractionSchema }],
-    pipelines: [...(otherSource ? [{ ...profile, id: 'unavailable-pipeline', source: otherSource.id }] : []), profile],
-  });
-  await migrateRegistry(database.registry);
-  await database.storage.init();
-  const registry = new SqlDocumentRegistry(database.registry);
-  const workflows = createDocumentWorkflows({ pipelines, registry, storage: database.storage, cron, now });
+  const { database, pipelines, registry, workflows } = await initializeRuntime(
+    sql => {
+      const destination =
+        typeof configuredDestination === 'function' ? configuredDestination(sql) : configuredDestination;
+      const profile = {
+        id: profileId,
+        enabled: true,
+        source: source.id,
+        documentType: { id: 'work-order', version: schemaVersion },
+        provider: provider.id,
+        validators: validators.map(validator => validator.id),
+        destination: destination.id,
+        limits: { maxBytes: 1_000, maxConcurrentRuns: limit },
+      };
+      return {
+        sources: [source, ...(otherSource ? [otherSource] : [])],
+        providers: [provider],
+        validators,
+        destinations: [destination],
+        documentTypes: [{ id: 'work-order', version: schemaVersion, schema, extractionSchema }],
+        pipelines: [
+          ...(otherSource ? [{ ...profile, id: 'unavailable-pipeline', source: otherSource.id }] : []),
+          profile,
+        ],
+      };
+    },
+    { env, cron, now },
+  );
+  const destination = pipelines.get(profileId)!.destination;
   const mastra = new Mastra({
     workflows,
     storage: database.storage,

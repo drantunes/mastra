@@ -8,9 +8,8 @@ import { GoogleDriveSource } from '../mastra/sources/google-drive.ts';
 import { LocalFolderSource } from '../mastra/sources/local-folder.ts';
 import { isMastraPlatform } from '../mastra/storage/database.ts';
 import type { RegistryDatabase } from '../mastra/storage/sql.ts';
-import { PipelineConfigurationError } from './registry.ts';
+import { identifier, PipelineConfigurationError } from './registry.ts';
 
-const identifier = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/);
 const text = z.string().trim().min(1);
 const directory = text.refine(isAbsolute, 'Use an absolute directory path.').transform(path => resolve(path));
 const field = z.preprocess(
@@ -21,7 +20,7 @@ const field = z.preprocess(
       type: z.enum(['string', 'number', 'boolean']).default('string'),
       description: text.optional(),
       header: text.optional(),
-      pattern: text.optional(),
+      pattern: z.string().regex(/\S/).optional(),
     })
     .refine(value => !value.pattern || value.type === 'string', 'Only string fields support a pattern.'),
 );

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { jsonPointer } from '../../core/json.ts';
 import type {
   DestinationRecord,
   DocumentEvidence,
@@ -12,7 +13,6 @@ import type { DocumentRegistry, RevisionClaim } from '../storage/registry.ts';
 import type { ReviewCorrection, ReviewRecord, ReviewTransition, StagedDecision } from '../storage/review.ts';
 
 const jsonObject = z.record(z.string(), z.json());
-const pointer = /^(?:\/(?:[^~/]|~[01])*)+$/;
 
 export const reviewSuspension = z.discriminatedUnion('reason', [
   z.object({
@@ -183,7 +183,7 @@ async function validate(
       values,
       issues: result.error.issues.map(issue => ({
         code: 'invalid_field',
-        path: issue.path.map(segment => '/' + String(segment).replaceAll('~', '~0').replaceAll('/', '~1')).join(''),
+        path: jsonPointer(issue.path),
         severity: 'error' as const,
       })),
     };
@@ -209,9 +209,7 @@ export function correctValues(
   corrections: readonly ReviewCorrection[],
 ): JsonObject | undefined {
   const permitted = new Set([...issues.map(issue => issue.path), ...(pipeline.documentType.reviewablePaths ?? [])]);
-  const paths = corrections.map(({ path }) => path);
-  if (new Set(paths).size !== paths.length || paths.some(path => !permitted.has(path) || !pointer.test(path))) return;
-  if (paths.some(path => paths.some(other => other !== path && other.startsWith(path + '/')))) return;
+  if (corrections.some(({ path }) => !permitted.has(path))) return;
 
   const result = structuredClone(values);
   for (const { path, value } of corrections) {

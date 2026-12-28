@@ -1,28 +1,18 @@
 import assert from 'node:assert/strict';
 import { createClient } from '@libsql/client';
+import { Mastra } from '@mastra/core';
 import { createStep, createWorkflow } from '@mastra/core/workflows';
 import { PostgresStore } from '@mastra/pg';
 import { once } from 'node:events';
-import { registerHooks } from 'node:module';
 import { z } from 'zod';
-import { providerCalls } from './pipeline-profiles.ts';
-
-const root = new URL('../../', import.meta.url);
-const hooks = registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === '../config/pipelines.ts' && context.parentURL === new URL('src/mastra/runtime.ts', root).href) {
-      return nextResolve(new URL('./pipeline-profiles.ts', import.meta.url).href, context);
-    }
-    return nextResolve(specifier, context);
-  },
-});
+import { initializeRuntime } from '../../src/mastra/runtime.ts';
+import { documentConfiguration, providerCalls } from './pipeline-profiles.ts';
 
 const action = process.argv[2];
 async function main() {
   try {
-    const { mastra } = await import('../../src/mastra/index.ts');
-    const { documentRuntime: runtime } = await import('../../src/mastra/runtime.ts');
-    hooks.deregister();
+    const runtime = await initializeRuntime(documentConfiguration);
+    const mastra = new Mastra({ storage: runtime.database.storage, workflows: runtime.workflows });
 
     try {
       if (action === 'reject') return { error: null, providerCalls };
@@ -44,7 +34,7 @@ async function main() {
           }).success,
           extractionFields: Object.keys(pipeline.extractionSchema.properties ?? {}),
         }));
-        return { pipelines, provider: runtime.provider, providerCalls };
+        return { pipelines, provider: runtime.database.provider, providerCalls };
       }
 
       const reference = z.object({ revisionId: z.string() });
@@ -113,7 +103,7 @@ async function main() {
       const versions =
         storage instanceof PostgresStore ? await storage.db.any(query) : await libsqlMigrationVersions(query);
 
-      return { claim, receipt, staleConfirmation, savedRun, resumed, versions, provider: runtime.provider };
+      return { claim, receipt, staleConfirmation, savedRun, resumed, versions, provider: runtime.database.provider };
     } finally {
       await mastra.shutdown();
     }

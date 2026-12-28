@@ -260,6 +260,25 @@ journey(
     assert.equal(invalidRun.status, 404);
     await noExport(app, revision, exportRoot);
 
+    for (const paths of [
+      ['effectiveDate'],
+      ['/effectiveDate~2'],
+      ['/effectiveDate', '/effectiveDate'],
+      ['/effectiveDate/year', '/effectiveDate'],
+    ]) {
+      const invalid = await request(reviewPath + '/decision', {
+        body: { ...decision(revision, 'correct'), corrections: paths.map(path => ({ path, value: citedDate })) },
+      });
+      assert.equal(invalid.status, 400);
+      assert.deepEqual(await invalid.json(), { error: 'invalid_decision' });
+    }
+    const disallowed = await request(reviewPath + '/decision', {
+      body: { ...decision(revision, 'correct'), corrections: [{ path: '/unsupported~1field', value: citedDate }] },
+    });
+    assert.equal(disallowed.status, 400);
+    assert.deepEqual(await disallowed.json(), { error: 'correction_path_not_allowed' });
+    assert.equal(await app.registry.getStagedDecision(revision.id), undefined);
+
     const response = await request(reviewPath + '/decision', {
       token: theoToken,
       body: {
@@ -302,6 +321,30 @@ journey(
   },
   validation,
   true,
+);
+
+journey(
+  'a suspension for another revision cannot accept a decision',
+  async ({ app, revision, request, reviewPath, exportRoot }) => {
+    const store = await app.database.storage.getStore('workflows');
+    assert.ok(store);
+    const key = { workflowName: DOCUMENT_WORKFLOW_ID, runId: revision.runId };
+    const snapshot = await store.loadWorkflowSnapshot(key);
+    assert.ok(snapshot);
+    const step = snapshot.context['extract-claimed-revision'];
+    assert.ok(step?.status === 'suspended');
+    step.suspendPayload = { reason: 'review_required', revisionId: randomUUID(), reviewVersion: 0 };
+    await store.persistWorkflowSnapshot({ ...key, snapshot, expectedStatus: 'suspended' });
+
+    const response = await request(reviewPath + '/decision', { body: decision(revision, 'reject') });
+    assert.equal(response.status, 409);
+    assert.deepEqual(await response.json(), { error: 'workflow_reconciliation_required' });
+    assert.equal((await app.scan()).failed, 1);
+    assert.equal((await app.registry.getRevision(revision.id))?.issueCode, 'workflow_reconciliation_required');
+    assert.equal(await app.registry.getStagedDecision(revision.id), undefined);
+    assert.deepEqual(await app.registry.listReviewDecisions(revision.id), []);
+    await noExport(app, revision, exportRoot);
+  },
 );
 
 journey('hard_constraint_survives_acknowledgement', async ({ app, revision, request, reviewPath, exportRoot }) => {

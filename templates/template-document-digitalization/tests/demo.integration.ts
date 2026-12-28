@@ -32,14 +32,14 @@ test('quality pairs repeated SKUs with their own amounts and source pages', () =
     { sku: 'A', unitPrice: '2.000' },
     { sku: 'A', unitPrice: '3.000' },
   ];
-  const evaluate = (observed: JsonObject[]) =>
+  const evaluate = (observed: JsonObject[], labeled = items) =>
     evaluateLabeledDocuments([
       {
         label: {
           pipeline: 'purchase-orders',
           disposition: 'pass',
           issues: [],
-          values: { items },
+          values: { items: labeled },
           citations: { '/items/0/unitPrice': [[1, '2']], '/items/1/unitPrice': [[2, '3']] },
         },
         attempt: {
@@ -59,6 +59,17 @@ test('quality pairs repeated SKUs with their own amounts and source pages', () =
   assert.deepEqual(result.sourcePages, { compared: 2, matched: 2 });
   assert.equal(evaluate([items[1]]).orderItems.missing, 1);
   assert.equal(evaluate([...items, items[0]]).orderItems.duplicate, 1);
+
+  const singleLabel = [items[0]];
+  const exact = evaluate([items[1], { sku: 'a', unitPrice: '2' }], singleLabel);
+  assert.equal(exact.orderItems.matched, 1);
+  assert.equal(exact.orderItems.duplicate, 1);
+  assert.deepEqual(exact.fieldValues.decimals, { compared: 1, matched: 1 });
+  assert.deepEqual(exact.sourcePages, { compared: 1, matched: 1 });
+  assert.equal(evaluate([items[1], { sku: 'A', unitPrice: '4' }], singleLabel).orderItems.matched, 0);
+  const unrelated = { sku: 'B', unitPrice: '2' };
+  assert.equal(evaluate([unrelated, unrelated], singleLabel).orderItems.matched, 0);
+  assert.equal(evaluate([items[1]], singleLabel).orderItems.matched, 1);
 });
 
 test('reviews agreements against independently cited effective dates from Reducto', async () => {

@@ -38,7 +38,7 @@ export const factory = new MastraFactory({
   skills: [observabilityInvestigation, observabilityReview],
   boardEngine: observability.boardEngine,
 });
-const prepared = await prepareFactory(factory);
+const prepared = await prepareFactory(factory, selection.provider === 'local' && !isHostedExecution(process.env));
 await registerObservabilityBoard(
   factory,
   scope,

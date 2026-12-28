@@ -357,9 +357,9 @@ for (const skip of [undefined, '1']) {
       });
     }
     await symlink(join(template, 'node_modules'), join(root, 'node_modules'), 'junction');
-    const selectDatabase = (name: string) =>
-      writeFile(join(root, '.env'), `MASTRA_STORAGE_URL=${pathToFileURL(join(root, name))}\n`);
-    await selectDatabase('first.db');
+    const selectDatabase = (name?: string) =>
+      writeFile(join(root, '.env'), name ? `MASTRA_STORAGE_URL=${pathToFileURL(join(root, name))}\n` : '');
+    await selectDatabase(skip ? 'ignored.db' : undefined);
     const port = await freePort();
     const child = spawn(executable, ['scripts/cli.mjs', 'dev'], {
       cwd: root,
@@ -385,11 +385,34 @@ for (const skip of [undefined, '1']) {
     }
     try {
       await waitForServer(1);
-      assert.equal((await readdir(root)).includes('first.db'), !skip);
+      const files = await readdir(root);
+      assert.ok(files.includes('mastra.db'));
+      assert.ok(!files.includes('ignored.db'));
+      assert.doesNotMatch(output, /storage migrations (not finished|could not be checked)/);
       if (!skip) {
+        const base = `http://127.0.0.1:${port}`;
+        const response = await fetch(`${base}/web/factory/projects`, {
+          method: 'POST',
+          headers: { Origin: base, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Service incidents' }),
+        });
+        assert.ok(response.ok, `Project creation failed with HTTP ${response.status}`);
+        const { project } = await response.json();
         await selectDatabase('second.db');
         await waitForServer(2);
         assert.ok((await readdir(root)).includes('second.db'), 'The reloaded server still uses the first database');
+        await selectDatabase();
+        await waitForServer(3);
+        const restored = await fetch(`${base}/web/factory/projects/${project.id}`, { headers: { Origin: base } });
+        assert.equal((await restored.json()).project.id, project.id);
+        assert.doesNotMatch(output, /storage migrations (not finished|could not be checked)/);
+        const script = join(template, 'scripts/migrate.mjs');
+        const { stdout } = await promisify(execFile)(executable, [script, '--status', '--json'], {
+          cwd: root,
+          env: environment(root, port),
+          signal: t.signal,
+        });
+        assert.equal(JSON.parse(stdout).complete, true);
       }
     } finally {
       await stop(child);

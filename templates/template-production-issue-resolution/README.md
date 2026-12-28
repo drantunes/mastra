@@ -27,8 +27,7 @@ A single bug can trigger dozens of monitoring alerts. Grouping them into one inc
    - Run `npm run setup` to install dependencies, create `.env` and generate the credential encryption key.
    - Add the OpenAI key and GitHub App credentials to `.env`. Leave `SENTRY_PROJECT_ID` blank until the Factory project exists.
 3. **Create a Factory project**
-   - Run `npm run migrate` on a new local database. For an existing store, [inspect pending Factory migrations](https://github.com/mastra-ai/mastra/blob/main/templates/template-production-issue-resolution/docs/storage.md#factory-migrations) before applying them.
-   - Run `npm run dev` and open `http://127.0.0.1:4111` in a new tab. Create **Service incidents**, enroll your model key and connect the repository.
+   - Run `npm run dev` to initialize local storage and start Factory. Open `http://127.0.0.1:4111` in a new tab. Create **Service incidents**, enroll your model key and connect the repository.
    - In `.env`, set `FACTORY_ORG_ID=local` and copy the project ID from the Factory URL into `FACTORY_PROJECT_ID`.
 4. **Start monitoring**
    - Fill in the remaining prerequisites, set `CONNECTION.MODE=poll` and [check your Sentry region and environment](https://github.com/mastra-ai/mastra/blob/main/templates/template-production-issue-resolution/docs/observability.md#sentry-polling). Restart `npm run dev`.

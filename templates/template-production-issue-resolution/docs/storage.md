@@ -19,7 +19,9 @@ The application uses one Factory storage backend for project data and Mastra age
 
 ## Factory migrations
 
-Run these commands from the template root after setup and on each Factory upgrade. Use the same environment and credential encryption key as the server. Check the target database and back up existing data before applying migrations.
+For a new local installation, run `npm run setup`, configure `.env` and run `npm run dev`. Development startup initializes the Factory migration journal and registers new projects on the next startup or reload. Setup itself does not connect to a database.
+
+For managed databases, existing projects without a migration journal and Factory upgrades, inspect the database from the template root before applying pending migrations. Use the same environment and credential encryption key as the server. Check the target database and back up existing data before applying migrations.
 
 ```sh
 npm run migrate -- --status

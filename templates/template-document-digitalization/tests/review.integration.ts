@@ -441,6 +441,14 @@ journey(
   async ({ app, revision, request, reviewPath, exportRoot, provider }) => {
     const base = '/api/workflows/extract-document';
     const headers = { 'x-mastra-client-type': 'studio' };
+    const capabilities = await request('/api/auth/capabilities', { headers });
+    assert.equal((await capabilities.json()).user?.id, 'maya');
+    const me = await request('/api/auth/me', { headers, token: theoToken });
+    assert.equal((await me.json())?.id, 'theo');
+    for (const token of [null, 'invalid']) {
+      const anonymous = await request('/api/auth/capabilities', { headers, token });
+      assert.equal((await anonymous.json()).user, undefined);
+    }
     const recent = async () => {
       const page = await request(base + '/runs?limit=20&offset=0&summary=true', { headers });
       assert.equal(page.status, 200);

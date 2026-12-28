@@ -33,11 +33,9 @@ export function createDocumentAuth(env: NodeJS.ProcessEnv = process.env, hostedI
     (env.NODE_ENV === 'production' && env.MASTRA_DEV !== 'true' && env.DOCUMENT_AUTH_MODE !== 'local');
   const configuredHost = env.MASTRA_HOST || env.HOST;
   const host = configuredHost === 'localhost' ? '127.0.0.1' : configuredHost || (hosted ? undefined : '127.0.0.1');
-  const resolveOperator = platform
-    ? undefined
-    : (hostedIdentity ??
-      configuredOperators(env.DOCUMENT_OPERATOR_AUTH) ??
-      (!hosted && localHosts.has(host ?? '') ? localOperators(env.DOCUMENT_OPERATOR_TOKENS) : undefined));
+  const external = platform ? undefined : (hostedIdentity ?? configuredOperators(env.DOCUMENT_OPERATOR_AUTH));
+  const local = !hosted && !external && localHosts.has(host ?? '');
+  const resolveOperator = local ? localOperators(env.DOCUMENT_OPERATOR_TOKENS) : external;
 
   const requests = new WeakMap<Request, ReturnType<TrustedOperatorResolver>>();
   function authenticate(request: Request) {
@@ -60,6 +58,8 @@ export function createDocumentAuth(env: NodeJS.ProcessEnv = process.env, hostedI
     return resolved;
   }
   const auth: IMastraAuthProvider<{ id: string }> = {
+    // Studio checks the current user after saving the local Authorization header.
+    ...(local && { getCurrentUser: authenticate }),
     async authenticateToken(_token, request) {
       const raw = getWebRequest(request);
       return raw ? authenticate(raw) : null;

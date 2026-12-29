@@ -8,6 +8,10 @@ Extract names, dates, amounts, and other details from old paper records scanned 
 
 Scanning old documents preserves the pages, but getting the information you need from them can still take hours. Whether you’re looking for dates in contracts, totals on invoices, or names in archived forms, you may have to open hundreds of files and copy each value by hand. We built this template so you can choose which details to extract across a collection and check flagged values against the original scans before export.
 
+## Demo
+
+<video controls width="640" height="360" src="https://res.cloudinary.com/mastra-assets/video/upload/v1798578678/Mastra_Digitalization_Template_ig2lqn.mp4"></video>
+
 ## Prerequisites
 
 - **[Reducto API key](https://studio.reducto.ai/api-keys)**: set `REDUCTO_API_KEY` for document extraction. This is the only credential you need for the local walkthrough. The server sends files in the input folder to Reducto, so use documents approved for upload.
